@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -1834,6 +1834,8 @@
 
   (define-2-x-10-instructions extsb 31 954)
   (define-2-x-10-instructions extsh 31 922)
+  #+64-bit
+  (define-2-x-10-instructions extsw 31 986)
                                         ; Whew.
 
   (define-2-a-tab-instructions fdivs 59 18 :cost 17)
@@ -2383,7 +2385,7 @@
           `(.align ,(integer-length (1- size)))
           label
           (cond ((eq (car constant) :jump-table)
-                 `(.lispword ,@(coerce (cdr constant) 'list)))
+                 `(.lispwords ,(cdr constant)))
                 ((typep (cdr constant) '(cons (eql :layout-id)))
                  `(.layout-id ,(cddr constant)))
                 (t
@@ -2392,7 +2394,7 @@
                                      collect (prog1 (ldb (byte 8 0) val)
                                                (setf val (ash val -8))))))
                    #+big-endian (setq bytes (nreverse bytes))
-                   `(.byte ,@bytes)))))))
+                   `(.bytes ,bytes)))))))
 
 (defun sb-vm:fixup-code-object (code offset value kind flavor)
   (declare (type index offset))

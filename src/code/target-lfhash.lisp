@@ -1,7 +1,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -78,7 +78,7 @@
                 (r 1)
                 (inc 2 (logxor inc 6)) ;; 2,4,2,4...
                 (d 5 (+ d inc)))
-               ((or (= r 0) (> d q)) d (/= r 0))
+               ((or (= r 0) (> d q)) (/= r 0))
              (declare ((and fixnum (integer 1)) inc d))
              (multiple-value-setq (q r) (truncate x d))))))
 
@@ -112,14 +112,6 @@
   (comparator #'equal :type function)
   (hash-function #'globaldb-sxhashoid :type function)
   (mutex (sb-thread:make-mutex :name "info hashtable"))
-  ;; The number of phantom entries for simulated deletion.
-  ;; Our tombstones are not the usual ones. Ordinarily an open-addressing
-  ;; table will use tombstone keys that can be written over if inserting a new
-  ;; pair into a dead entry. That doesn't work for the lockfree algorithm
-  ;; as we lack a portable way to atomically load a <k,v> pair and therefore
-  ;; a means to detect having read a value for the wrong key in the case of
-  ;; insert K1 / delete K1 / insert K2 where K1 and K2 hash to the same bin.
-  (tombstones 0 :type word)
   ;; COUNT is always at *least* as large as the key count.
   ;; If no insertions are in progress, it is exactly right.
   (count 0 :type word))
@@ -272,7 +264,7 @@
 ;;  1. Making a "no value" marker that is distinct from NIL.
 ;;  2. Placing keys/value pairs in adjacent cells and using double-wide CAS.
 ;; The reason we don't care about this anomaly is that we have to
-;; look in an Info-Vector [q.v.] anyway to get the whole picture.
+;; look in a packed-info anyway to get the whole picture.
 ;;
 (defun info-puthash (env key update-proc)
   (declare (dynamic-extent update-proc))

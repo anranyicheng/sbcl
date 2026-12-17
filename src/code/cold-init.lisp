@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -190,9 +190,10 @@
   ;; The readtable needs to be initialized for printing symbols early,
   ;; which is useful for debugging.
   (!readtable-cold-init)
-  (write-string "Checking symbol printer: ")
-  (write 't)
-  (terpri)
+  (unless (!c-runtime-noinform-p)
+    (write-string "Checking symbol printer: ")
+    (write 't)
+    (terpri))
 
   ;; *RAW-SLOT-DATA* is essentially a compile-time constant
   ;; but isn't dumpable as such because it has functions in it.
@@ -287,6 +288,9 @@
   ;; types that have crept in.
   (show-and-call !fixup-type-cold-init)
 
+  ;; (before *LINKAGE-INFO*'s type is proclaimed again)
+  (show-and-call !foreign-cold-init)
+
   ;; We run through queued-up type and ftype proclaims that were made
   ;; before the type system was initialized, and (since it is now
   ;; initalized) reproclaim them.
@@ -305,7 +309,6 @@
 
   (show-and-call stream-cold-init-or-reset)
   (/show "Enabled buffered streams")
-  (show-and-call !foreign-cold-init)
   #-(and win32 (not sb-thread))
   (show-and-call signal-cold-init-or-reinit)
 
@@ -326,8 +329,6 @@
   (sb-pretty:!pprint-cold-init)
   (setq *print-level* nil *print-length* nil) ; restore defaults
 
-  ;; Enable normal (post-cold-init) behavior of INFINITE-ERROR-PROTECT.
-  (setf sb-kernel:*maximum-error-depth* 10)
   (/show0 "enabling internal errors")
   (setf (extern-alien "internal_errors_enabled" int) 1)
 
@@ -356,7 +357,7 @@
     (critically-unreachable "after TOPLEVEL-INIT")))
 
 (defun quit (&key recklessly-p (unix-status 0))
-  "Calls (SB-EXT:EXIT :CODE UNIX-STATUS :ABORT RECKLESSLY-P),
+  "Call (SB-EXT:EXIT :CODE UNIX-STATUS :ABORT RECKLESSLY-P),
 see documentation for SB-EXT:EXIT."
   (exit :code unix-status :abort recklessly-p))
 
@@ -383,7 +384,7 @@ see documentation for SB-EXT:EXIT."
       (alien-funcall asan-lisp-thread-cleanup)
       ;; - threads ready to be pthread_joined, so effectively dead to Lisp
       ;;   but whose pthread memory resources have not been released
-      (sb-thread:%dispose-thread-structs))
+      (sb-thread::%dispose-thread-structs))
     t))
 
 (declaim (ftype (sfunction (&key (:code (or null exit-code))
@@ -392,36 +393,37 @@ see documentation for SB-EXT:EXIT."
                            nil)
                 exit))
 (defun exit (&key code abort (timeout *exit-timeout*))
-  "Terminates the process, causing SBCL to exit with CODE. CODE
+  "Terminate the OS process, causing SBCL to exit with CODE. CODE
 defaults to 0 when ABORT is false, and 1 when it is true.
 
 When ABORT is false (the default), current thread is first unwound,
 *EXIT-HOOKS* are run, other threads are terminated, and standard
-output streams are flushed before SBCL calls exit(3) -- at which point
-atexit(3) functions will run. If multiple threads call EXIT with ABORT
+output streams are flushed before SBCL calls `exit(3)` -- at which point
+`atexit(3)` functions will run. If multiple threads call EXIT with ABORT
 being false, the first one to call it will complete the protocol.
 
-When ABORT is true, SBCL exits immediately by calling _exit(2) without
-unwinding stack, or calling exit hooks. Note that _exit(2) does not
-call atexit(3) functions unlike exit(3).
+When ABORT is true, SBCL exits immediately by calling `_exit(2)`
+without unwinding stack, or calling exit hooks. Note that `_exit(2)`
+does not call `atexit(3)` functions unlike `exit(3)`.
 
 Recursive calls to EXIT cause EXIT to behave as if ABORT was true.
 
 TIMEOUT controls waiting for other threads to terminate when ABORT is
 NIL. Once current thread has been unwound and *EXIT-HOOKS* have been
 run, spawning new threads is prevented and all other threads are
-terminated by calling TERMINATE-THREAD on them. The system then waits
-for them to finish using JOIN-THREAD, waiting at most a total TIMEOUT
-seconds for all threads to join. Those threads that do not finish
-in time are simply ignored while the exit protocol continues. TIMEOUT
-defaults to *EXIT-TIMEOUT*, which in turn defaults to 60. TIMEOUT NIL
-means to wait indefinitely.
+terminated by calling SB-THREAD:TERMINATE-THREAD on them. The system
+then waits for them to finish using SB-THREAD:JOIN-THREAD, waiting at
+most a total TIMEOUT seconds for all threads to join. Those threads
+that do not finish in time are simply ignored while the exit protocol
+continues. TIMEOUT defaults to *EXIT-TIMEOUT*, which in turn defaults
+to 60. TIMEOUT NIL means to wait indefinitely.
 
-Note that TIMEOUT applies only to JOIN-THREAD, not *EXIT-HOOKS*. Since
-TERMINATE-THREAD is asynchronous, getting multithreaded application
-termination with complex cleanups right using it can be tricky. To
-perform an orderly synchronous shutdown use an exit hook instead of
-relying on implicit thread termination.
+Note that TIMEOUT applies only to SB-THREAD:JOIN-THREAD, not
+*EXIT-HOOKS*. Since SB-THREAD:TERMINATE-THREAD is asynchronous,
+getting multithreaded application termination with complex cleanups
+right using it can be tricky. To perform an orderly synchronous
+shutdown use an exit hook instead of relying on implicit thread
+termination.
 
 Consequences are unspecified if serious conditions occur during EXIT
 excepting errors from *EXIT-HOOKS*, which cause warnings and stop
@@ -469,9 +471,9 @@ process to continue normally."
   ;; re-disable ldb again.
   (when (eq *invoke-debugger-hook* 'sb-debug::debugger-disabled-hook)
     (sb-debug::disable-debugger))
+  (sb-vm::setup-cpu-specific-routines)
   (call-hooks "initialization" *init-hooks*)
-  #+sb-thread (finalizer-thread-start)
-  (sb-vm::setup-cpu-specific-routines))
+  #+sb-thread (finalizer-thread-start))
 
 ;;;; some support for any hapless wretches who end up debugging cold
 ;;;; init code

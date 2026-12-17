@@ -5,7 +5,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -116,6 +116,10 @@
 (define-type-predicate simd-pack-p simd-pack)
 #+sb-simd-pack-256
 (define-type-predicate simd-pack-256-p simd-pack-256)
+#+sb-simd-pack-512
+(define-type-predicate simd-pack-512-p simd-pack-512)
+#+sb-simd-pack-512
+(define-type-predicate simd-pack-512-mask-p simd-pack-512-mask)
 (define-type-predicate weak-pointer-p weak-pointer)
 (define-type-predicate code-component-p code-component)
 (define-type-predicate fdefn-p fdefn)

@@ -24,27 +24,16 @@
 #include <stdlib.h>
 #include <sys/types.h>
 #ifdef _WIN32
-  /* KLUDGE: From src/runtime/runtime.h, avoid double definition of
-     boolean.  We really should clean up our act on this one. */
-  #define boolean rpcndr_boolean
   #define WIN32_LEAN_AND_MEAN
   #include <windows.h>
   #include <ntstatus.h>
   #include <shlobj.h>
   #include <wincrypt.h>
   #include <winsock2.h>
-  #undef boolean
 #else
   #include <poll.h>
   #include <sys/select.h>
-  #include <sys/times.h>
   #include <sys/wait.h>
-  #include <sys/ioctl.h>
-#if defined __HAIKU__ || defined __DragonFly__ || defined LISP_FEATURE_ANDROID
-  #include <termios.h>
-#else
-  #include <sys/termios.h>
-#endif
   #include <sys/time.h>
   #include <dlfcn.h>
 #endif
@@ -61,18 +50,12 @@
   #include <sys/sysctl.h>
 #endif
 
-#ifdef LISP_FEATURE_SB_THREAD
-# ifdef LISP_FEATURE_WIN32
-#  include "pthreads_win32.h"
-# elif defined LISP_FEATURE_OS_THREAD_STACK
+#if defined LISP_FEATURE_SB_THREAD && defined LISP_FEATURE_OS_THREAD_STACK
 #  include <limits.h> // PTHREAD_STACK_MIN is possibly in here
 #  include <pthread.h> // instead of in here
-# endif
 #endif
 
-#include "wrap.h"
-#include "gc-typedefs.h" // for page_index_t
-#include "os.h" // for os_vm_size_t
+#include "os.h"
 
 #ifdef HAVE_LIBUNWIND
 #include <libunwind.h>
@@ -108,7 +91,6 @@ void defconstant_neg(char* lisp_name, long unix_number) {
     printf("(defconstant %s %ld)\n", lisp_name, unix_number);
 }
 
-#ifdef __HAIKU__
 // Haiku defines negative error numbers. I don't think that's allowed for any
 // of the Posix-specified numbers such as ENOENT, as per
 // https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/errno.h.html#tag_13_10
@@ -124,20 +106,14 @@ void defconstant_neg(char* lisp_name, long unix_number) {
 // The header correctly has errno as a signed int:
 //    extern int *_errnop(void);
 //    #define errno (*(_errnop()))
-// but printing those as though they were unsigned long causes them to get sign-extended
-// and show up as huge positive numbers.  So we have a platform-specific variant of
-// deferrno() which treats them as 'int' to preserve the negative sign, which has the right
-// behavior because the system calls do actually return 'int'.
+// Passing those to defconstant() - which takes 'unsigned long' - would cause them to get
+// sign-extended and show up as huge positive numbers.  So deferrno() takes 'int' and prints
+// with "%d" to preserve the negative sign on Haiku, which has the right behavior because
+// get_errno() returns 'int'.
 void deferrno(char* lisp_name, int unix_number)
 {
     printf("(defconstant %s %d)\n", lisp_name, unix_number);
 }
-#else
-void deferrno(char* lisp_name, unsigned long unix_number)
-{
-    defconstant(lisp_name, unix_number);
-}
-#endif
 
 void defsignal(char* lisp_name, unsigned long unix_number)
 {
@@ -189,33 +165,11 @@ main(int argc, char __attribute__((unused)) *argv[])
     defconstant("pollerr", POLLERR);
     DEFTYPE("nfds-t", nfds_t);
     printf(";;; types, types, types\n");
-    DEFTYPE("clock-t", clock_t);
-    DEFTYPE("dev-t",   dev_t);
-    DEFTYPE("gid-t",   gid_t);
-    DEFTYPE("ino-t",   ino_t);
     DEFTYPE("mode-t",  mode_t);
-    DEFTYPE("nlink-t", nlink_t);
     DEFTYPE("off-t",   off_t);
     DEFTYPE("size-t",  size_t);
     DEFTYPE("ssize-t", ssize_t);
     DEFTYPE("time-t",  time_t);
-#if !defined(LISP_FEATURE_OS_PROVIDES_SUSECONDS_T)
-    /* Similar kludge in sb-posix. */
-    DEFTYPE("suseconds-t", long);
-#else
-    DEFTYPE("suseconds-t", suseconds_t);
-#endif
-    DEFTYPE("uid-t",   uid_t);
-    printf(";; Types in src/runtime/wrap.h. See that file for explantion.\n");
-    printf(";; Don't use these types for anything other than the stat wrapper.\n");
-    DEFTYPE("wst-ino-t", wst_ino_t);
-    DEFTYPE("wst-dev-t", wst_dev_t);
-    DEFTYPE("wst-off-t", wst_off_t);
-    DEFTYPE("wst-blksize-t", wst_blksize_t);
-    DEFTYPE("wst-blkcnt-t", wst_blkcnt_t);
-    DEFTYPE("wst-nlink-t", wst_nlink_t);
-    DEFTYPE("wst-uid-t", wst_uid_t);
-    DEFTYPE("wst-gid-t", wst_gid_t);
     printf("\n");
 
     printf(";;; fcntl.h (or unistd.h on OpenBSD and NetBSD)\n");
@@ -229,7 +183,6 @@ main(int argc, char __attribute__((unused)) *argv[])
     defconstant("o_rdonly",  O_RDONLY);
     defconstant("o_wronly",  O_WRONLY);
     defconstant("o_rdwr",    O_RDWR);
-    defconstant("o_accmode", O_ACCMODE);
     defconstant("o_creat",   O_CREAT);
     defconstant("o_excl",    O_EXCL);
     defconstant("o_noctty",  O_NOCTTY);
@@ -275,10 +228,6 @@ main(int argc, char __attribute__((unused)) *argv[])
 
     defconstant("wnohang", WNOHANG);
     defconstant("wuntraced", WUNTRACED);
-    printf("\n");
-
-    printf(";;; various ioctl(2) flags\n");
-    defconstant("tiocgpgrp",  TIOCGPGRP);
     printf("\n");
 
     printf(";;; signals\n");
@@ -365,21 +314,12 @@ main(int argc, char __attribute__((unused)) *argv[])
     DEFCONSTANT("clock-process-cputime-id", CLOCK_PROCESS_CPUTIME_ID);
 #endif
 #ifdef LISP_FEATURE_LINUX
-#ifdef CLOCK_REALTIME_ALARM
-    defconstant("clock-realtime-alarm", CLOCK_REALTIME_ALARM);
-#endif
     defconstant("clock-realtime-coarse", CLOCK_REALTIME_COARSE);
 #ifdef CLOCK_TAI
     defconstant("clock-tai", CLOCK_TAI); // International Atomic Time.
 #endif
     defconstant("clock-monotonic-coarse", CLOCK_MONOTONIC_COARSE);
     defconstant("clock-monotonic-raw", CLOCK_MONOTONIC_RAW);
-#ifdef CLOCK_BOOTTIME
-    defconstant("clock-boottime", CLOCK_BOOTTIME);
-#endif
-#ifdef CLOCK_BOOTTIME_ALARM
-    defconstant("clock-boottime-alarn", CLOCK_BOOTTIME_ALARM);
-#endif
     DEFCONSTANT("clock-thread-cputime-id", CLOCK_THREAD_CPUTIME_ID);
 #endif
 #endif
@@ -427,22 +367,9 @@ main(int argc, char __attribute__((unused)) *argv[])
     defconstant("kern-ostype", KERN_OSTYPE);
     defconstant("kern-osrelease", KERN_OSRELEASE);
     defconstant("hw-model", HW_MODEL);
-    defconstant("hw-pagesize", HW_PAGESIZE);
 
     defconstant("path-max", PATH_MAX);
-    printf("\n");
 #endif
-
-    printf("(in-package \"SB-KERNEL\")\n\n");
-#ifdef LISP_FEATURE_GENERATIONAL
-    printf(";;; GENCGC related\n");
-    DEFTYPE("page-index-t", page_index_t);
-    DEFTYPE("generation-index-t", generation_index_t);
-    printf("\n");
-#endif
-
-    printf(";;; Our runtime types\n");
-    DEFTYPE("os-vm-size-t", os_vm_size_t);
 
     return 0;
 }

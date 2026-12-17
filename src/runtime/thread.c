@@ -2,7 +2,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -30,7 +30,6 @@
 #endif
 
 #include "runtime.h"
-#include "validate.h"           /* for BINDING_STACK_SIZE etc */
 #include "thread.h"
 #include "genesis/thread.h"
 #include "arch.h"
@@ -59,9 +58,6 @@
 #endif
 #endif
 
-// exposed to lisp for pthread_create if not C_STACK_IS_CONTROL_STACK
-os_vm_size_t thread_alien_stack_size = ALIEN_STACK_SIZE;
-
 #ifdef LISP_FEATURE_SB_THREAD
 
 #ifdef LISP_FEATURE_WIN32
@@ -78,6 +74,15 @@ static pthread_mutex_t in_gc_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #if defined(LISP_FEATURE_X86) || defined(LISP_FEATURE_X86_64)
 extern lispobj call_into_lisp_first_time(lispobj fun, lispobj *args, int nargs);
+#endif
+
+#if defined LISP_FEATURE_DARWIN && defined LISP_FEATURE_X86_64
+/* Run the initial thread on the control stack the OS gave us, rather than
+ * a stack made by alloc_thread_struct. There is no interface to inform the
+ * OS of a custom stack for the main thread, and without such interface,
+ * various system APIs are less than happy if you do change your stack */
+#define RUN_MAIN_THREAD_ON_OS_STACK
+#include <pthread.h> // for pthread_get_stackaddr_np() even if #-sb-thread
 #endif
 
 #ifdef ZSTD_STATIC_LINKING_ONLY
@@ -150,7 +155,6 @@ pthread_attr_t new_lisp_thread_attr;
 #else
 #define init_shared_attr_object() (1)
 #endif
-struct thread *alloc_thread_struct(void*);
 
 #ifndef LISP_FEATURE_SB_THREAD
 #define ASSOCIATE_OS_THREAD(thread) { /*do nothing */ }
@@ -291,14 +295,90 @@ static lispobj cons_lisp_thread(struct thread* thread)
 #  define SET_LISPTHREAD_TID(x) x->uw_os_tid = sb_get_os_thread_id()
 #endif
 
+static int os_thread_init(struct thread *thread)
+{
+    if (!arch_os_thread_init(thread)) return 0;
+#ifdef MEMORY_SANITIZER
+    extern __thread unsigned long __msan_param_tls[];
+    thread->msan_param_tls = (uword_t)&__msan_param_tls[0];
+#endif
+    /* Signal handlers are run on the control stack, so if it is exhausted
+     * we had better use an alternate stack for whatever signal tells us
+     * we've exhausted it */
+    /* Asan seems to think it should call munmap() on the alternate signal stack because
+     * it believes that it - and only it - called sigaltstack to begin with, due to:
+     *   COMMON_FLAG(bool, use_sigaltstack, true,
+     *               "If set, uses alternate stack for signal handling.")
+     * in llvm-project/compiler-rt/lib/sanitizer_common/sanitizer_flags.inc
+     * and
+     *   if (common_flags()->use_sigaltstack) SetAlternateSignalStack();
+     * which picks a kernel-assigned address. This ocurs before we get here.
+     *
+     * I suppose when running SBCL, you're supposed to pass a sanitizer flag,
+     * but how would users know? Our choices are either to avoid using our own altstack,
+     * or undo our altstack and put it back to the ASan-specified stack just before the
+     * thread is joined. The consequence of doing otherwise is to see the sanitizer
+     * trip over its own shoelaces after we've freed a thread struct, then it queries
+     * the OS for the altstack and frees that, which is a double-free, leading to:
+#0  __sanitizer::ReportMunmapFailureAndDie () at third_party/llvm/llvm-project/compiler-rt/lib/sanitizer_common/sanitizer_common.cpp:67
+#1  0x0000000000364b3d in __sanitizer::UnmapOrDie () at third_party/llvm/llvm-project/compiler-rt/lib/sanitizer_common/sanitizer_posix.cpp:62
+#2  0x00000000003662df in __sanitizer::UnsetAlternateSignalStack () at third_party/llvm/llvm-project/compiler-rt/lib/sanitizer_common/sanitizer_posix_libcdep.cpp:210
+#3  0x000000000034aceb in __asan::AsanThread::Destroy () at third_party/llvm/llvm-project/compiler-rt/lib/asan/asan_thread.cpp:135
+#4  0x00007f33072f0271 in __GI___nptl_deallocate_tsd () at ./nptl/nptl_deallocate_tsd.c:73
+#5  __GI___nptl_deallocate_tsd () at ./nptl/nptl_deallocate_tsd.c:22
+#6  0x00007f33072f2a4e in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:456
+#7  0x00007f33073707b8 in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+     *
+     * In trying to track this down, I did first attempt to completely disable signal stacks,
+     * and then due to another bug I caused (in trying to use FORMAT after streams were closed)
+     * I got a stack overflow, and the sanitizer didn't help.*/
+#if !defined LISP_FEATURE_WIN32 && \
+     defined LISP_FEATURE_C_STACK_IS_CONTROL_STACK && !defined ADDRESS_SANITIZER
+    stack_t sigstack;
+    sigstack.ss_sp    = calc_altstack_base(thread);
+    sigstack.ss_flags = 0;
+    sigstack.ss_size  = (char*)calc_altstack_end(thread) - (char*)sigstack.ss_sp;
+    if (sigaltstack(&sigstack, 0) < 0)
+        lose("Cannot sigaltstack: %s", strerror(errno));
+#endif
+    return 1;
+}
+
+#ifdef RUN_MAIN_THREAD_ON_OS_STACK
+static void determine_native_stack_range(struct thread* th, void *stack_end)
+{
+    pthread_t self = pthread_self();
+    size_t stack_size = pthread_get_stacksize_np(self);
+    // The initial thread can't have a larger stack than the OS gave it.
+    // Fail if we have to, rather than do something other than requested.
+    if (thread_control_stack_size >= stack_size)
+        lose("Specified control stack size (%u bytes) must not exceed"
+             " initial thread's stack size (%lu bytes)",
+             thread_control_stack_size, (unsigned long)stack_size);
+    th->control_stack_start =
+        (lispobj*)((char*)pthread_get_stackaddr_np(self) - thread_control_stack_size);
+    th->control_stack_end = stack_end;
+#ifndef LISP_FEATURE_SB_THREAD
+    SYMBOL(CONTROL_STACK_START)->value = (lispobj)th->control_stack_start;
+    SYMBOL(CONTROL_STACK_END)->value = (lispobj)th->control_stack_end;
+#endif
+    protect_control_stack_hard_guard_page(1, th);
+    protect_control_stack_guard_page(1, th);
+}
+#endif
+
 void create_main_lisp_thread(lispobj function) {
 #ifdef LISP_FEATURE_WIN32
     InitializeCriticalSection(&all_threads_lock);
     InitializeCriticalSection(&recyclebin_lock);
     InitializeCriticalSection(&in_gc_lock);
 #endif
-    struct thread *th = alloc_thread_struct(0);
-    if (!th || arch_os_thread_init(th)==0 || !init_shared_attr_object())
+#ifdef RUN_MAIN_THREAD_ON_OS_STACK
+    struct thread *th = alloc_thread_struct(0, 0);
+#else
+    struct thread *th = alloc_thread_struct(0, thread_control_stack_size);
+#endif
+    if (!th || !os_thread_init(th) || !init_shared_attr_object())
         lose("can't create initial thread");
     th->sprof_enable = make_fixnum(1);
 #if defined LISP_FEATURE_SB_THREAD && !defined LISP_FEATURE_GCC_TLS && !defined LISP_FEATURE_WIN32
@@ -316,21 +396,13 @@ void create_main_lisp_thread(lispobj function) {
     unblock_gc_stop_signal();
 #endif
     link_thread(th);
+#ifdef RUN_MAIN_THREAD_ON_OS_STACK
+    // cons_lisp_thread copies the stack range to the SB-THREAD:THREAD so we need
+    // the values to be valid now.
+    determine_native_stack_range(th, __builtin_frame_address(0));
+#endif
     th->lisp_thread = cons_lisp_thread(th);
     SET_LISPTHREAD_TID(LISPTHREAD(th));
-
-#if !(defined LISP_FEATURE_WIN32 && defined LISP_FEATURE_C_STACK_IS_CONTROL_STACK)
-    protect_control_stack_hard_guard_page(1, th);
-    protect_control_stack_guard_page(1, th);
-#endif
-    protect_binding_stack_hard_guard_page(1, th);
-    protect_alien_stack_hard_guard_page(1, th);
-    protect_binding_stack_guard_page(1, th);
-    protect_alien_stack_guard_page(1, th);
-
-#if defined(LISP_FEATURE_DARWIN) && defined(LISP_FEATURE_X86_64)
-    set_thread_stack(th->control_stack_end);
-#endif
 
 #ifdef COLLECT_GC_STATS
     atexit(summarize_gc_stats);
@@ -338,8 +410,8 @@ void create_main_lisp_thread(lispobj function) {
     /* WIN32 has a special stack arrangement, calling
      * call_into_lisp_first_time will put the new stack in the middle
      * of the current stack */
-#if !(defined(LISP_FEATURE_WIN32) && !defined(OS_THREAD_STACK)) \
-    && (defined(LISP_FEATURE_X86) || defined(LISP_FEATURE_X86_64))
+#if (defined LISP_FEATURE_X86 || defined LISP_FEATURE_X86_64) \
+    && !defined LISP_FEATURE_WIN32 && !defined RUN_MAIN_THREAD_ON_OS_STACK
     call_into_lisp_first_time(function, NULL, 0);
 #else
     funcall0(function);
@@ -367,27 +439,14 @@ void sb_posix_after_fork() { // for use by sb-posix:fork
 /* Note: scribble must be stack-allocated */
 static void
 init_new_thread(struct thread *th,
-                init_thread_data __attribute__((unused)) *scribble,
-                int guardp)
+                init_thread_data __attribute__((unused)) *scribble)
 {
 
     ASSIGN_CURRENT_THREAD(th);
-    if(arch_os_thread_init(th)==0) {
+    if (!os_thread_init(th)) {
         /* FIXME: handle error */
-        lose("arch_os_thread_init failed");
+        lose("os_thread_init failed");
     }
-#define GUARD_CONTROL_STACK 1
-#define GUARD_BINDING_STACK 2
-#define GUARD_ALIEN_STACK   4
-
-#if !(defined LISP_FEATURE_WIN32 && defined LISP_FEATURE_C_STACK_IS_CONTROL_STACK)
-    if (guardp & GUARD_CONTROL_STACK)
-        protect_control_stack_guard_page(1, th);
-#endif
-    if (guardp & GUARD_BINDING_STACK)
-        protect_binding_stack_guard_page(1, th);
-    if (guardp & GUARD_ALIEN_STACK)
-        protect_alien_stack_guard_page(1, th);
 
     /* Since GC can only know about this thread from the all_threads
      * list and we're just adding this thread to it, there is no
@@ -459,20 +518,27 @@ unregister_thread(struct thread *th,
 
     arch_os_thread_cleanup(th);
 
-    __attribute__((unused)) struct extra_thread_data *semaphores = thread_extra_data(th);
+    __attribute__((unused)) struct extra_thread_data *extra_data = thread_extra_data(th);
 #ifdef LISP_FEATURE_UNIX
-    os_sem_destroy(&semaphores->sprof_sem);
+    os_sem_destroy(&extra_data->sprof_sem);
 #endif
 #if HAVE_GC_STW_SIGNAL
-    os_sem_destroy(&semaphores->state_sem);
-    os_sem_destroy(&semaphores->state_not_running_sem);
-    os_sem_destroy(&semaphores->state_not_stopped_sem);
+    os_sem_destroy(&extra_data->state_sem);
+    os_sem_destroy(&extra_data->state_not_running_sem);
+    os_sem_destroy(&extra_data->state_not_stopped_sem);
 #endif
 
 #if defined(LISP_FEATURE_WIN32)
     int i;
     for (i = 0; i<NUM_PRIVATE_EVENTS; ++i)
-        CloseHandle(thread_private_events(th,i));
+        CloseHandle(extra_data->private_events[i]);
+    SOCKET wake_r = extra_data->wake_read;
+    if (wake_r != INVALID_SOCKET) {
+      closesocket(wake_r);
+      closesocket(extra_data->wake_write);
+      extra_data->wake_read = INVALID_SOCKET;
+      extra_data->wake_write = INVALID_SOCKET;
+    }
 #endif
     /* Thread structs are reused and their guard pages are not
      * reestablished. */
@@ -507,7 +573,11 @@ void* new_thread_trampoline(void* arg)
 #endif
 {
     struct thread* th = arg;
+
+    // done in create_lisp_thread, ASSOCIATE_OS_THREAD does DuplicateHandle, leaking the original
+#ifndef LISP_FEATURE_WIN32
     ASSOCIATE_OS_THREAD(th);
+#endif
 
 #ifdef LISP_FEATURE_SB_SAFEPOINT
     init_thread_data scribble;
@@ -553,7 +623,7 @@ void* new_thread_trampoline(void* arg)
     && !defined LISP_FEATURE_SB_SAFEPOINT
     th->control_stack_end = (lispobj*)&arg + 1;
 #endif
-    init_new_thread(th, SCRIBBLE, 0);
+    init_new_thread(th, SCRIBBLE);
     /* On any platform using MMU-based protection to track dirty GC cards, assigning
      * a slot of 'lispthread' MUST NOT occur until after init_new_thread so that this
      * thread is considered to be "in lisp". Otherwise, if GC occurs just prior to
@@ -623,6 +693,10 @@ static struct thread* get_recyclebin_item()
         recyclebin_threads = result->next;
     }
     ignore_value(mutex_release(&recyclebin_lock));
+    if (result && THREAD_CONTROL_STACK_SIZE(result) != thread_control_stack_size) {
+        free_thread_struct(result);
+        return 0;
+    }
     return result ? result->os_address : 0;
 }
 static void put_recyclebin_item(struct thread* th)
@@ -633,7 +707,6 @@ static void put_recyclebin_item(struct thread* th)
     recyclebin_threads = th;
     ignore_value(mutex_release(&recyclebin_lock));
 }
-extern void free_thread_struct(struct thread *);
 void empty_thread_recyclebin()
 {
     if (!recyclebin_threads) return;
@@ -659,7 +732,7 @@ static void attach_os_thread(init_thread_data *scribble)
     block_deferrable_signals(&scribble->oldset);
 #endif
     void* recycled_memory = get_recyclebin_item();
-    struct thread *th = alloc_thread_struct(recycled_memory);
+    struct thread *th = alloc_thread_struct(recycled_memory, thread_control_stack_size);
 
 #if HAVE_GC_STW_SIGNAL
     /* new-lisp-thread-trampoline doesn't like when the GC signal is blocked */
@@ -713,12 +786,7 @@ static void attach_os_thread(init_thread_data *scribble)
     th->control_stack_end = (void *) (((uintptr_t) stack_addr) + stack_size);
 #endif
 
-    /* We don't protect the control stack when adopting a foreign thread
-     * because we wouldn't know where to put the guard */
-    init_new_thread(th, scribble,
-                    /* recycled memory already had mprotect() done,
-                     * so avoid 2 syscalls when possible */
-                    recycled_memory ? 0 : GUARD_BINDING_STACK|GUARD_ALIEN_STACK);
+    init_new_thread(th, scribble);
 }
 
 static void detach_os_thread(init_thread_data *scribble)
@@ -783,7 +851,7 @@ static void detach_os_thread(init_thread_data *scribble)
 }
 
 #if defined(LISP_FEATURE_X86_64) && !defined(LISP_FEATURE_WIN32)
-extern void funcall_alien_callback(lispobj arg1, lispobj arg2, lispobj arg0,
+extern void funcall_alien_callback(lispobj arg0, lispobj arg1, lispobj arg2,
                                    struct thread* thread)
   __attribute__((sysv_abi));
 #endif
@@ -814,7 +882,7 @@ callback_wrapper_trampoline(lispobj arg0, lispobj arg1, lispobj arg2)
     WITH_GC_AT_SAFEPOINTS_ONLY()
     {
 #if defined(LISP_FEATURE_X86_64) && !defined(LISP_FEATURE_WIN32)
-        funcall_alien_callback(arg1, arg2, arg0, th);
+        funcall_alien_callback(arg0, arg1, arg2, th);
 #else
         funcall3(StaticSymbolFunction(ENTER_ALIEN_CALLBACK), arg0,arg1,arg2);
 #endif
@@ -834,7 +902,7 @@ uword_t create_lisp_thread(struct thread* th)
     // Don't use STACK_SIZE_PARAM_IS_A_RESERVATION because
     // dx-allocation accesses the stack non-linearly.
     th->os_thread =
-      _beginthreadex(NULL, thread_control_stack_size, new_thread_trampoline, th,
+      _beginthreadex(NULL, THREAD_CONTROL_STACK_SIZE(th), new_thread_trampoline, th,
                      CREATE_SUSPENDED, &tid);
     bool success = th->os_thread != 0;
     if (success) {

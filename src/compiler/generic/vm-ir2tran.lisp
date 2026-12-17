@@ -1,7 +1,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -37,9 +37,9 @@
 
 (defoptimizer ir2-convert-reffer ((object) node block name offset lowtag)
   (let* ((lvar (node-lvar node))
-         (locs (lvar-result-tns lvar (list (if lvar
-                                               (lvar-type lvar)
-                                               *universal-type*))))
+         (locs (lvar-result-tns lvar (if lvar
+                                         (list (lvar-type lvar))
+                                         (load-time-value (list *universal-type*)))))
          (res (first locs)))
     (vop slot node block (lvar-tn node block object)
          name offset lowtag res)
@@ -63,7 +63,7 @@
 (defoptimizer ir2-convert-casser
     ((object old new) node block name offset lowtag)
   (let* ((lvar (node-lvar node))
-         (locs (lvar-result-tns lvar (list *universal-type*)))
+         (locs (lvar-result-tns lvar (load-time-value (list *universal-type*))))
          (res (first locs)))
     (vop compare-and-swap-slot node block
          (lvar-tn node block object)
@@ -166,7 +166,7 @@
 (defoptimizer ir2-convert-fixed-allocation
               ((&rest args) node block name words type lowtag inits)
   (let* ((lvar (the (not null) (node-lvar node)))
-         (locs (lvar-result-tns lvar (list *universal-type*)))
+         (locs (lvar-result-tns lvar (load-time-value (list *universal-type*))))
          (result (first locs)))
     (emit-fixed-alloc node block name words type lowtag result)
     (let ((allocator-vop (ir2-block-last-vop block))
@@ -177,7 +177,7 @@
 (defoptimizer ir2-convert-variable-allocation
               ((extra &rest args) node block name words type lowtag inits)
   (let* ((lvar (the (not null) (node-lvar node)))
-         (locs (lvar-result-tns lvar (list *universal-type*)))
+         (locs (lvar-result-tns lvar (load-time-value (list *universal-type*))))
          (result (first locs)))
     (if (constant-lvar-p extra)
         (let ((words (+ (lvar-value extra) words)))
@@ -192,7 +192,7 @@
 (defoptimizer ir2-convert-structure-allocation
     ((dd slot-specs &rest args) node block name words type lowtag)
   (let* ((lvar (the (not null) (node-lvar node)))
-         (locs (lvar-result-tns lvar (list *universal-type*)))
+         (locs (lvar-result-tns lvar (load-time-value (list *universal-type*))))
          (result (first locs)))
     (aver (and (constant-lvar-p dd) (constant-lvar-p slot-specs) (= words 1)))
     (aver (= type sb-vm:instance-widetag))
@@ -337,9 +337,11 @@
            '#.(list (sb-vm:saetp-typecode (find-saetp 't))
                     (sb-vm:saetp-typecode (find-saetp 'fixnum))))))
 (defoptimizer (allocate-vector ltn-annotate)
-    ((#+ubsan poisoned type length words) call ltn-policy)
-  (vectorish-ltn-annotate-helper call ltn-policy
-                                 (if (sb-c:msan-unpoison sb-c:*compilation*)
+    ((#+ubsan poisoned type length words) call)
+  (vectorish-ltn-annotate-helper call
+                                 (if #+c-stack-is-control-stack
+                                     (sb-c:msan-unpoison sb-c:*compilation*)
+                                     #-c-stack-is-control-stack nil
                                      'sb-vm::allocate-vector-on-stack+msan-unpoison
                                      'sb-vm::allocate-vector-on-stack)
                                  (cond #-x86-64
@@ -358,7 +360,7 @@
                                `(integer 0 ,(- (/ +backend-page-bytes+ sb-vm:n-word-bytes)
                                                sb-vm:vector-data-offset))))))))
 
-(defun vectorish-ltn-annotate-helper (call ltn-policy dx-template not-dx-template)
+(defun vectorish-ltn-annotate-helper (call dx-template not-dx-template)
   (let* ((args (basic-combination-args call))
          (template-name (if (node-stack-allocate-p call)
                             dx-template
@@ -367,7 +369,7 @@
     (dolist (arg args)
       (setf (lvar-info arg)
             (make-ir2-lvar (primitive-type (lvar-type arg)))))
-    (aver (is-ok-template-use template call (ltn-policy-safe-p ltn-policy)))
+    (aver (is-ok-template-use template call))
     (setf (basic-combination-info call) template)
     (setf (node-tail-p call) nil)
     (dolist (arg args)
@@ -398,8 +400,8 @@
 (progn
   (defoptimizer (%make-list stack-allocate-result) ((length element) node)
     t)
-  (defoptimizer (%make-list ltn-annotate) ((length element) call ltn-policy)
-    (vectorish-ltn-annotate-helper call ltn-policy
+  (defoptimizer (%make-list ltn-annotate) ((length element) call)
+    (vectorish-ltn-annotate-helper call
                                    'sb-vm::allocate-list-on-stack
                                    'sb-vm::allocate-list-on-heap)))
 
@@ -422,14 +424,12 @@
 
 (defun elide-zero-fill (vop)
   (let* ((writer (producer-vop (vop-args vop)))
-         ;; Take the last of the info arguments
-         ;; in case WORDS is also an info argument.
-         (last (car (last (vop-codegen-info vop))))
+         (info (first (vop-codegen-info vop)))
          (value
-          (if last
+          (if info
               (the (or sb-vm:word
                        (member :trap :unbound :safe-default :unsafe-default))
-                   last)
+                   info)
               (return-from elide-zero-fill))) ; :INITIAL-ELEMENT NIL
          (elidep
           (ecase (vop-name writer)
@@ -474,48 +474,3 @@
                     (primitive-object-slots (primitive-object 'array)))
                '(fill-pointer elements data
                  displacement displaced-p displaced-from dimensions)))
-
-(define-vop (touch-object)
-  (:translate touch-object)
-  (:args (object))
-  (:ignore object)
-  (:policy :fast-safe)
-  (:arg-types t)
-  (:generator 0))
-
-#+(or x86 x86-64)
-(define-vop ()
-  (:translate touch-object-identity)
-  (:args (object :scs (descriptor-reg any-reg sap-reg
-                       signed-reg unsigned-reg)
-                 :target res))
-  (:policy :fast-safe)
-  (:results (res :scs (descriptor-reg)))
-  (:generator 0
-    (move res object)))
-
-;;; By pure coincidence, almost all the architectures that lack a +-MODFX vop
-;;; have an instruction named ADD with the same argument order.
-;;; MIPS needs to use ADDU to avoid trapping on overflow.
-#+(or arm mips ppc sparc)
-(define-vop (+-modfx)
-  (:translate +-modfx)
-  (:policy :fast-safe)
-  (:args (x :scs (any-reg)) (y :scs (any-reg)))
-  (:arg-types tagged-num tagged-num)
-  (:results (res :scs (any-reg)))
-  (:result-types fixnum)
-  (:generator 1 (inst #+mips addu #-mips add res x y)))
-
-;;; This vop is safe even if the user calls ALIEN-SAP by hand - the compiler will assert
-;;; the arg to be of type SB-ALIEN-INTERNALS:ALIEN-VALUE (unless checking is dsabled).
-;;; *** produces a bad build on ppc and ppc64 - why? ***
-#+(or arm64 loongarch64 riscv x86 x86-64)
-(define-vop (alien-sap)
-  (:translate alien-sap)
-  (:policy :fast-safe)
-  (:args (x :scs (descriptor-reg)))
-  (:results (r :scs (descriptor-reg)))
-  (:generator 1
-   (loadw r x (+ (get-dsd-index alien-value sb-kernel::sap) instance-slots-offset)
-          instance-pointer-lowtag)))

@@ -7,7 +7,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -34,7 +34,6 @@
 #include "interr.h"
 #include "globals.h"
 #include "interrupt.h"
-#include "validate.h"
 #include "lispregs.h"
 #include "arch.h"
 #include "gc.h"
@@ -51,8 +50,7 @@
 #include "murmur_hash.h"
 #include "incremental-compact.h"
 
-os_vm_size_t dynamic_space_size = DEFAULT_DYNAMIC_SPACE_SIZE;
-os_vm_size_t thread_control_stack_size = DEFAULT_CONTROL_STACK_SIZE;
+size_t dynamic_space_size = DEFAULT_DYNAMIC_SPACE_SIZE;
 
 sword_t (*const scavtab[256])(lispobj *where, lispobj object);
 uword_t gc_copied_nwords, gc_in_situ_live_nwords;
@@ -79,15 +77,15 @@ sword_t (*sizetab[256])(lispobj *where);
 struct weak_pointer *weak_pointer_chain = WEAK_POINTER_CHAIN_END;
 struct cons *weak_vectors;
 
-os_vm_size_t bytes_consed_between_gcs = 12*1024*1024;
+size_t bytes_consed_between_gcs = 12*1024*1024;
 
 #ifdef LISP_FEATURE_PPC64
 // unevenly spaced pointer lowtags
-static void (*scav_ptr[16])(lispobj *where, lispobj object); /* forward decl */
+static sword_t (*scav_ptr[16])(lispobj *where, lispobj object); /* forward decl */
 #define PTR_SCAVTAB_INDEX(ptr) (ptr & 15)
 #else
 // evenly spaced pointer lowtags
-static void (*scav_ptr[4])(lispobj *where, lispobj object); /* forward decl */
+static sword_t (*scav_ptr[4])(lispobj *where, lispobj object); /* forward decl */
 #define PTR_SCAVTAB_INDEX(ptr) ((uint32_t)ptr>>(N_LOWTAG_BITS-2))&3
 #endif
 
@@ -154,6 +152,23 @@ static inline void scav1(lispobj* addr, lispobj object)
           lose("unexpected forwarding pointer in scavenge @ %p", addr);
 #endif
 #endif
+}
+
+//// General boxed object scav/trans/size functions
+
+#define DEF_SCAV_BOXED(suffix, sizer) \
+  static sword_t __attribute__((unused)) \
+  scav_##suffix(lispobj *where, lispobj header) { \
+      return 1 + scavenge(where+1, sizer(header)); \
+  } \
+  static sword_t size_##suffix(lispobj *where) { return 1 + sizer(*where); }
+
+DEF_SCAV_BOXED(boxed, BOXED_NWORDS)
+DEF_SCAV_BOXED(short_boxed, SHORT_BOXED_NWORDS)
+
+static lispobj trans_boxed(lispobj object) {
+    return gc_copy_object(object, 1 + BOXED_NWORDS(*native_pointer(object)),
+                          boxed_region, PAGE_TYPE_BOXED);
 }
 
 inline void gc_scav_pair(lispobj where[2])
@@ -298,11 +313,11 @@ int descriptors_scavenge(lispobj *start, lispobj* end,
 
 /* If 'fun' is provided, then call it on each livened object,
  * otherwise use scav1() */
-void scav_binding_stack(lispobj* where, lispobj* end, void (*fun)(lispobj))
+void bindingstack_vals_visit(lispobj* where, lispobj* end, void (*fun)(lispobj))
 {
     /* The binding stack consists of pairs of words, each holding a value and
      * either a TLS index (if threads), or symbol (if no threads).
-     * Here we scavenge only the entries' values.
+     * Here we scavenge only the 'value' half of a struct binding.
      *
      * Were the TLS index scavenged, it can never cause a symbol to move,
      * let alone be considered live. So we are bug-for-bug compatible regardless
@@ -332,13 +347,16 @@ void scav_binding_stack(lispobj* where, lispobj* end, void (*fun)(lispobj))
                 scav1(&binding->value, binding->value);
     }
 }
-void scan_binding_stack()
+/* Update the 'symbol' half of each binding: follow a forwarding pointer if the
+ * symbol moved, but never liven it. Must run after scavenge_newspace() reaches its
+ * fixpoint. With #+sb-thread, 'symbol' is a TLS index, so this is a no-op. */
+void bindingstack_syms_fix(void)
 {
 #ifndef LISP_FEATURE_SB_THREAD
     struct thread* th;
     for_each_thread(th) { /* 'all' is exactly one */
         struct binding *binding = (struct binding*)th->binding_stack_start;
-        lispobj *end = (lispobj*)get_binding_stack_pointer(th);
+        lispobj *end = get_binding_stack_pointer(th);
         for ( ; (lispobj*)binding < end; ++binding ) {
             if (is_lisp_pointer(binding->symbol) &&
                 forwarding_pointer_p(native_pointer(binding->symbol)))
@@ -485,12 +503,12 @@ static sword_t size_code_blob(lispobj *where)
     return code_total_nwords((struct code*)where);
 }
 
-#if FUN_SELF_FIXNUM_TAGGED
 /* Closures hold a pointer to the raw simple-fun entry address instead of the
  * tagged object so that a native call instruction can be used more easily */
 static sword_t
 scav_closure(lispobj *where, lispobj header)
 {
+#if FUN_SELF_FIXNUM_TAGGED
     struct closure *closure = (struct closure *)where;
     if (closure->fun) {
         lispobj fun = fun_taggedptr_from_self(closure->fun);
@@ -503,8 +521,10 @@ scav_closure(lispobj *where, lispobj header)
     // Payload includes 'fun' which was just looked at, so subtract it.
     scavenge(1 + &closure->fun, payload_words - 1);
     return 1 + payload_words;
-}
+#else
+    return scav_short_boxed(where, header);
 #endif
+}
 
 /*
  * instances
@@ -770,23 +790,6 @@ static sword_t size_consfiller(lispobj *where)
     return 2;
 }
 #endif
-
-//// General boxed object scav/trans/size functions
-
-#define DEF_SCAV_BOXED(suffix, sizer) \
-  static sword_t __attribute__((unused)) \
-  scav_##suffix(lispobj *where, lispobj header) { \
-      return 1 + scavenge(where+1, sizer(header)); \
-  } \
-  static sword_t size_##suffix(lispobj *where) { return 1 + sizer(*where); }
-
-DEF_SCAV_BOXED(boxed, BOXED_NWORDS)
-DEF_SCAV_BOXED(short_boxed, SHORT_BOXED_NWORDS)
-
-static lispobj trans_boxed(lispobj object) {
-    return gc_copy_object(object, 1 + BOXED_NWORDS(*native_pointer(object)),
-                          boxed_region, PAGE_TYPE_BOXED);
-}
 
 /* Symbol */
 
@@ -1823,7 +1826,7 @@ cull_weak_hash_table_bucket(struct hash_table *hash_table,
 #ifdef LISP_FEATURE_MARK_REGION_GC
                 mr_preserve_leaf(cons->car);
 #else
-                if (!compacting_p()) gc_mark_obj(cons->car);
+                if (!compacting_p()) gc_mark_obj_no_enq(cons->car);
 #endif
             } else { // small values
                 cons = (struct cons*)
@@ -1844,7 +1847,7 @@ cull_weak_hash_table_bucket(struct hash_table *hash_table,
 #ifdef LISP_FEATURE_MARK_REGION_GC
             mr_preserve_leaf(hash_table->smashed_cells);
 #else
-            if (!compacting_p()) gc_mark_obj(hash_table->smashed_cells);
+            if (!compacting_p()) gc_mark_obj_no_enq(hash_table->smashed_cells);
 #endif
 
         } else {
@@ -2316,19 +2319,31 @@ scrub_control_stack()
 void
 scrub_thread_control_stack(struct thread *th)
 {
-    os_vm_address_t guard_page_address = CONTROL_STACK_GUARD_PAGE(th);
-    os_vm_address_t hard_guard_page_address = CONTROL_STACK_HARD_GUARD_PAGE(th);
 #ifdef LISP_FEATURE_C_STACK_IS_CONTROL_STACK
     /* On these targets scrubbing from C is a bad idea, so we punt to
      * a routine in $ARCH-assem.S. */
-    extern void arch_scrub_control_stack(struct thread *, os_vm_address_t, os_vm_address_t, unsigned)
+    extern void arch_scrub_control_stack(os_vm_address_t)
 #ifdef LISP_FEATURE_X86_64
         __attribute__((sysv_abi))
 #endif
         ;
-    arch_scrub_control_stack(th, guard_page_address, hard_guard_page_address, STACK_GUARD_SIZE);
+    os_vm_address_t guard_upper_bound =
+        th->state_word.control_stack_guard_page_protected
+        ? CONTROL_STACK_RETURN_GUARD_PAGE(th)
+        : CONTROL_STACK_RETURN_GUARD_PAGE(th) + STACK_GUARD_SIZE;
+    arch_scrub_control_stack(guard_upper_bound);
 #else
+    os_vm_address_t guard_page_address = CONTROL_STACK_GUARD_PAGE(th);
+    os_vm_address_t hard_guard_page_address = CONTROL_STACK_HARD_GUARD_PAGE(th);
     os_vm_address_t sp = (os_vm_address_t)access_control_stack_pointer(th);
+    int reprotect = 0;
+    if (!th->state_word.control_stack_guard_page_protected &&
+        th != get_sb_vm_thread()) {
+        reprotect = 1;
+        protect_control_stack_return_guard_page(0, th);
+    }
+
+
 #ifdef LISP_FEATURE_STACK_GROWS_DOWNWARD_NOT_UPWARD
     os_vm_address_t start = guard_page_address + STACK_GUARD_SIZE;
     if (!th->state_word.control_stack_guard_page_protected) {
@@ -2360,6 +2375,9 @@ scrub_thread_control_stack(struct thread *th)
     gc_assert(sp <= end);
     memset(sp, 0, end - sp);
 #endif
+    if (reprotect) {
+        protect_control_stack_return_guard_page(1, th);
+    }
 #endif /* LISP_FEATURE_C_STACK_IS_CONTROL_STACK */
 }
 
@@ -2461,7 +2479,7 @@ static void push_in_ordinary_list(struct symbol* list_holder, lispobj element)
 #ifdef LISP_FEATURE_MARK_REGION_GC
     set_allocation_bit_mark(cons);
 #else
-    if (!compacting_p()) gc_mark_obj(new);
+    if (!compacting_p()) gc_mark_obj_no_enq(new);
 #endif
 }
 static void push_in_alist(struct symbol* list_holder, lispobj key, lispobj val)
@@ -2473,7 +2491,7 @@ static void push_in_alist(struct symbol* list_holder, lispobj key, lispobj val)
 #ifdef LISP_FEATURE_MARK_REGION_GC
     set_allocation_bit_mark(cons);
 #else
-    if (!compacting_p()) gc_mark_obj(pair);
+    if (!compacting_p()) gc_mark_obj_no_enq(pair);
 #endif
     push_in_ordinary_list(list_holder, pair);
 }
@@ -3244,7 +3262,7 @@ void remember_all_permgen()
     permgen_remset_count = 0;
 }
 
-void illegal_linkage_space_call() {
+void illegal_linkage_space_call(void) {
     lose("jumped via obsolete linkage entry");
 }
 
@@ -3309,3 +3327,16 @@ char* vm_thread_name(struct thread* th)
     if (simple_base_string_p(name)) return vector_sap(name);
     return "?";
 }
+
+#ifdef LISP_FEATURE_TLS_BASED_MV_RETURN
+int thread_mv_cell_count(struct thread* th)
+{
+    int limit = (int)(sizeof th->mv_return_values / sizeof (lispobj));
+    int count = fixnum_value(th->state_word.mv_count) - REGISTER_ARG_COUNT;
+    if (count > limit) count = limit;
+    if (count < 0) count = 0;
+    // scrub unused cells
+    memset(&th->mv_return_values[count], 0, (limit-count)<<WORD_SHIFT);
+    return count;
+}
+#endif

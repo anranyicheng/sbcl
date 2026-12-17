@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -622,12 +622,6 @@
                 (interpreted-apply function args)))
       function))
 
-(defmethod print-object ((obj interpreted-function) stream)
-  (print-unreadable-object (obj stream
-                            :identity (not (interpreted-function-name obj)))
-    (format stream "~A ~A" '#:interpreted-function
-            (interpreted-function-name obj))))
-
 ;;; Create an interpreted function from the lambda-form EXP evaluated
 ;;; in the environment ENV.
 (defun eval-lambda (exp env)
@@ -1010,7 +1004,7 @@
 (defun eval-load-time-value (body env)
   (program-destructuring-bind (form &optional read-only-p) body
     (declare (ignore read-only-p))
-    (%eval form env)))
+    (values (%eval form env))))
 
 (defun eval-locally (body env)
   (multiple-value-bind (body documentation declarations)

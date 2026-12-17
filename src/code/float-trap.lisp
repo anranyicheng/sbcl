@@ -6,7 +6,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -63,9 +63,9 @@
                                  (accrued-exceptions nil accrued-x-p)
                                  (fast-mode nil fast-mode-p)
                                  #+x86 (precision nil precisionp))
-  "This function sets options controlling the floating-point
-hardware. If a keyword is not supplied, then the current value is
-preserved. Possible keywords:
+  "Set options controlling the floating-point hardware.
+If a keyword is not supplied, then the current value is preserved.
+Possible keywords:
 
  :TRAPS
    A list of the exception conditions that should cause traps.
@@ -123,11 +123,11 @@ in effect."
   (values))
 
 (defun get-floating-point-modes ()
-  "This function returns a list representing the state of the floating
-point modes. The list is in the same format as the &KEY arguments to
+  "Return a list representing the state of the floating point modes.
+The list is in the same format as the &KEY arguments to
 SET-FLOATING-POINT-MODES, i.e.
 
-  (apply #'set-floating-point-modes (get-floating-point-modes))
+    (apply #'set-floating-point-modes (get-floating-point-modes))
 
 sets the floating point modes to their current values (and thus is a no-op)."
   (flet ((exc-keys (bits)
@@ -174,12 +174,6 @@ sets the floating point modes to their current values (and thus is a no-op)."
 (defun float-deinit ()
   (setf *saved-floating-point-modes* (get-floating-point-modes)))
 
-;;; Return true if any of the named traps are currently trapped, false
-;;; otherwise.
-(defmacro current-float-trap (&rest traps)
-  `(logtest ,(dpb (float-trap-mask traps) float-traps-byte 0)
-            (floating-point-modes)))
-
 ;;; SIGFPE code to floating-point error
 #-win32
 (defconstant-eqx +sigfpe-code-error-alist+
@@ -203,6 +197,8 @@ sets the floating point modes to their current values (and thus is a no-op)."
 (defun sigfpe-handler (signal info context)
   (declare (ignore signal))
   (declare (type system-area-pointer info))
+  #+loongarch64
+  (setf (floating-point-modes) (logand (floating-point-modes) #x001f031f))
   (let ((code (sb-unix::siginfo-code info)))
     (multiple-value-bind (op operands) (sb-di::decode-arithmetic-error-operands context)
       (with-interrupts
@@ -248,14 +244,16 @@ sets the floating point modes to their current values (and thus is a no-op)."
         ;; actually used to cause the exception to be delivered, and
         ;; which can be set from user code.  Compute the mask here,
         ;; and clear them below.
-        #+mips (cause-mask (dpb (lognot (float-trap-mask traps))
-                                float-exceptions-byte #xffffffff))
+        #+(or mips loongarch64)
+        (cause-mask (dpb (lognot (float-trap-mask traps))
+                         float-exceptions-byte #xffffffff))
         (orig-modes (gensym)))
     #+ppc64
-    (unless (logbitp float-invalid-trap-bit (ldb float-sticky-bits exception-mask))
-      ;; float-invalid-trap-bit is just a summary of this bits which
-      ;; all have to be cleared invidually.
-      (setf (ldb float-invalid-byte exception-mask) 0))
+    (unless (logtest float-invalid-trap-bit (ldb float-sticky-bits exception-mask))
+      ;; float-invalid-trap-bit is just a summary of these bits which
+      ;; all have to be cleared and restored individually.
+      (setf (ldb float-invalid-byte exception-mask) 0
+            (ldb float-invalid-byte exceptions) -1))
     `(let ((,orig-modes (floating-point-modes)))
        (unwind-protect
             (progn
@@ -267,4 +265,4 @@ sets the floating point modes to their current values (and thus is a no-op)."
                (logior (logand ,orig-modes ,(logior traps exceptions))
                        (logand (floating-point-modes)
                                ,(logand trap-mask exception-mask
-                                        #+mips cause-mask))))))))
+                                        #+(or mips loongarch64) cause-mask))))))))

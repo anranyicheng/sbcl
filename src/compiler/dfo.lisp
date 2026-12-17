@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -14,8 +14,6 @@
 
 ;;; An entry point is reachable if:
 ;;;   - Its home lambda is of KIND :TOPLEVEL.
-;;;   - Its home lambda is LAMBDA-HAS-EXTERNAL-REFERENCES-P true (from
-;;;     COMPILE or possibly other causes).
 ;;;   - Its home lambda is either referenced from a reachable block in
 ;;;     the same component or referenced from a different component.
 (defun entry-point-reached-p (ep)
@@ -24,7 +22,6 @@
     (if (bind-p start-node)
         (let ((fun (bind-lambda start-node)))
           (or (functional-kind-eq fun toplevel)
-              (lambda-has-external-references-p fun)
               (let ((component (block-component ep)))
                 (some (lambda (ref)
                         ;; The REF could have been deleted, in which
@@ -125,15 +122,6 @@
     (dolist (succ (block-succ block))
       (find-dfo-aux succ head component mark-only))
     (unless mark-only
-      ;; Order local functions after a call to it for constraint propagation
-      (let ((last (block-last block))
-            fun)
-        (when (and (combination-p last)
-                   (eq (combination-kind last) :local)
-                   (functional-kind-eq (setf fun (combination-lambda last))
-                                       nil assignment optional cleanup))
-          (find-dfo-aux (lambda-block fun) head component)))
-
       (remove-from-dfo block)
       (add-to-dfo block head)))
   (values))
@@ -208,9 +196,8 @@
 ;;; to XEP lambdas. We can ignore references to XEPs that appear in
 ;;; :TOPLEVEL components, since environment analysis goes to special
 ;;; effort to allow closing over of values from a separate top level
-;;; component. (And now that HAS-EXTERNAL-REFERENCES-P-ness
-;;; generalizes :TOPLEVEL-ness, we ignore those too.) All other
-;;; references must cause components to be joined.
+;;; component. All other references must cause components to be
+;;; joined.
 ;;;
 ;;; References in deleted functions are also ignored, since this code
 ;;; will be deleted eventually.
@@ -218,11 +205,8 @@
   (collect ((res))
     (dolist (ref (leaf-refs fun))
       (let* ((home (node-home-lambda ref))
-             (home-kind (functional-kind home))
-             (home-externally-visible-p
-               (or (eql home-kind (functional-kind-attributes toplevel))
-                   (functional-has-external-references-p home))))
-        (unless (or (and home-externally-visible-p
+             (home-kind (functional-kind home)))
+        (unless (or (and (eql home-kind (functional-kind-attributes toplevel))
                          (functional-kind-eq fun external))
                     (eql home-kind (functional-kind-attributes deleted)))
           (res home))))
@@ -235,7 +219,7 @@
 ;;; that we find to be related. Return whatever COMPONENT we actually
 ;;; merged into.
 ;;;
-;;; (Note: The analogous CMU CL code only scavenged call-based
+;;; (Note: The analogous CMUCL code only scavenged call-based
 ;;; dependencies, not closure dependencies. That seems to've been by
 ;;; oversight, not by design, as per the bug reported by WHN on
 ;;; cmucl-imp ca. 2001-11-29 and explained by DTC shortly after.)
@@ -355,21 +339,8 @@
       (unless (eq (block-next (component-head component))
                   (component-tail component))
         (let* ((funs (component-lambdas component))
-               (has-top (find (functional-kind-attributes toplevel) funs :key #'functional-kind))
-               (has-external-references
-                 (some #'functional-has-external-references-p funs)))
-          (cond (;; The FUNCTIONAL-HAS-EXTERNAL-REFERENCES-P concept
-                 ;; is newer than the rest of this function, and
-                 ;; doesn't really seem to fit into its mindset. Here
-                 ;; we mark components which contain such FUNCTIONs
-                 ;; them as :COMPLEX-TOPLEVEL, since they do get
-                 ;; executed at run time, and since it's not valid to
-                 ;; delete them just because they don't have any
-                 ;; references from pure :TOPLEVEL components. -- WHN
-                 has-external-references
-                 (setf (component-kind component) :complex-toplevel)
-                 (non-top component))
-                ((or (some #'has-xep-or-nlx funs)
+               (has-top (find (functional-kind-attributes toplevel) funs :key #'functional-kind)))
+          (cond ((or (some #'has-xep-or-nlx funs)
                      (and has-top (rest funs)))
                  (setf (component-name component) (find-component-name component))
                  (non-top component)
@@ -409,7 +380,8 @@
             (let ((res (dfo-scavenge-dependency-graph component-lambda
                                                       new)))
               (when (eq res new)
-                (aver (not (member new (components))))
+                ;; This aver is slow.
+                ;;(aver (not (member new (components))))
                 (components new)
                 (setq new (make-empty-component)))))
           (aver (eq (component-kind initial-component) :initial))

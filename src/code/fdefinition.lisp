@@ -6,7 +6,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -42,6 +42,10 @@
   ;; Technically the ALLOW-ATOM argument of NIL isn't needed, but
   ;; the compiler isn't figuring out not to test SYMBOLP twice in a row.
   (with-globaldb-name (key1 key2 nil) name
+      :specialized
+      (return-from find-fdefn
+        (awhen (info :function :specialized-xep (second name))
+          (find name (specxep-info-fdefns it) :key #'fdefn-name :test #'equal)))
       :hairy
       (awhen (get-fancily-named-fdefn name nil)
         (return-from find-fdefn it))
@@ -117,6 +121,15 @@
           (let ((fdefn (with-globaldb-name (key1 key2) name
                         :simple (get-info-value-initializing
                                  :function :definition name (new name))
+                        :specialized
+                        (let* ((holder (ensure-specxep-info-holder name))
+                               (list (specxep-info-fdefns holder))
+                               new)
+                          (loop (let ((found (find name list :key #'fdefn-name :test #'equal)))
+                                  (if found (return found)))
+                                (unless new (setq new (new name)))
+                                (let ((old (cas (specxep-info-fdefns holder) list (cons new list))))
+                                  (if (eq old list) (return new) (setq list old)))))
                         :hairy (get-fancily-named-fdefn name #'new))))
             ;; Slot accessors spring into existence as soon as a reference
             ;; is made to the respective fdefn, but we can't do this in
@@ -124,6 +137,8 @@
             ;; which would recurse, as the fdefn would not have been
             ;; installed yet.
             (when (and made-new
+                       ;; I hope that (and think) this is idempotent. A racing thread
+                       ;; could install the fdefn even if MADE-NEW is true, right?
                        (typep name '(cons (eql sb-pcl::slot-accessor))))
               (sb-pcl::ensure-accessor name))
             fdefn))))))
@@ -140,9 +155,8 @@
       (clear-info :function :type name))))
 
 ;;; Return the fdefn-fun of NAME's fdefinition including any
-;;; encapsulations.  This is the core of the implementation of the standard
-;;; FDEFINITION function, but as we've defined FDEFINITION, that
-;;; strips encapsulations.
+;;; encapsulations. This is the core of the implementation of the
+;;; standard FDEFINITION function.
 (defun %coerce-name-to-fun (name)
   (typecase name
     ((and symbol (not null))
@@ -202,7 +216,11 @@
 (setf (symbol-function '%coerce-callable-for-call) (symbol-function '%coerce-callable-to-fun))
 
 
-;;;; definition encapsulation
+;;;; Function definition encapsulation
+;;;;
+;;;; The API is based on names to allow the associated function object
+;;;; to be changed. We do this for normal functions. For generic
+;;;; functions, we mutate the object.
 
 (defstruct (encapsulation-info (:constructor make-encapsulation-info
                                              (type definition))
@@ -269,14 +287,13 @@
                               (declare (ignore args))
                               (error "~S is undefined" name))))
                        (copy-structure existing)))
-             (specialized-xep (info :function :specialized-xep name))
+             (specialization (fname-has-specialized-xep-p name))
              (closure (named-lambda encapsulation (&rest args)
                         (apply function (encapsulation-info-definition info)
                                args))))
-        (when specialized-xep
-          (let* ((xep-name
-                   `(specialized-xep ,name ,@specialized-xep))
-                 (xep-fun (name->fun xep-name)))
+        (when specialization
+          (let* ((specialized-name `(specialized-xep ,name ,@specialization))
+                 (xep-fun (name->fun specialized-name)))
             (when xep-fun
               (setf (encapsulation-info-specialized-xep info) xep-fun)
               (remove-specialized-xep name nil))))
@@ -287,7 +304,7 @@
             (fset name closure))))))
 
 (defun unencapsulate (name type)
-  "Removes NAME's encapsulation of the specified TYPE if such exists."
+  "Remove NAME's encapsulation of the specified TYPE if such exists."
   (let ((fun (name->fun name)))
     (if (typep fun 'generic-function)
         (unencapsulate-generic-function fun type)
@@ -303,55 +320,41 @@
               (when specialized-xep
                 (fset (%fun-name specialized-xep) specialized-xep)))))))))
 
+(defun unencapsulated-function (function)
+  "Return the innermost function within any encapsulations of the
+  function designated by FUNCTION. The identity of the returned
+  function is not affected by encapsulations.
+
+  Note that the unencapsulated function may be EQ to the designated
+  function even in the presence of encapsulations. For generic
+  functions, this is currently always the case."
+  (let ((fun (if (functionp function)
+                 function
+                 (fdefinition function))))
+    (loop
+      (let ((encap-info (encapsulation-info fun)))
+        (if encap-info
+            (setf fun (encapsulation-info-definition encap-info))
+            (return fun))))))
 
 ;;;; FDEFINITION
 
-;;; KLUDGE: Er, it looks as though this means that
-;;;    (FUNCALL (FDEFINITION 'FOO))
-;;; doesn't do the same thing as
-;;;    (FUNCALL 'FOO),
-;;; and (SYMBOL-FUNCTION 'FOO) isn't in general the same thing
-;;; as (FDEFINITION 'FOO). That doesn't look like ANSI behavior to me.
-;;; Look e.g. at the ANSI definition of TRACE: "Whenever a traced
-;;; function is invoked, information about the call, ..". Try this:
-;;;   (DEFUN FOO () (PRINT "foo"))
-;;;   (TRACE FOO)
-;;;   (FUNCALL 'FOO)
-;;;   (FUNCALL (FDEFINITION 'FOO))
-;;; What to do? ANSI says TRACE "Might change the definitions of the
-;;; functions named by function-names." Might it be OK to just get
-;;; punt all this encapsulation stuff and go back to a simple but
-;;; correct implementation of TRACE? We'd lose the ability to redefine
-;;; a TRACEd function and keep the trace in place, but that seems
-;;; tolerable to me. (Is the wrapper stuff needed for anything else
-;;; besides TRACE?)
-;;;
-;;; The only problem I can see with not having a wrapper: If tracing
-;;; EQ, EQL, EQUAL, or EQUALP causes its function address to change,
-;;; it will mess up the MAKE-HASH-TABLE logic which uses EQ tests
-;;; on those function values. But given the ANSI statement about
-;;; TRACE causing things to change, that doesn't seem too unreasonable;
-;;; and we might even be able to forbid tracing these functions.
-;;; -- WHN 2001-11-02
 (defun fdefinition (name)
-  "Return name's global function definition taking care to respect any
-   encapsulations and to return the innermost encapsulated definition.
-   This is SETF'able."
+  "Return the global function associated with NAME. SETFable.
+
+  Note that encapsulations (e.g. by TRACE and SB-PROFILE:PROFILE)
+  can change the global function definition. FDEFINITION always returns
+  outermost encapsulation. SB-EXT:UNENCAPSULATED-FUNCTION may be used
+  to get the innermost function.
+
+  When SETFed, NAME's encapsulations are kept and the innermost
+  encapsulated function is replaced by the new value (stripped from
+  any encapsulations)."
   (declare (explicit-check))
   ;; %COERCE-NAME-TO-FUN signals an error for macros and special operators,
   ;; but FDEFINITION should not, so pick off symbols using %SYMBOL-FUNCTION.
-  (strip-encapsulation (or (and (symbolp name) (%symbol-function name))
-                           (%coerce-name-to-fun name))))
-(defun strip-encapsulation (fun)
-    (loop
-     (let ((encap-info (encapsulation-info fun)))
-       (if encap-info
-           (setf fun (encapsulation-info-definition encap-info))
-           (return fun)))))
-
-(define-load-time-global *setf-fdefinition-hook* nil
-  "A list of functions that (SETF FDEFINITION) invokes before storing the
-   new value. The functions take the function name and the new value.")
+  (or (and (symbolp name) (%symbol-function name))
+      (%coerce-name-to-fun name)))
 
 ;; Reject any "object of implementation-dependent nature" that
 ;; so happens to be a function in SBCL, but which must not be
@@ -364,23 +367,20 @@
            :format-arguments (list object setter))))
 
 (defun remove-specialized-xep (name &optional (clear-info t))
-  (let ((xep (info :function :specialized-xep name)))
-    (when xep
-      (let* ((xep-name
-               `(specialized-xep ,name ,@xep))
-             (fdefn (find-fdefn xep-name)))
+  (binding* ((holder (info :function :specialized-xep name) :exit-if-null)
+             (specialization (specxep-info-specialization holder)))
+    (when specialization
+      (let* ((specialized-name `(specialized-xep ,name ,@specialization))
+             (fdefn (find-fdefn specialized-name)))
         (when fdefn
-          (fset fdefn
-                (compile nil (make-specialized-xep-stub name xep xep-name))))
+          (fset fdefn (compile nil (stub-lexpr-for-specialized-name specialized-name))))
         (when clear-info
-          (clear-info :function :specialized-xep name)
-          (undefine-fun-name xep-name))))))
+          (setf (specxep-info-specialization holder) nil))))))
 
 (defun setf-fdefinition (new-value name clear-specialized-xep)
   (declare (type function new-value) (optimize (safety 1)))
   (declare (explicit-check))
-  (err-if-unacceptable-function new-value '(setf fdefinition))
-  (setq new-value (strip-encapsulation new-value))
+  (setq new-value (unencapsulated-function new-value))
   (with-single-package-locked-error (:symbol name "setting fdefinition of ~A")
     (maybe-clobber-ftype name new-value)
 
@@ -420,6 +420,7 @@
   "Set NAME's global function definition."
   (declare (type function new-value) (optimize (safety 1)))
   (declare (explicit-check))
+  (err-if-unacceptable-function new-value '(setf fdefinition))
   (setf-fdefinition new-value name t))
 
 ;;;; FBOUNDP and FMAKUNBOUND

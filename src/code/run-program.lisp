@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -14,7 +14,7 @@
 
 ;;;; hacking the Unix environment
 ;;;;
-;;;; In the original CMU CL code that LOAD-FOREIGN is derived from, the
+;;;; In the original CMUCL code that LOAD-FOREIGN is derived from, the
 ;;;; Unix environment (as in "man environ") was represented as an
 ;;;; alist from keywords to strings, so that e.g. the Unix environment
 ;;;;   "SHELL=/bin/bash" "HOME=/root" "PAGER=less"
@@ -34,7 +34,7 @@
 ;;;; to the C-level representation. I.e., in the example above,
 ;;;; the SBCL representation is
 ;;;;   '("SHELL=/bin/bash" "HOME=/root" "PAGER=less")
-;;;; CMU CL's implementation is currently supported to help with porting.
+;;;; CMUCL's implementation is currently supported to help with porting.
 ;;;;
 ;;;; It's not obvious that this code belongs here (instead of e.g. in
 ;;;; unix.lisp), since it has only a weak logical connection with
@@ -47,7 +47,7 @@
 
 #-win32
 (defun posix-environ ()
-  "Return the Unix environment (\"man environ\") as a list of SIMPLE-STRINGs."
+  "Return the Unix environment as a list of SIMPLE-STRINGs. See `environ(7)`."
   (c-strings->string-list (extern-alien environ (* c-string))))
 
 #+win32
@@ -91,7 +91,7 @@
      (alien-funcall (extern-alien "GetEnvironmentStrings"
                                   (function system-area-pointer))))))
 
-;;; Convert from a CMU CL representation of a Unix environment to a
+;;; Convert from a CMUCL representation of a Unix environment to a
 ;;; SBCL representation.
 (defun unix-environment-sbcl-from-cmucl (cmucl)
   (mapcar
@@ -166,12 +166,12 @@
   `(with-system-mutex (*active-processes-lock*)
      ,@body))
 
-(deftype process-status ()
+(deftype %process-status ()
   '(member :running :stopped :exited :signaled))
 
 (defstruct (process (:copier nil))
   (pid     nil :type word :read-only t) ; PID of child process
-  (%status nil :type process-status)
+  (%status nil :type %process-status)
   %exit-code                            ; either exit code or signal
   core-dumped                           ; T if a core image was dumped
   #-win32 pty                           ; stream to child's pty, or NIL
@@ -209,7 +209,8 @@
 
 (defun process-status (process)
   "Return the current status of PROCESS.  The result is one of :RUNNING,
-   :STOPPED, :EXITED, :SIGNALED."
+   :STOPPED (e.g. suspended by a `\\\\SIGSTOP` signal), :EXITED,
+   :SIGNALED (exited due to a fatal signal)."
   (get-processes-status-changes)
   (process-%status process))
 
@@ -266,8 +267,8 @@ The function is called with PROCESS as its only argument."
 
 (defun process-wait (process &optional check-for-stopped)
   "Wait for PROCESS to quit running for some reason. When
-CHECK-FOR-STOPPED is T, also returns when PROCESS is stopped. Returns
-PROCESS."
+CHECK-FOR-STOPPED is T, also returns when PROCESS-STATUS is :STOPPED.
+Returns PROCESS."
   (declare (ignorable check-for-stopped))
   #+win32
   (sb-win32::win32-process-wait process)
@@ -290,8 +291,9 @@ PROCESS."
 #-win32
 (defun process-kill (process signal &optional (whom :pid))
   "Hand SIGNAL to PROCESS. If WHOM is :PID, use the kill Unix system call. If
-   WHOM is :PROCESS-GROUP, use the killpg Unix system call.
-   Returns T if successful, otherwise returns NIL and error number (two values)."
+   WHOM is :PROCESS-GROUP, use the `killpg(1)` Unix system call.
+   Returns T if successful, otherwise returns NIL and error
+   number (two values)."
   (let ((pid (process-pid process)))
     (let ((result (ecase whom
                     (:process-group
@@ -591,7 +593,8 @@ should not be used."
   (pty-name c-string)
   (channel (array int 2))
   (dir c-string)
-  (preserve-fds (* int)))
+  (preserve-fds (* int))
+  (n-preserve-fds int))
 
 #+os-provides-posix-spawn
 (define-alien-routine pspawn
@@ -717,10 +720,7 @@ should not be used."
 (defun run-program (program args
                     &key
                       (env nil env-p)
-                      (environment
-                       (when env-p
-                         (unix-environment-sbcl-from-cmucl env))
-                       environment-p)
+                      (environment nil environment-p)
                       (wait t)
                       search
                       #-win32 pty
@@ -737,7 +737,7 @@ should not be used."
                       #+win32 (escape-arguments t)
                       #+win32 (window nil)
                       #+os-provides-posix-spawn use-posix-spawn) ;; experimental
-  "RUN-PROGRAM creates a new process specified by PROGRAM.
+  "Create a new OS process specified by PROGRAM.
 ARGS is a list of strings to be passed literally to the new program.
 In POSIX environments, this list becomes the array supplied as the second
 parameter to the execv() or execvp() system call, each list element becoming
@@ -752,102 +752,146 @@ default external format for streams.
 RUN-PROGRAM will return a PROCESS structure. See the CMU Common Lisp
 Users Manual for details about the PROCESS structure.
 
-   Notes about Unix environments (as in the :ENVIRONMENT and :ENV args):
+Notes about Unix environments (as in the :ENVIRONMENT and :ENV args):
 
-   - The SBCL implementation of RUN-PROGRAM, like Perl and many other
-     programs, but unlike the original CMU CL implementation, copies
-     the Unix environment by default.
-   - Running Unix programs from a setuid process, or in any other
-     situation where the Unix environment is under the control of someone
-     else, is a mother lode of security problems. If you are contemplating
-     doing this, read about it first. (The Perl community has a lot of good
-     documentation about this and other security issues in script-like
-     programs.)
+- The SBCL implementation of RUN-PROGRAM, like Perl and many other
+  programs, but unlike the original \\CMUCL implementation, copies
+  the Unix environment by default.
 
-   The &KEY arguments have the following meanings:
-   :ENVIRONMENT
-      a list of STRINGs describing the new Unix environment
-      (as in \"man environ\"). The default is to copy the environment of
-      the current process.
-   :ENV
-      an alternative lossy representation of the new Unix environment,
-      for compatibility with CMU CL
-   :SEARCH
-      Look for PROGRAM in each of the directories in the child's $PATH
-      environment variable.  Otherwise an absolute pathname is required.
-   :WAIT
-      If non-NIL (default), wait until the created process finishes.  If
-      NIL, continue running Lisp until the program finishes.
-   :PTY (not supported on win32)
-      Either T, NIL, or a stream.  Unless NIL, the subprocess is established
-      under a PTY.  If :pty is a stream, all output to this pty is sent to
-      this stream, otherwise the PROCESS-PTY slot is filled in with a stream
-      connected to pty that can read output and write input.
-   :INPUT
-      Either T, NIL, a pathname, a stream, or :STREAM.
-      T: the standard input for the current process is inherited.
-      NIL: /dev/null (nul on win32) is used.
-      pathname: the specified file is used.
-      stream: all the input is read from that stream and sent to the
+- Running Unix programs from a setuid process, or in any other
+  situation where the Unix environment is under the control of someone
+  else, is a mother lode of security problems. If you are
+  contemplating doing this, read about it first. (The Perl community
+  has a lot of good documentation about this and other security issues
+  in script-like programs.)
+
+The &KEY arguments have the following meanings:
+
+- :ENVIRONMENT
+
+    A list of STRINGs describing the new Unix environment
+    (see `environ(7)`). The default is to copy the environment of
+    the current process.
+
+- :ENV
+
+    An old, lossy representation of the new Unix environment, for
+    compatibility with \\CMUCL. If given, :ENVIRONMENT defaults to
+    this (converted to the new format). It is an error to specify both
+    :ENV and :ENVIRONMENT.
+
+- :SEARCH
+
+    Look for PROGRAM in each of the directories in the child's
+    `\\\\$PATH` environment variable. Otherwise an absolute pathname
+    is required.
+
+- :WAIT
+
+    If non-NIL (default), wait until the created process finishes. If
+    NIL, continue running Lisp until the program finishes.
+
+- :PTY (not supported on win32)
+
+    Either T, NIL, or a stream. Unless NIL, the subprocess is
+    established under a PTY. If :PTY is a stream, all output to this
+    pty is sent to this stream, otherwise the PROCESS-PTY slot is
+    filled in with a stream connected to pty that can read output and
+    write input.
+
+- :INPUT
+
+    Either T, NIL (the default), a pathname, a stream, or :STREAM.
+
+    - T: the standard input for the current process is inherited.
+    - NIL: `/dev/null` (nul on win32) is used.
+    - Pathname: the specified file is used.
+    - Stream: all the input is read from that stream and sent to the
       subprocess.
-      :STREAM: the PROCESS-INPUT slot is filled in with a stream that sends
-      its output to the process.
-      Defaults to NIL.
-   :IF-INPUT-DOES-NOT-EXIST (when :INPUT is the name of a file)
-      can be one of:
-         :ERROR to generate an error
-         :CREATE to create an empty file
-         NIL (the default) to return NIL from RUN-PROGRAM
-   :OUTPUT
-      Either T, NIL, a pathname, a stream, or :STREAM.
-      T: the standard output for the current process is inherited.
-      NIL: /dev/null (nul on win32) is used.
-      pathname: the specified file is used.
-      stream: all the output from the process is written to this stream.
-      :STREAM: the PROCESS-OUTPUT slot is filled in with a stream that can be
-      read to get the output.
-      Defaults to NIL.
-   :ERROR
-      Same as :OUTPUT, additionally accepts :OUTPUT, making all error
-      output routed to the same place as normal output.
-      Defaults to :OUTPUT.
-   :IF-OUTPUT-EXISTS (when :OUTPUT is the name of a file)
-      can be one of:
-         :ERROR (the default) to generate an error
-         :SUPERSEDE to supersede the file with output from the program
-         :APPEND to append output from the program to the file
-         NIL to return NIL from RUN-PROGRAM, without doing anything
-   :IF-ERROR-EXISTS
-      Same as :IF-OUTPUT-EXISTS, controlling :ERROR output to files.
-      Ignored when :ERROR :OUTPUT.
-      Defaults to :ERROR.
-   :STATUS-HOOK
-      This is a function the system calls whenever the status of the
-      process changes.  The function takes the process as an argument.
-   :EXTERNAL-FORMAT
-      The external-format to use for :INPUT, :OUTPUT, and :ERROR :STREAMs.
-   :DIRECTORY
-      Specifies the directory in which the program should be run.
-      NIL (the default) means the directory is unchanged.
+    - :STREAM: the PROCESS-INPUT slot is filled in with a stream that
+      sends its output to the process.
 
-   :PRESERVE-FDS
-      A sequence of file descriptors which should remain open in the child
-      process.
+- :IF-INPUT-DOES-NOT-EXIST (when :INPUT is the name of a file)
 
-   Windows specific options:
-   :ESCAPE-ARGUMENTS (default T)
-      Controls escaping of the arguments passed to CreateProcess.
-   :WINDOW (default NIL)
-      When NIL, the subprocess decides how it will display its window. The
-      following options control how the subprocess window should be displayed:
-      :HIDE, :SHOW-NORMAL, :SHOW-MAXIMIZED, :SHOW-MINIMIZED, :SHOW-NO-ACTIVATE,
-      :SHOW-MIN-NO-ACTIVE, :SHOW-NA.
-      Note: console application subprocesses may or may not display a console
-      window depending on whether the SBCL runtime is itself a console or GUI
-      application. Invoke CMD /C START to consistently display a console window
-      or use the :WINDOW :HIDE option to consistently hide the console window."
+    It is one of:
+
+    - :ERROR to generate an error
+    - :CREATE to create an empty file
+    - NIL (the default) to return NIL from RUN-PROGRAM
+
+- :OUTPUT
+
+    Either T, NIL (the default), a pathname, a stream, or :STREAM.
+
+    - T: the standard output for the current process is inherited.
+    - NIL: `/dev/null` (nul on win32) is used.
+    - Pathname: the specified file is used.
+    - Stream: all the output from the process is written to this stream.
+    - :STREAM: the PROCESS-OUTPUT slot is filled in with a stream that
+      can be read to get the output.
+
+- :ERROR
+
+    Same as :OUTPUT, additionally accepts :OUTPUT, making all error
+    output routed to the same place as normal output. Defaults to
+    :OUTPUT.
+
+- :IF-OUTPUT-EXISTS (when :OUTPUT is the name of a file)
+
+    It is one of:
+
+    - :ERROR (the default) to generate an error
+    - :SUPERSEDE to supersede the file with output from the program
+    - :APPEND to append output from the program to the file
+    - NIL to return NIL from RUN-PROGRAM, without doing anything
+
+- :IF-ERROR-EXISTS
+
+    Same as :IF-OUTPUT-EXISTS, controlling :ERROR output to files.
+    Ignored when :ERROR :OUTPUT. Defaults to :ERROR.
+
+- :STATUS-HOOK
+
+    This is a function the system calls whenever the status of the
+    process changes. The function takes the process as an argument.
+
+- :EXTERNAL-FORMAT
+
+    The external-format to use for :INPUT, :OUTPUT, and :ERROR :STREAMs.
+
+- :DIRECTORY
+
+    Specifies the directory in which the program should be run.
+    NIL (the default) means the directory is unchanged.
+
+- :PRESERVE-FDS
+
+    A sequence of file descriptors which should remain open in the child
+    process.
+
+Windows specific options:
+
+- `:ESCAPE-ARGUMENTS` (default T)
+
+    Controls escaping of the arguments passed to CreateProcess.
+
+- `:WINDOW` (default NIL)
+
+    When NIL, the subprocess decides how it will display its window.
+    The following options control how the subprocess window should be
+    displayed: `:HIDE`, `:SHOW-NORMAL`, `:SHOW-MAXIMIZED`,
+    `:SHOW-MINIMIZED`, `:SHOW-NO-ACTIVATE`, `:SHOW-MIN-NO-ACTIVE`,
+    `:SHOW-NA`.
+
+    > _Note_: console application subprocesses may or may not display
+    > a console window depending on whether the SBCL runtime is itself
+    > a console or GUI application. Invoke `cmd /c start` to
+    > consistently display a console window or use the `:WINDOW`
+    > `:HIDE` option to consistently hide the console window."
   (when (and env-p environment-p)
     (error "can't specify :ENV and :ENVIRONMENT simultaneously"))
+  (when (and (not environment-p) env-p)
+    (setq environment (unix-environment-sbcl-from-cmucl env)))
   (let* (;; Clear various specials used by GET-DESCRIPTOR-FOR to
          ;; communicate cleanup info.
          *close-fds-on-error*
@@ -961,7 +1005,10 @@ Users Manual for details about the PROCESS structure.
                                                      directory
                                                      (if preserve-fds
                                                          (vector-sap preserve-fds)
-                                                         (int-sap 0))))
+                                                         (int-sap 0))
+                                                     (if preserve-fds
+                                                         (length preserve-fds)
+                                                         0)))
                                         (unless (minusp child)
                                           (setf child (wait-for-exec child channel))))))))))
                        (unless (minusp child)

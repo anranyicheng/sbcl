@@ -5,7 +5,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -28,7 +28,7 @@
   (delete-lvar-cast-if (specifier-type 'real) n)
   `(if (floatp n)
        (truly-the float n)
-       (%single-float n)))
+       (%single-float (truly-the (not float) n))))
 
 (deftransform float ((n) (float))
   'n)
@@ -48,35 +48,40 @@
 (deftransform %double-float ((n) (ratio) * :important nil)
   '(sb-kernel::double-float-ratio n))
 
+;;; Avoid ratios for (float (/ small-integer small-integer))
 (make-defs (($type double-float single-float))
-  (deftransform %$type ((n) (rational) * :important nil)
-    (cond ((combination-match n (/ #1=(:type (integer ($value most-negative-exactly-$type-integer)
-                                                      ($value most-positive-exactly-$type-integer)))
-                                   #1#)
-             t)
-           (splice-fun-args n '/ 2)
-           `(lambda (n d)
-              (/ (%$type n)
-                 (%$type d))))
-          (t
-           (give-up-ir1-transform)))))
+  (deftransform %$type ((n) (rational) * :node node :important nil)
+    (cmatch (node)
+      ((:* (/ (:type #1=(integer ($value most-negative-exactly-$type-integer)
+                                 ($value most-positive-exactly-$type-integer))
+                     n)
+              (:type #1# d)))
+       (if (or (lvar-subtypep d unsigned-byte)
+               (not (lvar-intersectp n (eql 0)))
+               (minus-zero-ignored-p node))
+           `(/ (%$type n)
+               (%$type d))
+           `(if (eq n 0)
+                ($if (eq '$type 'double-float) 0d0 0f0)
+                (/ (%$type n)
+                   (%$type d))))))))
 
 ;;; (%double-float (%single-float x)) => (%double-float x) if it doesn't lose precision
-(deftransform %double-float ((n) (single-float) * :important nil)
-  (combination-match n
-      (%single-float (:type (or single-float
-                                (integer #.most-negative-exactly-single-float-integer
-                                         #.most-positive-exactly-single-float-integer))))
-    (splice-fun-args n '%single-float 1))
-  (give-up-ir1-transform))
+(deftransform %double-float ((n) (single-float) * :node node :important nil)
+  (cmatch (node)
+    ((%double-float (%single-float (:type (or single-float
+                                              (integer #.most-negative-exactly-single-float-integer
+                                                       #.most-positive-exactly-single-float-integer))
+                                          x)))
+     `(%double-float x))))
 
-(deftransform %single-float ((n) (double-float) * :important nil)
-  (combination-match n
-      (%double-float (:type (or float
-                                (integer #.most-negative-exactly-single-float-integer
-                                         #.most-positive-exactly-single-float-integer))))
-    (splice-fun-args n '%double-float 1))
-  (give-up-ir1-transform))
+(deftransform %single-float ((n) (double-float) * :node node :important nil)
+  (cmatch (node)
+    ((%single-float (%double-float (:type (or float
+                                              (integer #.most-negative-exactly-single-float-integer
+                                                       #.most-positive-exactly-single-float-integer))
+                                          x)))
+     `(%single-float x))))
 
 (macrolet ((def (type from-type)
              `(deftransform ,(symbolicate "%" type) ((n) ((or ,type ,from-type)) * :important nil)
@@ -530,7 +535,7 @@
   (deftransform log ((x) ($type) * :node node)
     (let ((cast (cast-or-check-bound-type node (specifier-type 'real))))
       (if cast
-          `(if (< x 0)
+          `(if (quiet< x 0)
                (sb-vm::op-not-type1-error x '(,(type-specifier cast) . log))
                ($log x))
           (give-up-ir1-transform))))
@@ -538,10 +543,10 @@
   (deftransform log ((x y) ($type $type) * :node node)
     (let ((cast (cast-or-check-bound-type node (specifier-type 'real))))
       (if cast
-          `(if (= y 0)
+          `(if (quiet= y 0)
                (coerce 0 '$type)
-               (if (or (< x 0)
-                       (< y 0))
+               (if (or (quiet< x 0)
+                       (quiet< y 0))
                    (sb-vm::op-not-type2-error x y '(,(type-specifier cast) . log))
                    (/ ($log x) ($log y))))
           (give-up-ir1-transform))))
@@ -549,7 +554,7 @@
   (deftransform sqrt ((x) ($type) * :node node)
     (let ((cast (cast-or-check-bound-type node (specifier-type 'real))))
       (if cast
-          `(if (< x 0)
+          `(if (quiet< x 0)
                (sb-vm::op-not-type1-error x '(,(type-specifier cast) . sqrt))
                ($sqrt x))
           (give-up-ir1-transform)))))
@@ -557,7 +562,7 @@
 (deftransform sqrt ((x) (rational) * :node node)
   (let ((cast (cast-or-check-bound-type node (specifier-type 'real))))
     (if cast
-        `(if (< x 0)
+        `(if (quiet< x 0)
              (sb-vm::op-not-type1-error x '(,(type-specifier cast) . sqrt))
              (%single-float (%sqrt (%double-float x))))
         (give-up-ir1-transform))))
@@ -1016,8 +1021,8 @@
               (aver format)
               (modified-numeric-type
                y-type
-               :low (coerce-numeric-bound (interval-low bnd) format)
-               :high (coerce-numeric-bound (interval-high bnd) format))))
+               :low (coerce-numeric-bound (interval-low bnd) format nil)
+               :high (coerce-numeric-bound (interval-high bnd) format t))))
            (t
             ;; A positive integer to a number is a number (for now).
             (specifier-type 'number))))
@@ -1045,8 +1050,8 @@
             (let ((format (numeric-type-format y-type)))
               (modified-numeric-type
                y-type
-               :low (coerce-numeric-bound (interval-low bnd) format)
-               :high (coerce-numeric-bound (interval-high bnd) format))))
+               :low (coerce-numeric-bound (interval-low bnd) format nil)
+               :high (coerce-numeric-bound (interval-high bnd) format t))))
            (t
             ;; A positive rational to a number is a number (for now).
             (specifier-type 'number))))
@@ -1103,7 +1108,7 @@
          ;; complex.
          (float-or-complex-float-type (numeric-contagion x y)))))
 
-(defoptimizer (expt derive-type) ((x y))
+(defoptimizers derive-type (expt sb-kernel::intexp) ((x y))
   (two-arg-derive-type x y #'expt-derive-type-aux))
 
 (defun coerce-float-type (type format)
@@ -1154,9 +1159,21 @@
                (multiple-value-bind (y x coerce) (rational-float y x)
                  (values x y coerce)))
               (t
-               (values (log-derive-type-aux-1 x)
-                       (log-derive-type-aux-1 y)
-                       nil))))
+               (let ((x-format (and (float-type-p x)
+                                    (numeric-type-format x)))
+                     (y-format (and (float-type-p y)
+                                    (numeric-type-format y))))
+                 (cond
+                   ((and (eq x-format 'double-float)
+                         (eq y-format 'single-float))
+                    (setf y (coerce-float-type y 'double-float)))
+                   ((and (eq x-format 'single-float)
+                         (eq y-format 'double-float))
+                    (setf x (coerce-float-type x 'double-float))))
+
+                 (values (log-derive-type-aux-1 x)
+                         (log-derive-type-aux-1 y)
+                         nil)))))
     (let ((accumulated-list nil))
       ;; LOG-X or LOG-Y might be union types. We need to run through
       ;; the union types ourselves because /-DERIVE-TYPE-AUX doesn't.
@@ -1574,7 +1591,7 @@
               (csubtypep (lvar-type y) (specifier-type 'single-float))
               (let ((x (lvar-value x)))
                 (when (and (safe-single-coercion-p x)
-                           (= x (coerce x 'single-float)))
+                           (sb-xc:= x (coerce x 'single-float)))
                   `(,(lvar-fun-name (basic-combination-fun node)) ,(coerce x 'single-float) y)))))
         (t
          `(,(lvar-fun-name (basic-combination-fun node)) x (%double-float y)))))
@@ -1586,7 +1603,7 @@
               (csubtypep (lvar-type x) (specifier-type 'single-float))
               (let ((y (lvar-value y)))
                 (when (and (safe-single-coercion-p y)
-                           (= y (coerce y 'single-float)))
+                           (sb-xc:= y (coerce y 'single-float)))
                   `(,(lvar-fun-name (basic-combination-fun node)) x ,(coerce y 'single-float))))))
         (t
          `(,(lvar-fun-name (basic-combination-fun node)) (%double-float x) y))))
@@ -1643,8 +1660,14 @@
                                                         ,most-positive-exactly-double-float-integer))
                                            double-float))
                         #'real-double-float-contagion-cmp nil)))
-  (dolist (op '(= < > <= >=))
+  (dolist (op '(= < > <= >= quiet< quiet=))
     (def op)))
+
+(make-defs (($fun < =))
+  (defoptimizer (quiet$fun constraint-propagate-if) ((x y))
+    (values nil nil
+            (list (list '$fun x (lvar-type y)))
+            (list (list '$fun x (lvar-type y) t)))))
 
 (%deftransform '= nil '(function ((complex double-float) single-float))
                #'double-float-real-contagion nil)
@@ -1757,14 +1780,6 @@
                         (t &optional (constant-arg (member 1))))
   '(unary-truncate x))
 
-(deftransform round ((x &optional by)
-                     (t &optional (constant-arg (member 1))))
-  '(let ((res (%unary-round x)))
-    (values res (locally
-                    (declare (flushable %single-float
-                                        %double-float))
-                  (- x res)))))
-
 (deftransform %unary-truncate ((x) (single-float))
   `(values (unary-truncate x)))
 (deftransform %unary-truncate ((x) (double-float))
@@ -1827,8 +1842,7 @@
 
 (deftransform unary-truncate ((x) * * :result result :node node)
   (delay-ir1-transform node :constraint)
-  (unless (or (lvar-single-value-p result)
-              (mv-bind-unused-p result 1))
+  (unless (mv-bind-unused-p result 1)
     (give-up-ir1-transform))
   (erase-node-type node t 1)
   `(values (%unary-truncate x) 0))

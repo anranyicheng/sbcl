@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -21,8 +21,7 @@
    grapheme-break-class word-break-class sentence-break-class graphemes
    words sentences lines
    unicode= unicode-equal unicode< unicode<= unicode> unicode>=
-   confusable-p scalar-p
-   utf8-decode-from-sap utf8-decode-from-octets))
+   confusable-p))
 
 (eval-when (:compile-toplevel :execute)
   (defun lisp-expr-file-pathname (namestring)
@@ -322,7 +321,7 @@
   (char->name "ucd-names" *base-char-name-alist* #xA0)))
 
 (defun unicode-1-name (character)
-  "Returns the name assigned to CHARACTER in Unicode 1.0 if it is distinct
+  "Return the name assigned to CHARACTER in Unicode 1.0 if it is distinct
 from the name currently assigned to CHARACTER. Otherwise, returns NIL.
 This property has been officially obsoleted by the Unicode standard, and
 is only included for backwards compatibility."
@@ -381,7 +380,7 @@ is only included for backwards compatibility."
 (eval-when (:compile-toplevel :execute)
 (defmacro psxhash-to-name-hash (h str)
   (declare (ignorable str))
-  #+64-bit `(ldb (byte 32 32) (sb-impl::murmur3-fmix-word (sb-ext:truly-the fixnum ,h)))
+  #+64-bit `(ldb (byte 32 30) (sb-impl::murmur3-fmix-word (sb-ext:truly-the fixnum ,h)))
   #-64-bit `(word-mix (sb-impl::murmur3-fmix-word (sb-ext:truly-the fixnum ,h))
                       (let ((c (char-code (char ,str 0))))
                         (if (or (<= (char-code #\a) c (char-code #\z))
@@ -413,7 +412,7 @@ is only included for backwards compatibility."
                 (push (cons codepoint name) (gethash name-hash ht))))))))
     (when any-collisions
       (format *error-output* "~&Hash collisions:~%")
-      (maphash (lambda (k v) (when (cdr v) (format t "~X = ~S~%" k v))) ht)
+      (maphash (lambda (k v) (when (cdr v) (format *error-output* "~X = ~S~%" k v))) ht)
       (error "Can't proceed. Please find a better string hashing algorithm"))
     (let* ((hashes (make-array (hash-table-count ht)
                                :initial-contents
@@ -484,7 +483,7 @@ name is that string, if one exists. Otherwise, NIL is returned."
               (parse-integer string :start start :radix 16 :junk-allowed t)
             ;; It's not ok if PARSE-INTEGER did not consume all input.
             ;; If a character were officially named UFAAAAA don't fail on it.
-            (when (and val (< val char-code-limit) (= (length name) end))
+            (when (and val (< val char-code-limit) (= len end))
               (return-from name-char (code-char val)))))))
     (let ((psxhash (psxhash string)))
       ;; The base char name alist is short enough that PSXHASH's result
@@ -493,7 +492,7 @@ name is that string, if one exists. Otherwise, NIL is returned."
       (or (let ((name-hash (ldb (byte 32 0) psxhash)))
             (try-base-char))
           (let ((name-hash (psxhash-to-name-hash psxhash string)))
-            (with-name->char-buffer (name-buffer)
+            (sb-impl::with-string-buffer (longest-unicode-char-name name-buffer)
               ;; Look in ucd-names first, since there are overlaps with ucd1-names,
               ;; and we always want to return the new codepoint that a name finds,
               ;; not the old, in the case of a conflict.
@@ -586,7 +585,7 @@ name is that string, if one exists. Otherwise, NIL is returned."
     (recurse 0 (truncate (length vector) 2))))
 
 (defun proplist-p (character property)
-  "Returns T if CHARACTER has the specified PROPERTY.
+  "Return T if CHARACTER has the specified PROPERTY.
 PROPERTY is a keyword representing one of the properties from PropList.txt,
 with underscores replaced by dashes."
   (macrolet ((get-ub32-vector ()
@@ -618,12 +617,13 @@ with underscores replaced by dashes."
        (svref vector index)))
 
 (defun general-category (character)
-  "Returns the general category of CHARACTER as it appears in UnicodeData.txt"
+  "Return the general category of CHARACTER as it appears in
+UnicodeData.txt."
   (svref-or-null #.(read-ucd-constant '*general-categories*)
                  (sb-impl::ucd-general-category character)))
 
 (defun bidi-class (character)
-  "Returns the bidirectional class of CHARACTER"
+  "Return the bidirectional class of CHARACTER."
   (if (and (eql (general-category character) :Cn)
            (default-ignorable-p character))
       :Bn
@@ -632,17 +632,17 @@ with underscores replaced by dashes."
        (aref +character-misc-database+ (1+ (misc-index character))))))
 
 (defun decimal-value (character)
-  "Returns the decimal digit value associated with CHARACTER or NIL if
+  "Return the decimal digit value associated with CHARACTER or NIL if
 there is no such value.
 
 The only characters in Unicode with a decimal digit value are those
 that are part of a range of characters that encode the digits 0-9.
 Because of this, `(decimal-digit c) <=> (digit-char-p c 10)` in
-#+sb-unicode builds"
+`#+sb-unicode` builds"
   (sb-impl::ucd-decimal-digit character))
 
 (defun digit-value (character)
-  "Returns the Unicode digit value of CHARACTER or NIL if it doesn't exist.
+  "Return the Unicode digit value of CHARACTER or NIL if it doesn't exist.
 
 Digit values are guaranteed to be integers between 0 and 9 inclusive.
 All characters with decimal digit values have the same digit value,
@@ -654,29 +654,29 @@ that have a digit value but no decimal digit value"
     (if (< %digit 10) %digit nil)))
 
 (defun mirrored-p (character)
-  "Returns T if CHARACTER needs to be mirrored in bidirectional text.
+  "Return T if CHARACTER needs to be mirrored in bidirectional text.
 Otherwise, returns NIL."
   (logbitp 5 (aref +character-misc-database+
                     (+ 5 (misc-index character)))))
 
 (defun east-asian-width (character)
-  "Returns the East Asian Width property of CHARACTER as
+  "Return the East Asian Width property of CHARACTER as
 one of the keywords :N (Narrow), :A (Ambiguous), :H (Halfwidth),
-:W (Wide), :F (Fullwidth), or :NA (Not applicable)"
+:W (Wide), :F (Fullwidth), or :NA (Not applicable)."
   (svref-or-null #.(read-ucd-constant '*east-asian-widths*)
                  (ldb (byte 3 0)
                       (aref +character-misc-database+
                             (+ 5 (misc-index character))))))
 
 (defun script (character)
-  "Returns the Script property of CHARACTER as a keyword.
-If CHARACTER does not have a known script, returns :UNKNOWN"
+  "Return the Script property of CHARACTER as a keyword.
+If CHARACTER does not have a known script, returns :UNKNOWN."
   (svref-or-null #.(read-ucd-constant '*scripts*)
                  (aref +character-misc-database+ (+ 6 (misc-index character)))))
 
 (defun char-block (character)
-  "Returns the Unicode block in which CHARACTER resides as a keyword.
-If CHARACTER does not have a known block, returns :NO-BLOCK"
+  "Return the Unicode block in which CHARACTER resides as a keyword.
+If CHARACTER does not have a known block, returns :NO-BLOCK."
   (let* ((code (char-code character))
          (block-index (ordered-ranges-position
                        code
@@ -687,7 +687,7 @@ If CHARACTER does not have a known block, returns :NO-BLOCK"
         :no-block)))
 
 (defun age (character)
-  "Returns the version of Unicode in which CHARACTER was assigned as a pair
+  "Return the version of Unicode in which CHARACTER was assigned as a pair
 of values, both integers, representing the major and minor version respectively.
 If CHARACTER is not assigned in Unicode, returns NIL for both values."
   (let* ((value (aref +character-misc-database+ (+ 8 (misc-index character))))
@@ -696,9 +696,9 @@ If CHARACTER is not assigned in Unicode, returns NIL for both values."
     (if (zerop value) (values nil nil) (values major minor))))
 
 (defun hangul-syllable-type (character)
-  "Returns the Hangul syllable type of CHARACTER.
+  "Return the Hangul syllable type of CHARACTER.
 The syllable type can be one of :L, :V, :T, :LV, or :LVT.
-If the character is not a Hangul syllable or Jamo, returns NIL"
+If the character is not a Hangul syllable or Jamo, returns NIL."
   (let ((cp (char-code character)))
     (cond
       ((or
@@ -706,98 +706,74 @@ If the character is not a Hangul syllable or Jamo, returns NIL"
         (and (<= #xa960 cp) (<= cp #xa97c))) :L)
       ((or
         (and (<= #x1160 cp) (<= cp #x11a7))
-        (and (<= #xd7B0 cp) (<= cp #xd7C6))) :V)
+        (and (<= #xd7b0 cp) (<= cp #xd7c6))) :V)
       ((or
         (and (<= #x11a8 cp) (<= cp #x11ff))
-        (and (<= #xd7c8 cp) (<= cp #xd7fb))) :T)
+        (and (<= #xd7cb cp) (<= cp #xd7fb))) :T)
       ((and (<= #xac00 cp) (<= cp #xd7a3))
        (if (= 0 (rem (- cp #xac00) 28)) :LV :LVT)))))
 
-(defun line-break-class (character &key resolve)
-  "Returns the line breaking class of CHARACTER, as specified in UAX #14.
-If :RESOLVE is NIL, returns the character class found in the property file.
-If :RESOLVE is non-NIL, certain line-breaking classes will be mapped to other
-classes as specified in the applicable standards. Additionally, if :RESOLVE
-is :EAST-ASIAN, Ambigious (class :AI) characters will be mapped to the
-Ideographic (:ID) class instead of Alphabetic (:AL)."
-  (when (and resolve (listp character)) (setf character (car character)))
-  (when (and resolve (not character)) (return-from line-break-class :nil))
-  (let ((raw-class
-         (svref-or-null #.(read-ucd-constant '*line-break-classes*)
-                        (aref +character-misc-database+ (+ 7 (misc-index character)))))
-        (syllable-type (hangul-syllable-type character)))
-    (when syllable-type
-      (setf raw-class
-            (cdr (assoc syllable-type
-                        '((:l . :JL) (:v . :JV) (:t . :JT)
-                          (:lv . :H2) (:lvt . :H3))))))
-    (when resolve
-      (setf raw-class
-            (case raw-class
-              (:ai (if (eql resolve :east-asian) :ID :AL))
-              ; If we see :CM when resolving, we have a CM that isn't subject
-              ; to LB9, so we do LB10 (:ZWJ handled in LINE-BREAK-ANNOTATE)
-              ((:xx :cm) :al)
-              (:sa (if (member (general-category character) '(:Mn :Mc))
-                       :CM :AL))
-              (:cj :ns)
-              (:sg (error "The character ~S is a surrogate, which should not
-appear in an SBCL string. The line-breaking behavior of surrogates is undefined."
-                          character))
-              (t raw-class))))
-    raw-class))
+(defun line-break-class (character)
+  "Return the line breaking class of CHARACTER, as specified in the
+Unicode character database."
+  (let ((syllable-type (hangul-syllable-type character)))
+    (if syllable-type
+        (cdr (assoc syllable-type
+                    '((:l . :JL) (:v . :JV) (:t . :JT) (:lv . :H2) (:lvt . :H3))))
+        (svref-or-null #.(read-ucd-constant '*line-break-classes*)
+                       (aref +character-misc-database+ (+ 7 (misc-index character)))))))
 
 (defun uppercase-p (character)
-  "Returns T if CHARACTER has the Unicode property Uppercase and NIL otherwise"
+  "Return T if CHARACTER has the Unicode property Uppercase and NIL otherwise."
   (or (eql (general-category character) :Lu) (proplist-p character :other-uppercase)))
 
 (defun lowercase-p (character)
-  "Returns T if CHARACTER has the Unicode property Lowercase and NIL otherwise"
+  "Return T if CHARACTER has the Unicode property Lowercase and NIL otherwise."
   (or (eql (general-category character) :Ll) (proplist-p character :other-lowercase)))
 
 (defun cased-p (character)
-  "Returns T if CHARACTER has a (Unicode) case, and NIL otherwise"
+  "Return T if CHARACTER has a (Unicode) case, and NIL otherwise."
   (or (uppercase-p character) (lowercase-p character)
       (eql (general-category character) :Lt)))
 
 (defun case-ignorable-p (character)
-  "Returns T if CHARACTER is Case Ignorable as defined in Unicode 6.3, Chapter
-3"
+  "Return T if CHARACTER is Case Ignorable as defined in Unicode 6.3, Chapter
+3."
   (or (member (general-category character)
               '(:Mn :Me :Cf :Lm :Sk))
       (member (word-break-class character)
               '(:midletter :midnumlet :single-quote))))
 
 (defun alphabetic-p (character)
-  "Returns T if CHARACTER is Alphabetic according to the Unicode standard
-and NIL otherwise"
+  "Return T if CHARACTER is Alphabetic according to the Unicode standard
+and NIL otherwise."
   (or (member (general-category character) '(:Lu :Ll :Lt :Lm :Lo :Nl))
       (proplist-p character :other-alphabetic)))
 
 (defun ideographic-p (character)
-  "Returns T if CHARACTER has the Unicode property Ideographic,
-which loosely corresponds to the set of \"Chinese characters\""
+  "Return T if CHARACTER has the Unicode property Ideographic,
+which loosely corresponds to the set of \"Chinese characters\"."
   (proplist-p character :ideographic))
 
 (defun math-p (character)
-  "Returns T if CHARACTER is a mathematical symbol according to Unicode and
-NIL otherwise"
+  "Return T if CHARACTER is a mathematical symbol according to Unicode and
+NIL otherwise."
   (or (eql (general-category character) :sm) (proplist-p character :other-math)))
 
 (defun whitespace-p (character)
-  "Returns T if CHARACTER is whitespace according to Unicode
-and NIL otherwise"
+  "Return T if CHARACTER is whitespace according to Unicode
+and NIL otherwise."
   (proplist-p character :white-space))
 
 (defun hex-digit-p (character &key ascii)
-  "Returns T if CHARACTER is a hexadecimal digit and NIL otherwise.
+  "Return T if CHARACTER is a hexadecimal digit and NIL otherwise.
 If :ASCII is non-NIL, fullwidth equivalents of the Latin letters A through F
 are excluded."
   (proplist-p character (if ascii :ascii-hex-digit :hex-digit)))
 
 (defun soft-dotted-p (character)
-  "Returns T if CHARACTER has a soft dot (such as the dots on i and j) which
-disappears when accents are placed on top of it. and NIL otherwise"
+  "Return T if CHARACTER has a soft dot (such as the dots on i and j) that
+disappears when accents are placed on top of it, and NIL otherwise."
   (proplist-p character :soft-dotted))
 
 (eval-when (:compile-toplevel)
@@ -805,7 +781,7 @@ disappears when accents are placed on top of it. and NIL otherwise"
     (coerce array '(vector (unsigned-byte 32)))))
 
 (defun default-ignorable-p (character)
-  "Returns T if CHARACTER is a Default_Ignorable_Code_Point"
+  "Return T if CHARACTER is a Default_Ignorable_Code_Point."
   (and
    (or (proplist-p character :other-default-ignorable-code-point)
        (eql (general-category character) :cf)
@@ -855,7 +831,7 @@ disappears when accents are placed on top of it. and NIL otherwise"
 (defun char-titlecase (char)
   (unless (has-case-p char) (return-from char-titlecase (list char)))
   (or (find-in-perfect-hashmap char "titlecases" t
-                               (lambda (x)  (mapcar #'code-char (ensure-list (cdr x)))))
+                               (lambda (x) (mapcar #'code-char (ensure-list (cdr x)))))
       (char-uppercase char)))
 
 
@@ -879,15 +855,18 @@ disappears when accents are placed on top of it. and NIL otherwise"
                     (lambda (x) (mapcar #'code-char (ensure-list (cdr x)))))
       (char-lowercase char)))
 
-(defun string-somethingcase (fn string special-fn)
-  (let (result (len (length string)))
-    (loop for index from 0 below len
-       for char = (char string index)
-       for cased = (or (funcall special-fn char index len)
-                       (funcall fn char))
-       do (loop for c in (remove :none cased) do (push c result)))
-    (setf result (nreverse result))
-    (coerce result 'string)))
+(defun string-somethingcase (fn string special-fn &key (start 0) end)
+  (let (result
+        (end (or end
+                 (length string))))
+    (loop for index from start below end
+          for char = (char string index)
+          for cased = (or (funcall special-fn char index end)
+                          (funcall fn char))
+          do (loop for c in cased
+                   unless (eq c :none)
+                   do (push c result)))
+    (coerce (nreverse result) 'string)))
 
 (defun get-user-locale ()
   (let ((raw-locale
@@ -902,7 +881,7 @@ disappears when accents are placed on top of it. and NIL otherwise"
 
 
 (defun uppercase (string &key locale)
-  "Returns the full uppercase of STRING according to the Unicode standard.
+  "Return the full uppercase of STRING according to the Unicode standard.
 The result is not guaranteed to have the same length as the input. If :LOCALE
 is NIL, no language-specific case transformations are applied. If :LOCALE is a
 keyword representing a two-letter ISO country code, the case transforms of that
@@ -930,8 +909,8 @@ Win32 only)."
           (list (code-char #x0130)))
          (t nil)))))
 
-(defun lowercase (string &key locale)
-  "Returns the full lowercase of STRING according to the Unicode standard.
+(defun lowercase (string &key locale (start 0) end)
+  "Return the full lowercase of STRING according to the Unicode standard.
 The result is not guaranteed to have the same length as the input.
 :LOCALE has the same semantics as the :LOCALE argument to UPPERCASE."
   (when (eq locale t) (setf locale (get-user-locale)))
@@ -939,97 +918,99 @@ The result is not guaranteed to have the same length as the input.
    #'char-lowercase string
    #-sb-unicode (constantly nil)
    #+sb-unicode
-   #'(lambda (char index len)
+   #'(lambda (char index end)
        (cond
          ((and (char= char (code-char #x03A3))
-               (loop for i from (1- index) downto 0
-                  for c = (char string i)
-                  do (cond ((cased-p c) (return t))
-                           ((case-ignorable-p c))
-                           (t (return nil)))
-                  finally (return nil))
-               (loop for i from (1+ index) below len
-                  for c = (char string i)
-                  do (cond ((cased-p c) (return nil))
-                           ((case-ignorable-p c))
-                           (t (return t)))
-                  finally (return t)))
+               (loop for i from (1- index) downto start
+                     for c = (char string i)
+                     do (cond ((cased-p c) (return t))
+                              ((case-ignorable-p c))
+                              (t (return nil)))
+                     finally (return nil))
+               (loop for i from (1+ index) below end
+                     for c = (char string i)
+                     do (cond ((cased-p c) (return nil))
+                              ((case-ignorable-p c))
+                              (t (return t)))
+                     finally (return t)))
           (list (code-char #x03C2)))
-       ((eql locale :lt)
-        (mapcar
-         #'code-char
-         (cdr (or
-               (assoc (char-code char)
-                      '((#x00CC . (#x0069 #x0307 #x0300))
-                        (#x00CD . (#x0069 #x0307 #x0301))
-                        (#x0128 . (#x0069 #x0307 #x0303))))
-               (and (loop for i from (1+ index) below len
-                       for c = (char string i)
-                       do (case (combining-class c)
-                            (230 (return t))
-                            (0 (return nil))
-                            (t t))
-                       finally (return nil))
-                    (assoc (char-code char)
-                           '((#x0049 . (#x0069 #x0307))
-                             (#x004A . (#x006A #x0307))
-                             (#x012E . (#x012F #x0307)))))))))
-       ((or (eql locale :tr) (eql locale :az))
-        (cond
-          ((char= char (code-char #x0130)) (list #\i))
-          ((and (char= char (code-char #x0307))
-                (loop for i from (1- index) downto 0
-                   for c = (char string i)
-                   do (case (combining-class c)
-                        (0 (return (char= c #\I)))
-                        (230 (return nil))
-                        (t t))
-                   finally (return nil)))
-           '(:none))
-          ((and (char= char #\I)
-                (loop for i from (1+ index) below len
-                   for c = (char string i)
-                   do (case (combining-class c)
-                        (0 (return t))
-                        (230 (return (char/= c (code-char #x0307))))
-                        (t t))
-                   finally (return t)))
-           (list (code-char #x0131)))
-          (t nil)))
-       (t nil)))))
+         ((eql locale :lt)
+          (mapcar
+           #'code-char
+           (cdr (or
+                 (assoc (char-code char)
+                        '((#x00CC . (#x0069 #x0307 #x0300))
+                          (#x00CD . (#x0069 #x0307 #x0301))
+                          (#x0128 . (#x0069 #x0307 #x0303))))
+                 (and (loop for i from (1+ index) below end
+                            for c = (char string i)
+                            do (case (combining-class c)
+                                 (230 (return t))
+                                 (0 (return nil))
+                                 (t t))
+                            finally (return nil))
+                      (assoc (char-code char)
+                             '((#x0049 . (#x0069 #x0307))
+                               (#x004A . (#x006A #x0307))
+                               (#x012E . (#x012F #x0307)))))))))
+         ((or (eql locale :tr) (eql locale :az))
+          (cond
+            ((char= char (code-char #x0130)) (list #\i))
+            ((and (char= char (code-char #x0307))
+                  (loop for i from (1- index) downto start
+                        for c = (char string i)
+                        do (case (combining-class c)
+                             (0 (return (char= c #\I)))
+                             (230 (return nil))
+                             (t t))
+                        finally (return nil)))
+             '(:none))
+            ((and (char= char #\I)
+                  (loop for i from (1+ index) below end
+                        for c = (char string i)
+                        do (case (combining-class c)
+                             (0 (return t))
+                             (230 (return (char/= c (code-char #x0307))))
+                             (t t))
+                        finally (return t)))
+             (list (code-char #x0131)))
+            (t nil)))
+         (t nil)))
+   :start start
+   :end end))
 
 (defun titlecase (string &key locale)
-  "Returns the titlecase of STRING. The resulting string can
+  "Return the titlecase of STRING. The resulting string can
 be longer than the input.
 :LOCALE has the same semantics as the :LOCALE argument to UPPERCASE."
   (when (eq locale t) (setf locale (get-user-locale)))
   (let ((words (words string))
         (cased nil))
-   (loop for word in words
-      for first-cased = (or (position-if #'cased-p word) 0)
-      for pre = (subseq word 0 first-cased)
-      for initial = (char word first-cased)
-      for rest = (subseq word (1+ first-cased))
-      do (let ((up (char-titlecase initial)) (down (lowercase rest)))
-           #+sb-unicode
-           (when (and (or (eql locale :tr) (eql locale :az))
-                      (eql initial #\i))
-             (setf up (list (code-char #x0130))))
-           #+sb-unicode
-           (when (and (eql locale :lt)
-                      (soft-dotted-p initial)
-                      (eql (char down
-                                 (position-if
-                                  #'(lambda (c)
-                                      (or (eql (combining-class c) 0)
-                                          (eql (combining-class c) 230))) down))
-                           (code-char #x0307)))
-             (setf down (delete (code-char #x0307) down :count 1)))
-           (push (concatenate 'string pre up down) cased)))
-   (apply #'concatenate 'string (nreverse cased))))
+    (loop for word in words
+          for first-cased = (or (position-if #'cased-p word) 0)
+          for initial = (char word first-cased)
+          do (let ((up (char-titlecase initial))
+                   (down (lowercase word :start (1+ first-cased))))
+               #+sb-unicode
+               (progn
+                 (cond ((or (eql locale :tr) (eql locale :az))
+                        (when (eql initial #\i)
+                          (setf up `(,(code-char #x0130)))))
+                       ((and (eql locale :lt)
+                             (soft-dotted-p initial)
+                             (eql (find-if
+                                   (lambda (c)
+                                     (find (combining-class c) '(0 230))) down)
+                                  (code-char #x0307)))
+                        (setf down (delete (code-char #x0307) down :count 1)))))
+               (push (concatenate 'string
+                                  (subseq word 0 first-cased)
+                                  up down) cased)))
+    ;; FIXME: don't use apply
+    (apply #'concatenate 'string (nreverse cased))))
 
 (defun casefold (string)
-  "Returns the full casefolding of STRING according to the Unicode standard.
+  "Return the full casefolding of STRING according to the Unicode standard.
 Casefolding removes case information in a way that allows the results to be used
 for case-insensitive comparisons.
 The result is not guaranteed to have the same length as the input."
@@ -1042,22 +1023,23 @@ The result is not guaranteed to have the same length as the input."
 ;;; (nobrk) prevents a break between `first` and `second`
 ;;; Setting flag=T/state=:nobrk-next prevents a break between `second` and `third`
 
-(defun grapheme-break-class (char)
-  "Returns the grapheme breaking class of CHARACTER, as specified in UAX #29."
-  (let ((cp (when char (char-code char)))
-        (gc (when char (general-category char)))
+(defun grapheme-break-class (character)
+  "Return the grapheme breaking class of CHARACTER, as specified in UAX #29."
+  (let ((cp (when character (char-code character)))
+        (gc (when character (general-category character)))
         (not-spacing-mark
          #(#x102B #x102C #x1038 #x1062 #x1063 #x1064 #x1067 #x1068 #x1069
            #x106A #x106B #x106C #x106D #x1083 #x1087 #x1088 #x1089 #x108A
            #x108B #x108C #x108F #x109A #x109B #x109C #x19B0 #x19B1 #x19B2
            #x19B3 #x19B4 #x19B8 #x19B9 #x19BB #x19BC #x19BD #x19BE #x19BF
-           #x19C0 #x19C8 #x19C9 #x1A61 #x1A63 #x1A64 #xAA7B #xAA7D)))
+           #x19C0 #x19C8 #x19C9 #x1A61 #x1A63 #x1A64 #xAA7B #xAA7D #x11720
+           #x11721)))
     (cond
-      ((not char) nil)
+      ((not character) nil)
       ((= cp 10) :LF)
       ((= cp 13) :CR)
-      ((or (and (member gc '(:Zl :Zp :Cc :Cs :Cf))
-                (not (proplist-p char :prepended-concatenation-mark))
+      ((or (and (member gc '(:Zl :Zp :Cc :Cf))
+                (not (proplist-p character :prepended-concatenation-mark))
                 (not (<= #x200C cp #x200D))
                 ;; not documented but in the normative file
                 (not (<= #xE0020 cp #xE007F)))
@@ -1068,22 +1050,24 @@ The result is not guaranteed to have the same length as the input."
            (<= #xE0080 cp #xE00FF)
            (<= #xE01F0 cp #xE0FFF)) :control)
       ((or (member gc '(:Mn :Me))
-           (proplist-p char :other-grapheme-extend)
-           (proplist-p char :emoji-modifier))
+           (proplist-p character :other-grapheme-extend)
+           (proplist-p character :emoji-modifier))
        :extend)
       ((= cp #x200D) :zwj)
       ((<= #x1F1E6 cp #x1F1FF) :regional-indicator)
       ((or
         ;; Consonant_Preceding_Repha
-        (= cp #x0D4E) (= cp #x11941) (= cp #x11D46) (= cp #x11F02)
+        (= cp #x0D4E) (= cp #x113D1) (= cp #x11941) (= cp #x11D46) (= cp #x11F02)
         ;; Consonant_Prefixed
-        (<= #x111C2 cp #x111C3) (= cp #x1193F) (= cp #x11A3A) (<= #x11A84 cp #x11A89)
-        (proplist-p char :prepended-concatenation-mark))
+        (<= #x111C2 cp #x111C3) (= cp #x1193F) (<= #x11A84 cp #x11A89)
+        (proplist-p character :prepended-concatenation-mark))
        :prepend)
       ((and (or (eql gc :Mc)
                 (eql cp #x0E33) (eql cp #x0EB3))
             (not (binary-search cp not-spacing-mark))) :spacing-mark)
-      ((hangul-syllable-type char)))))
+      ;; Kirat Rai vowels
+      ((or (= cp #x16D63) (<= #x16D67 cp #x16D6A)) :v)
+      ((hangul-syllable-type character)))))
 
 (macrolet ((def (name extendedp)
              `(defun ,name (function string)
@@ -1093,9 +1077,12 @@ The result is not guaranteed to have the same length as the input."
                       (end 1 (1+ end))
                       (char1 nil)
                       (c1 nil)
-                      (char2 (char string 0))
-                      (c2 (and (> (length string) 0) (grapheme-break-class char2)))
+                      (char2 (if (zerop length)
+                                 (return)
+                                 (char string 0)))
+                      (c2 (grapheme-break-class char2))
                       (extended-pictographic-state nil)
+                      (incb-state nil)
                       (nri (if (eql c2 :regional-indicator) 1 0)))
                      ((>= end length)
                       (if (= end length) (progn (funcall function string start end) nil)))
@@ -1113,6 +1100,13 @@ The result is not guaranteed to have the same length as the input."
                                   (eql c1 :zwj))
                              :zwj)
                             (t nil)))
+                    (setf incb-state
+                          (cond
+                            ((proplist-p char1 :indic-conjunct-break=linker) :linker)
+                            ((and (eql incb-state :linker)
+                                  (proplist-p char1 :indic-conjunct-break=extend))
+                             :linker)
+                            (t nil)))
                     (cond
                       ((and (eql c1 :cr) (eql c2 :lf)))
                       ((or (member c1 '(:control :cr :lf))
@@ -1124,7 +1118,9 @@ The result is not guaranteed to have the same length as the input."
                            (and (eql c2 :t) (or (eql c1 :lvt) (eql c1 :t)))))
                       ((member c2 '(:extend :zwj)))
                       ,@(when extendedp
-                          `(((or (eql c2 :spacing-mark) (eql c1 :prepend)))))
+                          `(((or (eql c2 :spacing-mark) (eql c1 :prepend)))
+                            ((and (eql incb-state :linker)
+                                  (proplist-p char2 :indic-conjunct-break=consonant)))))
                       ((and (eql extended-pictographic-state :zwj)
                             (proplist-p char2 :extended-pictographic)))
                       ((and (eql c1 :regional-indicator) (eql c2 :regional-indicator) (evenp nri)))
@@ -1144,18 +1140,19 @@ The result is not guaranteed to have the same length as the input."
   (def map-graphemes map-grapheme-boundaries))
 
 (defun graphemes (string)
-  "Breaks STRING into graphemes according to the default
+  "Break STRING into graphemes according to the default
 grapheme breaking rules specified in UAX #29, returning a list of strings."
   (let (result)
     (map-graphemes (lambda (a) (push (subseq a 0) result)) string)
     (nreverse result)))
 
-(defun word-break-class (char)
-  "Returns the word breaking class of CHARACTER, as specified in UAX #29."
+(defun word-break-class (character)
+  "Return the word breaking class of CHARACTER, as specified in UAX #29."
   ;; Words use graphemes as characters to deal with the ignore rule
-  (when (listp char) (setf char (car char)))
-  (let ((cp (when char (char-code char)))
-        (gc (when char (general-category char)))
+  (when (listp character)
+    (setf character (car character)))
+  (let ((cp (when character (char-code character)))
+        (gc (when character (general-category character)))
         (newlines
          (coerce-to-ordered-ranges #(#xB #xC #x0085 #x0085 #x2028 #x2029)))
         (also-katakana
@@ -1164,13 +1161,14 @@ grapheme breaking rules specified in UAX #29, returning a list of strings."
             #x30A0 #x30A0 #x30FC #x30FC
             #xFF70 #xFF70)))
         (also-aletter
-         #(#x02C2 #x02C3 #x02C4 #x02C5 #x02D2 #x02D3 #x02D4 #x02D5 #x02D6 #x02D7
+         #(#x00B8
+           #x02C2 #x02C3 #x02C4 #x02C5 #x02D2 #x02D3 #x02D4 #x02D5 #x02D6 #x02D7
            #x02DE #x02DF
            #x02E5 #x02E6 #x02E7 #x02E8 #x02E9 #x02EA #x02EB
            #x02ED #x02EF #x02F0 #x02F1 #x02F2 #x02F3 #x02F4 #x02F5
            #x02F6 #x02F7 #x02F8 #x02F9 #x02FA #x02FB #x02FC #x02FD #x02FE #x02FF
            #x055A #x055B #x055C #x055E #x058A
-           #x05F3 #xA708 #xA709 #xA70A #xA70B #xA70C #xA70D #xA70E #xA70F
+           #x05F3 #x070F #xA708 #xA709 #xA70A #xA70B #xA70C #xA70D #xA70E #xA70F
            #xA710 #xA711 #xA712 #xA713 #xA714 #xA715 #xA716
            #xA720 #xA721 #xA789 #xA78A #xAB5B))
         (midnumlet #(#x002E #x2018 #x2019 #x2024 #xFE52 #xFF07 #xFF0E))
@@ -1179,33 +1177,35 @@ grapheme breaking rules specified in UAX #29, returning a list of strings."
         (midnum
          ;; Grepping of Line_Break = IS adjusted per UAX #29
          #(#x002C #x003B #x037E #x0589 #x060C #x060D #x066C #x07F8 #x2044
-           #xFE10 #xFE14 #xFE50 #xFE54 #xFF0C #xFF1B))
+           #xFE50 #xFE54 #xFF0C #xFF1B))
         (zs-and-glue
          ;; Grepping of Line_Break = ";GL.*Zs"
          #(#x00A0 #x2007 #x202F)))
     (cond
-      ((not char) nil)
+      ((not character) nil)
       ((= cp 10) :LF)
       ((= cp 13) :CR)
       ((ordered-ranges-member cp newlines) :newline)
-      ((or (eql (grapheme-break-class char) :extend)
+      ((or (eql (grapheme-break-class character) :extend)
            (and (eql gc :mc) (not (= cp #x200D)))) :extend)
       ((= cp #x200D) :zwj)
       ((<= #x1F1E6 cp #x1F1FF) :regional-indicator)
-      ((and (eql gc :Cf) (not (<= #x200B cp #x200D))) :format)
-      ((or (eql (script char) :katakana)
+      ((and (eql gc :Cf) (not (<= #x200B cp #x200D))
+            (not (proplist-p character :prepended-concatenation-mark)))
+       :format)
+      ((or (eql (script character) :katakana)
            (ordered-ranges-member cp also-katakana)) :katakana)
-      ((and (eql (script char) :Hebrew) (eql gc :lo)) :hebrew-letter)
-      ((and (or (alphabetic-p char) (binary-search cp also-aletter))
-            (not (or (ideographic-p char)
-                     (eql (line-break-class char) :sa)
-                     (eql (script char) :hiragana)))) :aletter)
+      ((and (eql (script character) :Hebrew) (eql gc :lo)) :hebrew-letter)
+      ((and (or (alphabetic-p character) (binary-search cp also-aletter))
+            (not (or (ideographic-p character)
+                     (eql (line-break-class character) :sa)
+                     (eql (script character) :hiragana)))) :aletter)
       ((= cp #x27) :single-quote)
       ((= cp #x22) :double-quote)
       ((binary-search cp midnumlet) :midnumlet)
       ((binary-search cp midletter) :midletter)
       ((binary-search cp midnum) :midnum)
-      ((or (eql gc :Nd) (eql cp #x066B)) :numeric)
+      ((or (eql gc :Nd) (eql (line-break-class character) :nu)) :numeric)
       ((or (eql gc :Pc) (= cp #x202F)) :extendnumlet)
       ((and (eql gc :Zs) (not (binary-search cp zs-and-glue))) :wsegspace)
       (t nil))))
@@ -1219,8 +1219,8 @@ grapheme breaking rules specified in UAX #29, returning a list of strings."
            (push ,%thing ,list)))))
 
 (defun words (string)
-  "Breaks STRING into words according to the default
-word breaking rules specified in UAX #29. Returns a list of strings"
+  "Break STRING into words according to the default word breaking rules
+specified in UAX #29. Returns a list of strings."
   (let ((chars (coerce string 'list))
         words word flag)
     (flatpush (car chars) word)
@@ -1296,43 +1296,47 @@ word breaking rules specified in UAX #29. Returns a list of strings"
                 (nobrk))
                (t (brk))))))))))
 
-(defun sentence-break-class (char)
-  "Returns the sentence breaking class of CHARACTER, as specified in UAX #29."
-  (when (listp char) (setf char (car char)))
-  (let ((cp (when char (char-code char)))
-        (gc (when char (general-category char)))
+(defun sentence-break-class (character)
+  "Return the sentence breaking class of CHARACTER, as specified in UAX #29."
+  (when (listp character)
+    (setf character (car character)))
+  (let ((cp (when character (char-code character)))
+        (gc (when character (general-category character)))
         (aterms #(#x002E #x2024 #xFE52 #xFF0E))
         (scontinues
-         #(#x002C #x002D #x003A #x055D #x060C #x060D #x07F8 #x1802 #x1808
-           #x2013 #x2014 #x3001 #xFE10 #xFE11 #xFE13 #xFE31 #xFE32 #xFE50
-           #xFE51 #xFE55 #xFE58 #xFE63 #xFF0C #xFF0D #xFF1A #xFF64)))
+         #(#x002C #x002D #x003A #x003B #x037E #x055D #x060C #x060D #x07F8 #x1802 #x1808
+           #x2013 #x2014 #x3001 #xFE10 #xFE11 #xFE13 #xFE14 #xFE31 #xFE32 #xFE50
+           #xFE51 #xFE54 #xFE55 #xFE58 #xFE63 #xFF0C #xFF0D #xFF1A #xFF1B #xFF64)))
     (cond
-      ((not char) nil)
+      ((not character) nil)
       ((= cp 10) :LF)
       ((= cp 13) :CR)
-      ((or (eql (grapheme-break-class char) :extend)
+      ((or (member gc '(:Mn :Me))
+           (proplist-p character :other-grapheme-extend)
            (= cp #x200D)
            (eql gc :mc))
        :extend)
       ((or (eql cp #x0085) (<= #x2028 cp #x2029)) :sep)
-      ((and (eql gc :Cf) (not (<= #x200C cp #x200D))) :format)
-      ((whitespace-p char) :sp)
-      ((and (lowercase-p char)
+      ((and (eql gc :Cf) (not (<= #x200C cp #x200D))
+            (not (eql (line-break-class character) :nu)))
+       :format)
+      ((whitespace-p character) :sp)
+      ((and (lowercase-p character)
             (not (<= #x10D0 cp #x10FA))
             (not (<= #x10FD cp #x10FF)))
        :lower)
       ((or (eql gc :Lt)
-           (and (uppercase-p char)
+           (and (uppercase-p character)
                 (not (<= #x1C90 cp #x1CBA))
                 (not (<= #x1CBD cp #x1CBF))))
        :upper)
-      ((or (alphabetic-p char) (eql cp #x00A0) (eql cp #x05F3)) :oletter)
-      ((or (eql gc :Nd) (<= #x066B cp #x066C)) :numeric)
+      ((or (alphabetic-p character) (eql cp #x00A0) (eql cp #x05F3)) :oletter)
+      ((or (eql gc :Nd) (eql (line-break-class character) :nu)) :numeric)
       ((binary-search cp aterms) :aterm)
       ((binary-search cp scontinues) :scontinue)
-      ((proplist-p char :sentence-terminal) :sterm)
-      ((and (or (member gc '(:Po :Ps :Pe :Pf :Pi))
-                (eql (line-break-class char) :qu)))
+      ((proplist-p character :sentence-terminal) :sterm)
+      ((and (or (member gc '(:Ps :Pe))
+                (eql (line-break-class character) :qu)))
        :close)
       (t nil))))
 
@@ -1342,7 +1346,7 @@ algorithm simpler..
 Specifically,
 - Combines any character with the following extend of format characters
 - Combines CR + LF into '(CR LF)
-- Combines any run of :cp*:close* into one character"
+- Combines any run of :close* :sp* into one character"
   (let ((chars (coerce string 'list))
         cluster clusters last-seen sp-run)
     (labels ((flush () (if (cdr cluster) (push (nreverse cluster) clusters)
@@ -1355,10 +1359,10 @@ Specifically,
        for type = (sentence-break-class ch)
        do (cond
             ((and (eql last-seen :cr) (eql type :lf)) (nobrk ch) (flush) (setf last-seen nil))
-            ((eql last-seen :cr) (brk ch) (setf last-seen nil))
-            ((eql type :cr) (nobrk ch) (setf last-seen :cr))
-            ((eql type :lf) (brk ch) (setf last-seen nil))
             ((eql type :sep) (brk ch) (setf last-seen nil))
+            ((eql last-seen :cr) (flush) (nobrk ch) (setf last-seen type))
+            ((eql type :cr) (flush) (nobrk ch) (setf last-seen :cr))
+            ((eql type :lf) (brk ch) (setf last-seen nil))
             ((and last-seen (or (eql type :extend) (eql type :format)))
              (nobrk ch))
             ((eql type :close)
@@ -1372,8 +1376,8 @@ Specifically,
     (flush) (nreverse clusters))))
 
 (defun sentences (string)
-  "Breaks STRING into sentences according to the default
-sentence breaking rules specified in UAX #29"
+  "Break STRING into sentences according to the default
+sentence breaking rules specified in UAX #29."
   (let ((special-handling '(:close :sp :sep :cr :lf :scontinue :sterm :aterm))
         (chars (sentence-prebreak string))
         sentence sentences state)
@@ -1437,11 +1441,26 @@ sentence breaking rules specified in UAX #29"
                    (brk))))
           (t (nobrk))))))))
 
+;;; Handles the resolution of line breaking classes according to rule LB1
+(defun lb1-line-break-class (character)
+  (when (listp character) (setf character (car character)))
+  (when (null character) (return-from lb1-line-break-class :nil))
+  (let ((class (line-break-class character)))
+    (case class
+      (:ai :al)
+      (:xx :al)
+      (:sa (if (member (general-category character) '(:mn :mc)) :cm :al))
+      (:cj :ns)
+      (:sg (error "The character ~S is a surrogate, which should not
+appear in an SBCL string. The line-breaking behavior of surrogates is undefined."
+                  character))
+      (t class))))
+
 (defun line-prebreak (string)
   (let ((chars (coerce string 'list))
         cluster clusters last-seen)
     (loop for char in chars
-       for type = (line-break-class char)
+       for type = (lb1-line-break-class char)
        do
          (when
              (and cluster
@@ -1453,7 +1472,7 @@ sentence breaking rules specified in UAX #29"
                (push (nreverse cluster) clusters)
                (push (car cluster) clusters))
            (setf cluster nil))
-         (unless (or (eql type :cm) (eql type :zwj))
+         (when (null cluster)
            (setf last-seen type))
          (push char cluster))
     (if (cdr cluster)
@@ -1461,10 +1480,31 @@ sentence breaking rules specified in UAX #29"
         (push (car cluster) clusters))
     (nreverse clusters)))
 
+(defun aksara-p (c class)
+  (or (member class '(:ak :as))
+      (and c (eql (char-code (if (consp c) (car c) c)) #x25CC))))
+
+(defun ak-or-circle-p (c class)
+  (or (eql class :ak)
+      (and c (eql (char-code (if (consp c) (car c) c)) #x25CC))))
+
+(defun lb10-east-asian-p (c)
+  ;; LB10 demands not only that unattached CM (and ZWJ) be considered
+  ;; to be of class AL for subsequent rules, but also that they be
+  ;; considered to have no East Asian Width property, even if the
+  ;; underlying character does have such a property.  This doesn't
+  ;; matter in practice for ZWJ, but there are CMs whose
+  ;; lb1-line-break-class is AL but which have an East Asian Width.
+  ;; Exclude them here.
+  (when c
+    (let ((ch (if (consp c) (car c) c)))
+      (and (not (eql (line-break-class ch) :cm))
+           (member (east-asian-width ch) '(:h :w :f))))))
+
 (defun line-break-annotate (string)
   (let ((chars (line-prebreak string))
-        first second t1 t2 tail (ret (list :cant))
-        state after-spaces nri)
+        zeroth first second (t0 :sot) t1 t2 tail (ret (list :cant))
+        state after-spaces nri lb25-state)
     (macrolet ((cmpush (thing)
                  (let ((gthing (gensym)))
                    `(let ((,gthing ,thing))
@@ -1500,7 +1540,7 @@ sentence breaking rules specified in UAX #29"
                    `(when
                         (and ,atest
                              (loop for c in tail
-                                for type = (line-break-class c :resolve t)
+                                for type = (lb1-line-break-class c)
                                 do
                                   (when (not (eql type :sp))
                                     (return ,btest))))
@@ -1522,9 +1562,18 @@ sentence breaking rules specified in UAX #29"
       (tagbody
        top
          (when (not first) (go end))
-         (setf t1 (line-break-class first :resolve t))
-         (setf t2 (line-break-class second :resolve t))
+         (setf t1 (lb1-line-break-class first))
+         (setf t2 (lb1-line-break-class second))
          (if (and (eql t1 :ri) (eql t2 :ri)) (incf nri) (setf nri 0))
+         (setf lb25-state
+               ;; For use in LB25:
+               ;; - NU (SY | IS)* -> :NU
+               ;; - NU (SY | IS)* (CL | CP) -> :CL
+               (case t1
+                 (:nu :nu)
+                 ((:sy :is) (if (eql lb25-state :nu) :nu nil))
+                 ((:cl :cp) (if (eql lb25-state :nu) :cl nil))
+                 (t nil)))
          (between :any :nil :must)      ; LB3
          (when (and (eql state :eat-spaces) (eql t2 :sp))
            (cmpush :cant) (cmpush second) (go tail))
@@ -1535,33 +1584,54 @@ sentence breaking rules specified in UAX #29"
          (when after-spaces (cmpush after-spaces) (cmpush second)
                (setf state nil after-spaces nil) (go tail))
          (after-spaces :zw :any :can)                ; LB8
-         (between :zwj :any :cant)                   ; LB8a
-         ;; LB9 and LB10 (for CM) handled in LINE-BREAK-CLASS / LINE-PREBREAK
-         (when (eql t1 :zwj) (setf t1 :al))          ; LB10 (for ZWJ)
-         (when (eql t2 :zwj) (setf t2 :al))          ; LB10 (for ZWJ)
+         (let ((tl (if (listp first) (lb1-line-break-class (car (last first))) t1)))
+           (when (eql tl :zwj)                       ; LB8a
+             (cmpush :cant) (cmpush second) (go tail)))
+         ;; LB9 handled in LINE-PREBREAK
+         (when (member t1 '(:zwj :cm)) (setf t1 :al))          ; LB10
+         (when (member t2 '(:zwj :cm)) (setf t2 :al))          ; LB10
          (between :any :wj :cant)                    ; LB11
          (between :wj :any :cant)                    ; LB11
          (between :gl :any :cant)                    ; LB12
-         (between (not '(:sp :ba :hy)) :gl :cant)    ; LB12a
-         (between :any '(:cl :cp :ex :is :sy) :cant) ; LB13
+         (between (not '(:sp :hy :hh)) :gl :cant)    ; LB12a
+         (between :any '(:cl :cp :ex :sy) :cant)     ; LB13
          (after-spaces :op :any :cant)               ; LB14
-         (after-spaces :qu :op :cant)                ; LB15
+         (when (and (member t0 '(:sot :bk :cr :lf :nl :op :qu :gl :sp :zw))
+                    (eql t1 :qu)
+                    (eql (general-category (if (consp first) (car first) first)) :pi))
+           (after-spaces :qu :any :cant))            ; LB15a
          (after-spaces '(:cl :cp) :ns :cant)         ; LB16
          (after-spaces :b2 :b2 :cant)                ; LB17
          (between :any :sp :cant) ; LB7, here after all AFTER-SPACES calls
+         (when (and (eql t2 :qu)
+                    (eql (general-category (if (consp second) (car second) second)) :pf)
+                    (member (lb1-line-break-class (cadr tail))
+                            '(:sp :gl :wj :cl :qu :cp :ex :is :sy :bk :cr :lf :nl :zw :nil)))
+           (between :any :qu :cant)) ; LB15b
+         (when (eql (lb1-line-break-class (cadr tail)) :nu)
+           (between :sp :is :can))   ; LB15c
+         (between :any :is :cant)    ; LB15d
          (between :sp :any :can)  ; LB18
-         (between :any :qu :cant) ; LB19
-         (between :qu :any :cant) ; LB19
+         (unless (eql (general-category (if (consp second) (car second) second)) :pi)
+           (between :any :qu :cant)) ; LB19
+         (unless (eql (general-category (if (consp first) (car first) first)) :pf)
+           (between :qu :any :cant)) ; LB19
+         (unless (lb10-east-asian-p first)
+           (between :any :qu :cant)) ; LB19a
+         (unless (lb10-east-asian-p (cadr tail))
+           (between :any :qu :cant)) ; LB19a
+         (unless (lb10-east-asian-p second)
+           (between :qu :any :cant)) ; LB19a
+         (unless (lb10-east-asian-p zeroth)
+           (between :qu :any :cant)) ; LB19a
          (between :any :cb :can)  ; LB20
          (between :cb :any :can)  ; LB20
-         (when (and (eql t1 :hl) (member t2 '(:hy :ba)))
-           (cmpush :cant) (cmpush second)
-           (setf first second tail (cdr tail))
-           (setf second (car tail))
-           (cmpush (if second :cant :must)) (cmpush second)
-           (setf after-spaces :can) (go tail)) ; LB21a
-         (between :any '(:ba :hy :ns) :cant)   ; LB21
+         (when (member t0 '(:sot :bk :cr :lf :nl :sp :zw :cb :gl))
+           (between '(:hy :hh) '(:al :hl) :cant)) ; LB20a
+         (between :any '(:ba :hh :hy :ns) :cant) ; LB21
          (between :bb :any :cant)              ; LB21
+         (when (and (eql t0 :hl) (not (eql t2 :hl)))
+           (between '(:hy :hh) :any :cant)) ; LB21a
          (between :sy :hl :cant)               ; LB21b
          (between :any :in :cant) ; LB22
          (between '(:al :hl) :nu :cant)                         ; LB23
@@ -1570,18 +1640,35 @@ sentence breaking rules specified in UAX #29"
          (between '(:id :eb :em) :po :cant)        ; LB23a
          (between '(:pr :po) '(:al :hl) :cant)     ; LB24
          (between '(:al :hl) '(:pr :po) :cant)     ; LB24
-         (between '(:cl :cp :nu) '(:po :pr) :cant) ; LB25, first six cases
-         (between '(:po :pr) :op :cant) ; LB25, two ? x OP cases
-         (between '(:po :pr :hy :is :sy :nu) :nu :cant) ; LB25, six ? x NU cases
+         (when (eql lb25-state :cl)
+           (between '(:cl :cp) '(:po :pr) :cant)) ; LB25, first four cases
+         (when (eql lb25-state :nu)
+           (between '(:nu :sy :is) '(:po :pr :nu) :cant)) ; LB25, three NU (SY | IS)* x ? cases
+         (when (or (eql (lb1-line-break-class (cadr tail)) :nu)
+                   (and (eql (lb1-line-break-class (cadr tail)) :is)
+                        (eql (lb1-line-break-class (caddr tail)) :nu)))
+           (between '(:po :pr) :op :cant)) ; LB25, four ? x OP (IS)? NU cases
+         (between '(:po :pr :hy :is) :nu :cant) ; LB25, four ? x NU cases
          (between :jl '(:jl :jv :h2 :h3) :cant)         ; LB26
          (between '(:jv :h2) '(:jv :jt) :cant)          ; LB26
          (between '(:jt :h3) :jt :cant)                 ; LB26
          (between '(:jl :jv :jt :h2 :h3) :po :cant)        ; LB27
          (between :pr '(:jl :jv :jt :h2 :h3) :cant)        ; LB27
          (between '(:al :hl :is) '(:al :hl) :cant) ; LB28, LB29
-         (unless (member (east-asian-width (if (consp second) (car second) second)) '(:h :w :f))
+         (when (aksara-p second t2)
+           (between :ap :any :cant))               ; LB28a
+         (when (aksara-p first t1)
+           (between :any '(:vf :vi) :cant))        ; LB28a
+         (when (and (aksara-p zeroth t0)
+                    (ak-or-circle-p second t2))
+           (between :vi :any :cant))               ; LB28a
+         (when (and (aksara-p first t1)
+                    (aksara-p second t2)
+                    (eql (lb1-line-break-class (cadr tail)) :vf))
+           (between :any :any :cant))              ; LB28a
+         (unless (lb10-east-asian-p second)
            (between '(:al :hl :nu) :op :cant))        ; LB30
-         (unless (member (east-asian-width (if (consp first) (car first) first)) '(:h :w :f))
+         (unless (lb10-east-asian-p first)
            (between :cp '(:al :hl :nu) :cant))        ; LB30
          (between :ri :ri (if (oddp nri) :cant :can)) ; LB30a
          (between :eb :em :cant)                      ; LB30b
@@ -1591,6 +1678,7 @@ sentence breaking rules specified in UAX #29"
              (between :any :em :cant)))               ; LB30b
          (between :any :any :can)       ; LB31
        tail
+         (setf zeroth first t0 t1)
          (setf first second)
          (setf tail (cdr tail))
          (setf second (car tail))
@@ -1607,11 +1695,11 @@ sentence breaking rules specified in UAX #29"
     (values list tail)))
 
 (defun lines (string &key (margin *print-right-margin*))
-  "Breaks STRING into lines that are no wider than :MARGIN according to the
+  "Break STRING into lines that are no wider than :MARGIN according to the
 line breaking rules outlined in UAX #14. Combining marks will always be kept
 together with their base characters, and spaces (but not other types of
 whitespace) will be removed from the end of lines. If :MARGIN is unspecified,
-it defaults to 80 characters"
+it defaults to 80 characters."
   (when (string= string "") (return-from lines (list "")))
   (unless margin (setf margin 80))
   (do* ((chars (line-break-annotate string))
@@ -1656,9 +1744,6 @@ it defaults to 80 characters"
 
 
 ;;; Collation
-(defconstant +maximum-variable-primary-element+
-  #.(read-lisp-expr-file "other-collation-info"))
-
 (defun unpack-collation-key (key)
   (flet ((unpack (value)
            (list (ldb (byte 16 16) value)
@@ -1670,11 +1755,12 @@ it defaults to 80 characters"
 
 (declaim (inline variable-p))
 (defun variable-p (x)
-  (<= 1 x +maximum-variable-primary-element+))
+  (symbol-macrolet ((inclusive-bounds '#.(read-lisp-expr-file "other-collation-info")))
+    (<= (car inclusive-bounds) x (cdr inclusive-bounds))))
 
 ;;; I wanted to check the the performance of a non-minimal perfect hash function.
 ;;; As expected, the simpler non-minimal formula is faster, but it uses 2^16
-;;; cells for the key and value vectors which is either less or more wsteful
+;;; cells for the key and value vectors which is either less or more wasteful
 ;;; than a hash-table depending on machine word size.
 ;;;
 ;;; Core file sizes:
@@ -1743,10 +1829,16 @@ it defaults to 80 characters"
           (unpack-collation-key packed-key)
           (when (char= (code-char 0) char2 char3)
             (let* ((unified-ideograph-p (proplist-p char1 :unified-ideograph))
-                   (tangut-p (or (<= #x17000 code1 #x18AFF)
-                                 (<= #x18D00 code1 #x18D8F)))
+                   (tangut-p (or (<= #x17000 code1 #x187FF)
+                                 (<= #x18D00 code1 #x18D7F)))
+                   (tangut-components-p (or (<= #x18800 code1 #x18AFF)
+                                            (<= #x18D80 code1 #x18DFF)))
                    (nushu-p (<= #x1B170 code1 #x1B2FF))
                    (khitan-small-p (<= #x18B00 code1 #x18CFF))
+                   (jurchen-p (<= #x18E00 code1 #x191DF))
+                   (seal-p (<= #x3D000 code1 #x3FC3F))
+                   (siniform-p (or tangut-p tangut-components-p nushu-p
+                                   khitan-small-p jurchen-p seal-p))
                    (boffset 0)
                    (base
                      (cond ((and unified-ideograph-p
@@ -1754,11 +1846,14 @@ it defaults to 80 characters"
                             #xFB40)
                            (unified-ideograph-p #xFB80)
                            (tangut-p (setq boffset #x17000) #xFB00)
-                           (nushu-p (setq boffset #x1B170) #xFB01)
-                           (khitan-small-p (setq boffset #x18B00) #xFB02)
+                           (tangut-components-p (setq boffset #x18800) #xFB01)
+                           (nushu-p (setq boffset #x1B170) #xFB02)
+                           (khitan-small-p (setq boffset #x18B00) #xFB03)
+                           (jurchen-p (setq boffset #x18E00) #xFB04)
+                           (seal-p (setq boffset #x3D000) #xFB05)
                            (t #xFBC0)))
-                   (a (+ base (if (or tangut-p nushu-p) 0 (ash code1 -15))))
-                   (b (logior #x8000 (if (or tangut-p nushu-p) (- code1 boffset) (logand code1 #x7FFF)))))
+                   (a (+ base (if siniform-p 0 (ash code1 -15))))
+                   (b (logior #x8000 (if siniform-p (- code1 boffset) (logand code1 #x7FFF)))))
               (list (list a #x20 #x2) (list b 0 0)))))))))
 
 (defun sort-key (string)
@@ -1810,7 +1905,8 @@ it defaults to 80 characters"
                  (push k1 primary)
                  (push-non-zero k2 secondary)
                  (push-non-zero k3 tertiary)
-                 (push #xFFFF quatenary))
+                 ;; 1 is arbitrary but matches the UCA test files
+                 (push (if (= k1 #x0200) 1 #xFFFF) quatenary))
                 ((/= k3 0)
                  (unless after-variable
                    (push-non-zero k2 secondary)
@@ -1829,19 +1925,44 @@ it defaults to 80 characters"
   ;; If there's no differences, shortest vector wins
   (< (length vector1) (length vector2)))
 
+;;; TODO: unify with VECTOR< if we can avoid paying costs for the generality
+(defun uts10-string< (string1 string2)
+  (flet ((uts10-code (char)
+           (let ((code (char-code char)))
+             ;; this is a little bit laconic in UTS#10, but here's
+             ;; what I understand: U+FFFE (a non-character) is treated
+             ;; as a "field separator" and as such should sort before
+             ;; all characters.  There is no analogous treatment of
+             ;; U+FFFF (another non-character) to make it sort after
+             ;; all characters because it is only defined at the very
+             ;; end of a string (as an upper bound) and therefore we
+             ;; will never get to this tiebreaker to compare a U+FFFF
+             ;; with a non-U+FFFF.  -- CSR, 2026-10-07
+             (if (= code #xfffe) -1 code))))
+    (loop for c1 across string1
+          for c2 across string2
+          for code1 = (uts10-code c1)
+          for code2 = (uts10-code c2)
+          do
+          (cond ((< code1 code2) (return-from uts10-string< t))
+                ((> code1 code2) (return-from uts10-string< nil))))
+    (< (length string1) (length string2))))
+
 (defun unicode= (string1 string2 &key (start1 0) end1 (start2 0) end2 (strict t))
-  "Determines whether STRING1 and STRING2 are canonically equivalent according
-to Unicode. The START and END arguments behave like the arguments to STRING=.
-If :STRICT is NIL, UNICODE= tests compatibility equavalence instead."
+  "Determine whether STRING1 and STRING2 are canonically equivalent
+according to Unicode. The START and END arguments behave like the
+arguments to STRING=. If :STRICT is NIL, UNICODE= tests compatibility
+equivalence instead."
   (let ((str1 (normalize-string (subseq string1 start1 end1) (if strict :nfd :nfkd)))
         (str2 (normalize-string (subseq string2 start2 end2) (if strict :nfd :nfkd))))
     (string= str1 str2)))
 
 (defun unicode-equal (string1 string2 &key (start1 0) end1 (start2 0) end2 (strict t))
-  "Determines whether STRING1 and STRING2 are canonically equivalent after
-casefolding (that is, ignoring case differences) according to Unicode. The
-START and END arguments behave like the arguments to STRING=. If :STRICT is
-NIL, UNICODE= tests compatibility equavalence instead."
+  "Determine whether STRING1 and STRING2 are canonically equivalent
+after casefolding (that is, ignoring case differences) according to
+Unicode. The START and END arguments behave like the arguments to
+STRING=. If :STRICT is NIL, UNICODE= tests compatibility equivalence
+instead."
   (let ((str1 (normalize-string (subseq string1 start1 end1) (if strict :nfd :nfkd)))
         (str2 (normalize-string (subseq string2 start2 end2) (if strict :nfd :nfkd))))
     (string=
@@ -1849,19 +1970,20 @@ NIL, UNICODE= tests compatibility equavalence instead."
      (normalize-string (casefold str2) (if strict :nfd :nfkd)))))
 
 (defun unicode< (string1 string2 &key (start1 0) end1 (start2 0) end2)
-  "Determines whether STRING1 sorts before STRING2 using the Unicode Collation
-Algorithm. The function uses an untailored Default Unicode Collation Element Table
-to produce the sort keys. The function uses the Shifted method for dealing
-with variable-weight characters, as described in UTS #10"
+  "Determine whether STRING1 sorts before STRING2 using the Unicode
+Collation Algorithm. The function uses an untailored Default Unicode
+Collation Element Table to produce the sort keys. The function uses
+the Shifted method for dealing with variable-weight characters, as
+described in UTS #10."
   (let* ((s1 (subseq string1 start1 end1))
          (s2 (subseq string2 start2 end2))
          (k1 (sort-key s1)) (k2 (sort-key s2)))
     (if (equalp k1 k2)
-        (string< (normalize-string s1 :nfd) (normalize-string s2 :nfd))
+        (uts10-string< (normalize-string s1 :nfd) (normalize-string s2 :nfd))
         (vector< k1 k2))))
 
 (defun unicode<= (string1 string2 &key (start1 0) end1 (start2 0) end2)
-  "Tests if STRING1 and STRING2 are either UNICODE< or UNICODE="
+  "See if STRING1 and STRING2 are either UNICODE< or UNICODE=."
   (or
    (unicode= string1 string2 :start1 start1 :end1 end1
              :start2 start2 :end2 end2)
@@ -1869,12 +1991,12 @@ with variable-weight characters, as described in UTS #10"
              :start2 start2 :end2 end2)))
 
 (defun unicode> (string1 string2 &key (start1 0) end1 (start2 0) end2)
-  "Tests if STRING2 is UNICODE< STRING1."
+  "See if STRING2 is UNICODE< STRING1."
    (unicode< string2 string1 :start1 start2 :end1 end2
              :start2 start1 :end2 end1))
 
 (defun unicode>= (string1 string2 &key (start1 0) end1 (start2 0) end2)
-  "Tests if STRING1 and STRING2 are either UNICODE= or UNICODE>"
+  "See if STRING1 and STRING2 are either UNICODE= or UNICODE>."
   (or
    (unicode= string1 string2 :start1 start1 :end1 end1
              :start2 start2 :end2 end2)
@@ -1915,7 +2037,7 @@ with variable-weight characters, as described in UTS #10"
 ;;;    100.00% CPU
 
 (defun numeric-value (character)
-  "Returns the numeric value of CHARACTER or NIL if there is no such value.
+  "Return the numeric value of CHARACTER or NIL if there is no such value.
 Numeric value is the most general of the Unicode numeric properties.
 The only constraint on the numeric value is that it be a rational number."
   (or (find-in-perfect-hashmap character "numerics" t cdr)
@@ -1924,8 +2046,8 @@ The only constraint on the numeric value is that it be a rational number."
 ;;; FIXME: why does #-sb-unicode want or need this?
 ;;; (Indeed the regression test for it is *disabled* so I reiterate - WHY?)
 (defun bidi-mirroring-glyph (character)
-  "Returns the mirror image of CHARACTER if it exists.
-Otherwise, returns NIL."
+  "Return the mirror image of CHARACTER if it exists.
+Otherwise, return NIL."
   ;; This used to call MIRRORED-P before table lookup, but it's not faster to do so
   #+sb-unicode
   (find-in-perfect-hashmap character "bidi-mirrors"
@@ -1995,8 +2117,8 @@ Otherwise, returns NIL."
 ;;; even if it contains no confusable characters at all.
 ;;; e.g. (lookup-confusable #\W) => NIL but (confusable-p "W" "W") => T
 (defun confusable-p (string1 string2 &key (start1 0) end1 (start2 0) end2)
-  "Determines whether STRING1 and STRING2 could be visually confusable
-according to the IDNA confusableSummary.txt table"
+  "Determine whether STRING1 and STRING2 could be visually confusable
+according to the IDNA confusableSummary.txt table."
     (let* ((form #+sb-unicode :nfd #-sb-unicode :nfc)
            (str1 (normalize-string (subseq string1 start1 end1) form))
            (str2 (normalize-string (subseq string2 start2 end2) form))
@@ -2005,165 +2127,6 @@ according to the IDNA confusableSummary.txt table"
       (string= skeleton1 skeleton2)))
 
 (clear-info :function :compiler-macro-function 'proplist-p)
-
-;;; Given the surprisingly large number of places the integers #xD800 and #xDFFF
-;;; are expressed as literals I would have thought by now someone would have abstracted
-;;; it out into surrogate-p or similar.  Maybe I'm just blind and we do have it?
-;;; Anyway this is the opposite of a hypothetical surrogate-p predicate.
-;;; Note that scalars -include- the characters which are NONCHARACTER but not surrogates.
-(defun scalar-p (c) (or (< c #xD800) (and (>= c #xE000) (<= c #x10FFFF))))
-
-;;; A branch-free table to decide how long a utf8-encoded codepoint is in octets
-;;; given its first octet. Because the 32-bit codegen requires untagged words here,
-;;; it amusingly produces better assembly code than 64-bit which excessively shifts.
-(declaim (inline utf8-encoded-len-from-leading-byte))
-(defun utf8-encoded-len-from-leading-byte (octet)
-  (declare (type (unsigned-byte 8) octet)
-           (optimize (safety 0)))
-  (macrolet ((magic (&aux (result 0))
-               (dotimes (i 16 result)
-                 (let ((bits (1- (aref #(1 1 1 1 1 1 1 1 1 1 1 1 2 2 3 4) i))))
-                   (setq result (logior result (ash bits (* i 2))))))))
-    (let ((high4 (ash octet -4)))
-      (1+ (logand (ash (magic) (- (ash high4 1))) #b11)))))
-
-;;; To decode a 0-terminated UTF8 array of unknown length returning a Lisp string
-;;; with maximal speed, preferring a result type of BASE-STRING when possible,
-;;; and requiring there to be no decoding errors, this is the the way to do it.
-;;; When processing data from external sources it wouldn't be the worst thing to use
-;;; OCTETS-TO-STRING for its error checking, but when dealing with C APIs within
-;;; your system, checking for decoding errors at each function call can
-;;; cause a lot of unnecessary CPU cycles to be burnt.
-;;; I didn't see an efficient technique to construct anything exactly equivalent
-;;; to this function using other pre-existing functions.
-(labels
-    ((copy-to-char-string (sap length-in-octets nchars)
-       (declare (sb-sys:system-area-pointer sap) (index length-in-octets nchars))
-       ;; It is generally quicker to call a foreign function to decode utf8,
-       ;; with the possible exception of strings shorter than a few characters.
-       (let* ((string (make-array nchars :element-type 'character))
-              (result
-               (sb-sys:with-pinned-objects (string)
-                 (sb-alien:alien-funcall
-                  (sb-alien:extern-alien "utf8_into_simple_character_string"
-                   (function sb-alien:unsigned
-                             sb-sys:system-area-pointer sb-alien:unsigned
-                             sb-alien:system-area-pointer))
-                  sap length-in-octets (sb-sys:vector-sap string)))))
-         (sb-int:aver (= result nchars))
-         string))
-     (copy-to-base-string (sap nchars)
-       (if (= nchars 0)
-           #.(coerce "" 'simple-base-string)
-           (let ((string (make-array nchars :element-type 'base-char)))
-             (sb-sys:with-pinned-objects (string)
-               (sb-impl::memcpy (sb-sys:vector-sap string) sap nchars))
-             string)))
-     (any-extended-char-p (sap limit)
-       ;; TODO: instead of looping over bytes, this should read exactly one word
-       ;; and mask off the irrelevant bytes. Then compare to the mask of high bits.
-       ;; To be pedantic there is the question of whether it is legal to read
-       ;; the entire word preceding SAP and entire word following LIMIT.
-       ;; The way to do it strictly observing the specified bounds is to purposely
-       ;; do an unaligned read so that you gather a word of octets not to exceed
-       ;; the stated bounds, as long as the CPU has no unaligned penalty. e.g.
-       ;;  b | b | b | b | b | b | b | b | b | b
-       ;;        |
-       ;;        ^ aligned word boundary
-       ;;    ^ specified start byte
-       ;; An unaligned load which gathers up a word at the specified start is ok
-       ;; provided that the specified end accomodates the entire word.
-       ;; Looping takes less brain power to get right, so let's just do that.
-       (declare (sb-sys:system-area-pointer sap limit))
-       (loop
-        (when (sb-sys:sap>= sap limit) (return nil))
-        (when (logtest (sb-sys:sap-ref-8 sap 0) #x80) (return t))
-        (setf sap (sb-sys:sap+ sap 1))))
-     (any-extended-char-p/word (sap limit)
-       (declare (sb-sys:system-area-pointer sap limit))
-       (loop
-        (when (sb-sys:sap>= sap limit) (return nil))
-        (when (logtest (sb-sys:sap-ref-word sap 0)
-                       #+64-bit #x8080808080808080 #-64-bit #x80808080)
-          (return t))
-        (setf sap (sb-sys:sap+ sap sb-vm:n-word-bytes))))
-     (scan-between (sap limit &aux (length-in-chars 0) (start sap))
-       (declare (sb-sys:system-area-pointer sap limit) (index length-in-chars))
-       ;; Decode octets starting at SAP up to LIMIT. If an encoding sequence does not end
-       ;; exactly at LIMIT, this is an error on the part of the caller. The returned string
-       ;; will not contain the character involved in the overrun in that case.
-       ;; But first, do a quick pass to test for presence of any non-BASE-CHAR.
-       (flet ((sap-align-down (x)
-                (sb-sys:int-sap (logandc2 (sb-sys:sap-int x) (1- sb-vm:n-word-bytes)))))
-         (declare (inline sap-align-down))
-         ;; When trying to use SB-INT:ALIGN-UP here, the compiler doesn't know that
-         ;; the expression (+ value mask) should be treated modularly, and so it inserts
-         ;; possible bignum arithmetic. Performing SAP+ avoids that.
-         (let ((aligned-start (sap-align-down (sb-sys:sap+ sap (1- sb-vm:n-word-bytes))))
-               (aligned-end (sap-align-down limit)))
-           (unless (or (any-extended-char-p/word aligned-start aligned-end)
-                       (any-extended-char-p sap aligned-start)
-                       (any-extended-char-p aligned-end limit))
-             (return-from scan-between
-               (copy-to-base-string sap (sb-sys:sap- limit sap))))))
-       (loop
-        (let* ((n (utf8-encoded-len-from-leading-byte (sb-sys:sap-ref-8 sap 0)))
-               (next (sb-sys:sap+ sap n)))
-          (when (sb-sys:sap>= next limit)
-            (when (sb-sys:sap= next limit) (incf length-in-chars) (setq sap next))
-            (return))
-          (incf length-in-chars)
-          (setq sap next)))
-       (copy-to-char-string start (sb-sys:sap- sap start) length-in-chars)))
-
-  (defun utf8-decode-from-sap (sap &optional (count nil count-supplied)
-                               &aux (length-in-chars 0) (start sap))
-    (declare (sb-sys:system-area-pointer sap) (index length-in-chars))
-    (if count-supplied
-        ;; The counted mode of operation allows embedded #\nul
-        (if (zerop (the index count))
-            #.(coerce "" 'simple-base-string)
-            (scan-between sap (sb-sys:sap+ sap count)))
-        ;; The uncounted mode of operation decodes until reaching a #\nul
-        (loop
-         (let ((octet (sb-sys:sap-ref-8 sap 0)))
-           (when (= octet 0)
-             (let ((bytes (sb-sys:sap- sap start)))
-               (return (if (> bytes length-in-chars)
-                           (copy-to-char-string start bytes length-in-chars)
-                           (copy-to-base-string start length-in-chars)))))
-           (setq sap (sb-sys:sap+ sap (utf8-encoded-len-from-leading-byte octet)))
-           (incf length-in-chars)))))
-
-  (defun utf8-decode-from-octets (ub8-vector)
-    ;; possibly use with-array-data here to allow non-simple array?
-    (declare ((simple-array (unsigned-byte 8) 1) ub8-vector))
-    (sb-sys:with-pinned-objects (ub8-vector)
-      (let ((sap (sb-sys:vector-sap ub8-vector)))
-        (scan-between sap (sb-sys:sap+ sap (length ub8-vector)))))))
-
-;; Compare UTF8-ENCODED-LEN-FROM-LEADING-BYTE to SB-IMPL::BYTES-FOR-CHAR/UTF-8/LF
-;; the former one getting shaken out of the resulting core file.
-#+sb-unicode
-(let ((s (make-string 1))
-      (replacement #.(coerce '(0) '(simple-array (unsigned-byte 8) (*)))))
-  (dotimes (c char-code-limit)
-    ;; An octet array of just 1 null looks to utf8-decode-from-sap like the empty string,
-    ;; as it should. It would need to be a counted octet string to decode as codepoint 0.
-    (when (and (scalar-p c) (> c 0))
-      (setf (char s 0) (code-char c))
-      (let* ((result (sb-impl::string->utf8 s 0 1 0 replacement))
-             (firstbyte (aref result 0))
-             (octet-len-expected (sb-impl::bytes-for-char/utf-8/lf (code-char c)))
-             (octet-len (utf8-encoded-len-from-leading-byte firstbyte)))
-        (when (or (/= octet-len octet-len-expected) (/= octet-len (length result)))
-          (error "~S is messed up at ~x" 'utf8-encoded-len-from-leading-byte c))
-        (let ((terminated-result (sb-impl::string->utf8 s 0 1 1 replacement)))
-          (aver (= (length terminated-result) (1+ octet-len)))
-          (let ((decoded (sb-sys:with-pinned-objects (terminated-result)
-                           (utf8-decode-from-sap (sb-sys:vector-sap terminated-result)))))
-            (aver (string= decoded s))
-            (when (< c 128) (aver (sb-kernel:simple-base-string-p decoded)))))))))
 
 #|
 ;;; For offline use.

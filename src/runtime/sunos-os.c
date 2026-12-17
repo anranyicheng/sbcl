@@ -14,7 +14,6 @@
 #include "interr.h"
 #include "interrupt.h"
 #include "globals.h"
-#include "validate.h"
 #include "target-arch-os.h"
 
 #ifdef LISP_FEATURE_X86
@@ -54,15 +53,14 @@ os_vm_address_t os_alloc_gc_space(int __attribute__((unused)) space_id,
     return addr;
 }
 
-#if defined LISP_FEATURE_GENERATIONAL
-
-void
+static void
 sigsegv_handler(int signal, siginfo_t *info, os_context_t *context)
 {
     void* fault_addr = (void*)info->si_addr;
 
+#ifdef LISP_FEATURE_GENCGC
     if (gencgc_handle_wp_violation(context, fault_addr)) return;
-
+#endif
 #ifdef LISP_FEATURE_NONSTOP_FOREIGN_CALL
     if (handle_foreign_call_trigger(context, fault_addr)) return;
 #endif
@@ -70,25 +68,8 @@ sigsegv_handler(int signal, siginfo_t *info, os_context_t *context)
     if (handle_tls_deref_trap(context, fault_addr)) return;
 #endif
 
-    if (!handle_guard_page_triggered(context, fault_addr))
-            lisp_memory_fault_error(context, fault_addr);
+    handle_guard_or_memfault(signal, info, context, fault_addr);
 }
-
-#else
-
-static void
-sigsegv_handler(__attribute__((unused)) int signal,
-                siginfo_t *info, os_context_t *context)
-{
-    os_vm_address_t addr = arch_get_bad_addr(signal, info, context);
-
-    if (cheneygc_handle_wp_violation(context, addr)) return;
-
-    if (!handle_guard_page_triggered(context,addr))
-            lisp_memory_fault_error(context, addr);
-}
-
-#endif
 
 void
 os_install_interrupt_handlers()

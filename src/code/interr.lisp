@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -41,7 +41,6 @@
 ;;; and inspecting code around PC for the error number may yield wrong
 ;;; results.
 (sb-impl:define-thread-local *current-internal-trap-number*)
-(sb-impl:define-thread-local *current-internal-error-args*)
 
 #+undefined-fun-restarts
 (defun restart-undefined (name condition fdefn-or-symbol context)
@@ -226,9 +225,13 @@
   (%program-error "~S called with invalid number of arguments: ~S"
                   name nargs))
 
-(deferr bogus-arg-to-values-list-error (list)
+(define-error-wrapper bogus-arg-to-values-list-error (list)
   (with-simple-restart (continue "Ignore the last CDR")
-    (error 'values-list-argument-error :datum list :expected-type 'list)))
+    (error 'values-list-argument-error :datum list :expected-type 'list))
+  (values))
+
+(deferr too-many-return-values-error (count)
+  (%program-error "Can not return ~D values (MULTIPLE-VALUES-LIMIT exceeded)" count))
 
 (defun restart-unbound (symbol condition context)
   (multiple-value-bind (tn-offset pc-offset)
@@ -410,7 +413,8 @@
                     (fdefinition ',fun-name))))
   (def etypecase-failure-error etypecase-failure)
   (def ecase-failure-error ecase-failure)
-  (def object-not-type-error object-not-type-error))
+  (def object-not-type-error object-not-type-error)
+  (def bogus-arg-to-values-list-error bogus-arg-to-values-list-error))
 
 (deferr check-type-error (value place type)
   (declare (notinline check-type-error-trap))
@@ -642,9 +646,21 @@
          (context (sb-di:error-context)))
     (multiple-value-bind (value size)
         (sb-di::sub-access-debug-var-slot nil raw-x *current-internal-error-context* t)
-      (if size
-          (format t "~7a = ~v,'0,'|,32:x ~a~%" tn-name (* size 2) value context)
-          (format t "~7a = ~a ~a~%" tn-name value context)))))
+      (cond ((not size)
+             (format t "~7a = ~a ~a~%" tn-name value context))
+            ((> size 16)
+             (let ((a (ldb (byte (* size 4) (* size 4)) value))
+                   (b (ldb (byte (* size 4) 0) value)))
+               (format t "~7a = ~v,'0x|~v,'0x ~a~%" tn-name size a size b context)))
+            (t
+             (format t "~7a = ~v,'0x ~a~%" tn-name (* size 2)
+                     value context))))))
+
+#+debug-stack-stores
+(deferr bad-stack-store-error (x)
+  (error 'simple-storage-condition
+         :format-control "Bad stack store at #x~x #x~x"
+         :format-arguments (list x (sap-int (sb-vm:context-pc *current-internal-error-context*)))))
 
 ;;;; INTERNAL-ERROR signal handler
 
@@ -667,7 +683,7 @@
                              *current-internal-trap-number*)
            (sb-vm::with-pinned-context-code-object (alien-context)
              (sb-vm:internal-error-args alien-context))
-         (with-interrupt-bindings
+         (sb-unix::with-interrupt-bindings (:synchronous)
            (let ((sb-debug:*stack-top-hint* (find-interrupted-frame))
                  (sb-di::*current-internal-error* error-number)
                  (*current-internal-error-args* arguments)

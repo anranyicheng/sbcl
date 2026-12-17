@@ -433,17 +433,7 @@
               (tcflag-t oflag "tcflag_t" "c_oflag")
               (tcflag-t cflag "tcflag_t" "c_cflag")
               (tcflag-t lflag "tcflag_t" "c_lflag")
-              ((array cc-t) cc "cc_t" "c_cc")
-              #-sunos
-              (speed-t ispeed "speed_t" "c_ispeed")
-              #-sunos
-              (speed-t ospeed "speed_t" "c_ospeed")))
-
- ;; utime(), utimes()
- #-win32
- (:type suseconds-t ; OAOOM warning: similar kludge in tools-for-build
-        #+os-provides-suseconds-t "suseconds_t"
-        #-os-provides-suseconds-t "long")
+              ((array cc-t) cc "cc_t" "c_cc")))
 
  #-win32
  (:structure alien-utimbuf

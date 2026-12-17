@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -62,7 +62,7 @@
             (- other-pointer-lowtag))))
 
 (defmacro load-type (target source &optional (offset 0))
-  "Loads the type bits of a pointer into target independent of
+  "Load the type bits of a pointer into target independent of
 byte-ordering issues."
   (once-only ((n-target target)
               (n-source source)
@@ -247,7 +247,6 @@ placed inside the PSEUDO-ATOMIC, and presumably initializes the object."
      (define-vop (,name)
        ,@(when translate
            `((:translate ,translate)))
-       (:policy :fast-safe)
        (:args (object :scs (descriptor-reg))
               (index :scs (any-reg)))
        (:arg-types ,type tagged-num)
@@ -260,7 +259,6 @@ placed inside the PSEUDO-ATOMIC, and presumably initializes the object."
      (define-vop (,(symbolicate name "-C"))
        ,@(when translate
            `((:translate ,translate)))
-       (:policy :fast-safe)
        (:args (object :scs (descriptor-reg)))
        (:info index)
        (:arg-types ,type
@@ -277,7 +275,6 @@ placed inside the PSEUDO-ATOMIC, and presumably initializes the object."
   `(progn
      (define-vop (,name)
        (:translate ,translate)
-       (:policy :fast-safe)
        (:args (object :scs (descriptor-reg))
               (index :scs (any-reg))
               (value :scs ,scs))
@@ -294,7 +291,6 @@ placed inside the PSEUDO-ATOMIC, and presumably initializes the object."
                  (storew value temp ,offset ,lowtag)))))
      (define-vop (,(symbolicate name "-C"))
        (:translate ,translate)
-       (:policy :fast-safe)
        (:args (object :scs (descriptor-reg))
               (value :scs ,scs))
        (:info index)
@@ -319,7 +315,6 @@ placed inside the PSEUDO-ATOMIC, and presumably initializes the object."
        (define-vop (,name)
          ,@(when translate
              `((:translate ,translate)))
-         (:policy :fast-safe)
          (:args (object :scs (descriptor-reg))
                 (index :scs (unsigned-reg)))
          (:arg-types ,type positive-fixnum)
@@ -338,7 +333,6 @@ placed inside the PSEUDO-ATOMIC, and presumably initializes the object."
        (define-vop (,(symbolicate name "-C"))
          ,@(when translate
              `((:translate ,translate)))
-         (:policy :fast-safe)
          (:args (object :scs (descriptor-reg)))
          (:info index)
          (:arg-types ,type
@@ -362,7 +356,6 @@ placed inside the PSEUDO-ATOMIC, and presumably initializes the object."
        (define-vop (,name)
          ,@(when translate
              `((:translate ,translate)))
-         (:policy :fast-safe)
          (:args (object :scs (descriptor-reg))
                 (index :scs (unsigned-reg))
                 (value :scs ,scs))
@@ -377,7 +370,6 @@ placed inside the PSEUDO-ATOMIC, and presumably initializes the object."
        (define-vop (,(symbolicate name "-C"))
          ,@(when translate
              `((:translate ,translate)))
-         (:policy :fast-safe)
          (:args (object :scs (descriptor-reg))
                 (value :scs ,scs))
          (:info index)

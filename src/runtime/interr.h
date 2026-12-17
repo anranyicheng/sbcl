@@ -2,7 +2,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -26,7 +26,7 @@ extern void enable_lossage_handler(void);
 extern void disable_lossage_handler(void);
 extern void describe_internal_error(os_context_t *context);
 extern void skip_internal_error (os_context_t *context);
-
+extern void print_pthread_self_name();
 #ifdef LISP_FEATURE_WIN32
 #define UNKNOWN_STACK_POINTER_ERROR(function_name, thread) \
     lose(function_name": no SP known for thread %p (handle %lx)", \

@@ -5,7 +5,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -165,8 +165,6 @@
   cerror-trap
   breakpoint-trap
   fun-end-breakpoint-trap
-  single-step-around-trap
-  single-step-before-trap
   invalid-arg-count-trap
   memory-fault-emulation-trap
   #+sb-safepoint global-safepoint-trap
@@ -199,6 +197,11 @@
 ;;; Bit indices into *CPU-FEATURE-BITS*
 (defconstant cpu-has-ymm-registers   0)
 (defconstant cpu-has-popcnt          1)
+(defconstant cpu-has-zmm-registers   2)
+(defconstant cpu-has-avx10           3)
+(defconstant cpu-has-avx10-2         4)
+(defconstant cpu-has-avx10-512       5)
+(defconstant cpu-has-avx512-fp16     6)
 
 #+sb-simd-pack
 (progn
@@ -221,4 +224,9 @@
       #(simd-pack-256-single simd-pack-256-double
         simd-pack-256-ub8 simd-pack-256-ub16 simd-pack-256-ub32 simd-pack-256-ub64
         simd-pack-256-sb8 simd-pack-256-sb16 simd-pack-256-sb32 simd-pack-256-sb64)
+    #'equalp)
+  (defconstant-eqx +simd-pack-512-primtypes+
+      #(simd-pack-512-single simd-pack-512-double
+        simd-pack-512-ub8 simd-pack-512-ub16 simd-pack-512-ub32 simd-pack-512-ub64
+        simd-pack-512-sb8 simd-pack-512-sb16 simd-pack-512-sb32 simd-pack-512-sb64)
     #'equalp))

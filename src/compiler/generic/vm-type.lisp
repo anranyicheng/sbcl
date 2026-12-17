@@ -6,7 +6,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -25,11 +25,7 @@
 
 ;;; worst-case values for float attributes
 (sb-xc:deftype float-exponent ()
-  #-long-float 'double-float-exponent
-  #+long-float 'long-float-exponent)
-(sb-xc:deftype %float-digits ()
-  #-long-float `(integer 0 ,sb-vm:double-float-digits)
-  #+long-float `(integer 0 ,sb-vm:long-float-digits))
+  '(or double-float-exponent single-float-exponent #+long-float long-float-exponent))
 
 ;;; Better keep this type around just in case we want to port to a machine
 ;;; that uses decimal or base 16.
@@ -272,14 +268,25 @@
   (cond ((built-in-classoid-p type)
          (case (classoid-name type)
            (system-area-pointer sb-vm:sap-widetag)
-           (fdefn sb-vm:fdefn-widetag)))
+           (fdefn sb-vm:fdefn-widetag)
+           #+sb-simd-pack-512
+           (simd-pack-512-mask sb-vm:simd-pack-512-mask-widetag)))
         ((numeric-type-p type)
-         (cond ((type= type (specifier-type '(complex single-float)))
+         (cond #-64-bit
+               ((eq type (specifier-type 'single-float))
+                sb-vm:single-float-widetag)
+               ((eq type (specifier-type 'double-float))
+                sb-vm:double-float-widetag)
+               ((eq type (specifier-type '(complex single-float)))
                 sb-vm:complex-single-float-widetag)
-               ((type= type (specifier-type '(complex double-float)))
+               ((eq type (specifier-type '(complex double-float)))
                 sb-vm:complex-double-float-widetag)
-               ((type= type (specifier-type '(complex rational)))
-                sb-vm:complex-rational-widetag)))
+               ((eq type (specifier-type '(complex rational)))
+                sb-vm:complex-rational-widetag)
+               ((eq type (specifier-type 'ratio))
+                sb-vm:ratio-widetag)
+               ((eq type (specifier-type 'bignum))
+                sb-vm:bignum-widetag)))
         #+sb-simd-pack
         ((simd-pack-type-p type)
          (cond ((type= type (specifier-type 'simd-pack))
@@ -287,7 +294,11 @@
         #+sb-simd-pack-256
         ((simd-pack-256-type-p type)
          (cond ((type= type (specifier-type 'simd-pack-256))
-                sb-vm:simd-pack-256-widetag)))))
+                sb-vm:simd-pack-256-widetag)))
+        #+sb-simd-pack-512
+        ((simd-pack-512-type-p type)
+         (cond ((type= type (specifier-type 'simd-pack-512))
+                sb-vm:simd-pack-512-widetag)))))
 
 ;; Given TYPES which is a list of types from a union type, decompose into
 ;; two unions, one being an OR over types representable as widetags
@@ -333,7 +344,14 @@
                ((built-in-classoid-p x)
                 (case (classoid-name x)
                   (symbol sb-vm:symbol-widetag)))))) ; plus a hack for nil
-        (cond ((not adjunct) (push x remainder))
+        (cond ((eq x (specifier-type 'rational))
+               (push sb-vm:bignum-widetag widetags)
+               (push sb-vm:ratio-widetag widetags)
+               (push (specifier-type 'fixnum) remainder))
+              ((eq x (specifier-type 'integer))
+               (push sb-vm:bignum-widetag widetags)
+               (push (specifier-type 'fixnum) remainder))
+              ((not adjunct) (push x remainder))
               ((listp adjunct) (setq widetags (nconc adjunct widetags)))
               (t (push adjunct widetags)))))
     (let ((remainder (nreverse remainder)))

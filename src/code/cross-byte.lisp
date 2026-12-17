@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -13,7 +13,9 @@
 (in-package "SB-INT")
 
 ;; Inlining these allows type inference to work.
-(declaim (inline sb-xc:dpb sb-xc:ldb sb-xc:mask-field))
+(declaim (inline sb-xc:byte sb-xc:byte-size sb-xc:byte-position
+                 sb-xc:dpb sb-xc:ldb sb-xc:mask-field uncross-byte
+                 sb-xc:ldb-test sb-xc:deposit-field))
 
 (defun sb-xc:byte (size position)
   (cons size position))

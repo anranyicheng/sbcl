@@ -7,7 +7,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -44,58 +44,8 @@
 #include <linux/version.h>
 #include "thread.h"             /* dynamic_values_bytes */
 
-#include "validate.h"
 
-int arch_os_thread_init(struct thread *thread) {
-#ifdef MEMORY_SANITIZER
-    extern __thread unsigned long __msan_param_tls[];
-    thread->msan_param_tls = (uword_t)&__msan_param_tls[0];
-#endif
-    stack_t sigstack;
-#ifdef ADDRESS_SANITIZER // maybe skip setting up our own altstack
-    /* Asan seems to think it should call munmap() on the alternate signal stack because
-     * it believes that it - and only it - called sigaltstack to begin with, due to:
-     *   COMMON_FLAG(bool, use_sigaltstack, true,
-     *               "If set, uses alternate stack for signal handling.")
-     * in llvm-project/compiler-rt/lib/sanitizer_common/sanitizer_flags.inc
-     * and
-     *   if (common_flags()->use_sigaltstack) SetAlternateSignalStack();
-     * which picks a kernel-assigned address. This ocurs before we get here.
-     *
-     * I suppose when running SBCL, you're supposed to pass a sanitizer flag,
-     * but how would users know? Our choices are either to avoid using our own altstack,
-     * or undo our altstack and put it back to the ASan-specified stack just before the
-     * thread is joined. The consequence of doing otherwise is to see the sanitizer
-     * trip over its own shoelaces after we've freed a thread struct, then it queries
-     * the OS for the altstack and frees that, which is a double-free, leading to:
-#0  __sanitizer::ReportMunmapFailureAndDie () at third_party/llvm/llvm-project/compiler-rt/lib/sanitizer_common/sanitizer_common.cpp:67
-#1  0x0000000000364b3d in __sanitizer::UnmapOrDie () at third_party/llvm/llvm-project/compiler-rt/lib/sanitizer_common/sanitizer_posix.cpp:62
-#2  0x00000000003662df in __sanitizer::UnsetAlternateSignalStack () at third_party/llvm/llvm-project/compiler-rt/lib/sanitizer_common/sanitizer_posix_libcdep.cpp:210
-#3  0x000000000034aceb in __asan::AsanThread::Destroy () at third_party/llvm/llvm-project/compiler-rt/lib/asan/asan_thread.cpp:135
-#4  0x00007f33072f0271 in __GI___nptl_deallocate_tsd () at ./nptl/nptl_deallocate_tsd.c:73
-#5  __GI___nptl_deallocate_tsd () at ./nptl/nptl_deallocate_tsd.c:22
-#6  0x00007f33072f2a4e in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:456
-#7  0x00007f33073707b8 in __GI___clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
-     *
-     * In trying to track this down, I did first attempt to completely disable signal stacks,
-     * and then due to another bug I caused (in trying to use FORMAT after streams were closed)
-     * I got a stack overflow, and the sanitizer didn't help.*/
-    memset(&sigstack, 0, sizeof sigstack);
-    int res = sigaltstack(0, &sigstack);
-    if (res == 0 && sigstack.ss_sp) return 1;
-#endif
-    // why is this guard even here? It's always C_STACK_IS_CONTROL_STACK for x86-64
-#ifdef LISP_FEATURE_C_STACK_IS_CONTROL_STACK
-    /* Signal handlers are run on the control stack, so if it is exhausted
-     * we had better use an alternate stack for whatever signal tells us
-     * we've exhausted it */
-    sigstack.ss_sp    = calc_altstack_base(thread);
-    sigstack.ss_flags = 0;
-    sigstack.ss_size  = calc_altstack_size(thread);
-    if(sigaltstack(&sigstack,0)<0) {
-        lose("Cannot sigaltstack: %s",strerror(errno));
-    }
-#endif
+int arch_os_thread_init(struct thread __attribute__((unused)) *thread) {
     return 1;
 }
 
@@ -121,7 +71,10 @@ void visit_context_registers(void (*p)(os_context_register_t,void*),
     p(m->gregs[REG_R14], arg); p(m->gregs[REG_R15], arg);
     p(m->gregs[REG_RDI], arg); p(m->gregs[REG_RSI], arg); p(m->gregs[REG_RBX], arg);
     p(m->gregs[REG_RDX], arg); p(m->gregs[REG_RAX], arg); p(m->gregs[REG_RCX], arg);
-    // We could implicitly pin objects pointed to by parts of an XMM or YMM register here
+    // We should implicitly pin objects pointed to by parts of an XMM or YMM register here
+    // Foreign code is allowed to "spill" the general-purpose registers into floating-point
+    // registers. gcc already does that as far I understand, and LLVM was considering it.
+    // See https://lists.llvm.org/pipermail/llvm-dev/2022-January/154782.html
 }
 
 // This array is indexed by the encoding of the register in an instruction.
@@ -231,6 +184,83 @@ os_context_ymm_register_addr(os_context_t *context, int offset)
     void *xstate = (void*)context->uc_mcontext.fpregs;
     return (os_context_register_t*)&((char*)xstate+0x240)[offset * 16];
 #endif
+}
+
+#define _YMM   2
+#define _KMM   5
+#define _ZMM   6
+#define _ZMMHI 7
+
+/**
+ * Resolves the byte offset of an extended xstate.
+ */
+static int32_t _xfeature_offset(uint64_t xcomp_bv, int xfeature) {
+    // If bit 63 is 0, the kernel is running in legacy UNCOMPACTED mode
+    if ((xcomp_bv & (1ull << 63)) == 0) {
+        switch (xfeature) {
+            case _YMM:   return 576;
+            case _KMM:   return 1088;
+            case _ZMM:   return 1152;
+            case _ZMMHI: return 2112;
+            default:     return -1;
+        }
+    }
+
+    // Compacted mode boundary validation
+    if ((xcomp_bv & (1ull << xfeature)) == 0)
+        return -2; // not currently allocated or tracked
+
+    // Packed streams start immediately after the 64-byte XSAVE header
+    int32_t offset = 512 + 64;
+
+    for (int i = 2; i < xfeature; i++) {
+        if (xcomp_bv & (1ull << i)) {
+
+            if (i == _ZMM || i == _ZMMHI)
+              offset = ALIGN_UP(offset, 64);
+
+            switch (i) {
+                case _YMM:   offset += 256;  break; // 16 bytes * 16 registers
+                case _KMM:   offset += 64;   break; //  8 bytes * 8  registers
+                case _ZMM:   offset += 512;  break; // 32 bytes * 16 registers
+                case _ZMMHI: offset += 1024; break; // 64 bytes * 16 registers
+                default: break;
+            }
+        }
+    }
+
+    if (xfeature == _ZMM || xfeature == _ZMMHI)
+      offset = ALIGN_UP(offset, 64);
+
+    return offset;
+}
+
+uint32_t *
+os_context_zmm_register_addr(os_context_t *context, int reg)
+{
+    if (!context || !context->uc_mcontext.fpregs)
+        return NULL;
+
+    uint8_t *xstate_base = (uint8_t *)context->uc_mcontext.fpregs;
+
+     /* Read the tracking vector from the XSAVE header (offset 520) */
+    uint64_t xcomp_bv = *(uint64_t *)(xstate_base + 512 + 8);
+
+     /* pointer to the upper 256 bits (Bits 256-511) */
+    if (reg >= 0 && reg < 16) {
+        int32_t offset = _xfeature_offset(xcomp_bv, _ZMM);
+        if (offset < 0) return NULL;
+        return (uint32_t *)(xstate_base + offset + (reg * 32));
+    }
+
+     /* ZMM16 to ZMM31 - 512-bit linear layout (Bits 0-511) */
+    else if (reg > 15 && reg < 32) {
+        int32_t offset = _xfeature_offset(xcomp_bv, _ZMMHI);
+        if (offset < 0) return NULL;
+        return (uint32_t *)(xstate_base + offset + ((reg - 16) * 64));
+    }
+
+    return NULL;
 }
 
 sigset_t *

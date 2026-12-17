@@ -7,7 +7,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -36,7 +36,6 @@
 #include <unistd.h>
 #include <errno.h>
 
-#include "validate.h"
 
 int arch_os_thread_cleanup(struct thread *thread) {
     if (thread->breakpoint_misc)
@@ -44,18 +43,7 @@ int arch_os_thread_cleanup(struct thread *thread) {
     return 1;                   /* success */
 }
 
-int arch_os_thread_init(struct thread *thread) {
-    stack_t sigstack;
-    /* Signal handlers are normally run on the main stack, but we've
-     * swapped stacks, require that the control stack contain only
-     * boxed data, and expands upwards while the C stack expands
-     * downwards. */
-    sigstack.ss_sp    = calc_altstack_base(thread);
-    sigstack.ss_flags = 0;
-    sigstack.ss_size  = calc_altstack_size(thread);
-    if(sigaltstack(&sigstack,0)<0)
-        lose("Cannot sigaltstack: %s\n",strerror(errno));
-
+int arch_os_thread_init(struct thread __attribute__((unused)) *thread) {
     return 1;                   /* success */
 }
 

@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -195,33 +195,97 @@
   (setf (ansi-stream-misc stream) #'closed-flame-saved))
 
 ;;;; for file position and file length
+(declaim (inline external-format-char-size))
 (defun external-format-char-size (external-format)
-  (ef-char-size (get-external-format external-format)))
+  (ef-count-chars (get-external-format external-format)))
 
 ;;; Call the MISC method with the :GET-FILE-POSITION operation.
 (declaim (inline !ansi-stream-ftell)) ; named for the stdio inquiry function
 (defun !ansi-stream-ftell (stream)
   (declare (type stream stream))
-  ;; FIXME: It would be good to comment on the stuff that is done here...
-  ;; FIXME: This doesn't look interrupt safe.
   (let ((res (truly-the (or null index) (call-ansi-stream-misc stream :get-file-position)))
         (delta (- +ansi-stream-in-buffer-length+
                   (ansi-stream-in-index stream))))
-    (if (eql delta 0)
-        res
-        (when res
-          (let ((char-size (if (fd-stream-p stream)
-                               (fd-stream-char-size stream)
-                               (external-format-char-size (stream-external-format stream)))))
-            (- res
-               (etypecase char-size
-                 (fixnum
-                  (* (truly-the (unsigned-byte 8) char-size) delta))
-                 (function
-                  (loop with buffer = (ansi-stream-csize-buffer stream)
-                        with start = (ansi-stream-in-index stream)
-                        for i from start below +ansi-stream-in-buffer-length+
-                        sum (aref buffer i) of-type fixnum)))))))))
+    (cond ((eql delta 0)
+           res)
+          ((ansi-stream-in-buffer stream)
+           (- res delta))
+          (res
+           (let ((char-size (if (fd-stream-p stream)
+                                (fd-stream-char-size stream)
+                                (external-format-char-size (stream-external-format stream)))))
+             ;; For variable width encodings, count how many
+             ;; bytes between the previous position and the
+             ;; current position in the current character
+             ;; buffer
+             (+
+              (- res
+                 (buffer-head (fd-stream-ibuf stream)))
+
+              (cond ((and (<= (ansi-stream-in-index stream)
+                              (ansi-stream-char-buffer-start stream)))
+                     ;; reading from "instead"
+                     (ansi-stream-char-buffer-byte-position-start stream))
+                    (t
+                     (etypecase char-size
+                       (fixnum
+                        (+ (ansi-stream-char-buffer-byte-position-start stream)
+                           (* (- (ansi-stream-in-index stream)
+                                 (ansi-stream-char-buffer-start stream))
+                              (truly-the (unsigned-byte 8) char-size))))
+                       (function
+                        (if (<= (ansi-stream-in-index stream)
+                                (ansi-stream-char-buffer-byte-position-at stream))
+                                ;; unread-char on an empty char buffer,
+                                ;; go backwards N characters (technically,
+                                ;; can only do one unread-char, but why
+                                ;; not count more)
+                            (let* ((ibuf (fd-stream-ibuf stream))
+
+                                   (cb (ansi-stream-cin-buffer stream))
+                                   (ef (get-external-format (stream-external-format stream)))
+                                   (crlf (ecase (ef-newline-variant ef)
+                                           ((:lf :cr))
+                                           (:crlf t)))
+                                   (sizer (ef-bytes-for-char-fun ef))
+                                   (count-char (ef-count-one-char ef))
+                                   (head  (buffer-head ibuf)))
+                              (loop for i from (1- +ansi-stream-in-buffer-length+) downto (ansi-stream-in-index stream)
+                                    for char = (char cb i)
+                                    do (let ((width
+                                               (cond
+                                                 ;; Count bytes in the buffer backwards
+                                                 ;; while they reach the end.
+                                                 ;; That way LF can be told from CRLF
+                                                 ((and crlf
+                                                       (char= char #\Newline)
+                                                       (loop with start = (1- head)
+                                                             for pos from (1- head) downto 0
+                                                             for count = (funcall count-char pos stream)
+                                                             when (cond ((not count) nil)
+                                                                        ((/= (+ pos count) head))
+                                                                        (t
+                                                                         (setf start pos)
+                                                                         nil))
+                                                             return (- head start))))
+                                                 (t
+                                                  (funcall sizer char)))))
+                                         (when (> width head)
+                                           (return))
+                                         (decf head width)))
+                              head)
+                            (let ((codepoint (ansi-stream-char-buffer-byte-position-at stream))
+                                  (target-codepoint (ansi-stream-in-index stream)))
+                              (when (< target-codepoint codepoint) ;; unread-char happened
+                                ;; start from scratch
+                                (setf (ansi-stream-char-buffer-byte-position stream)
+                                      (ansi-stream-char-buffer-byte-position-start stream)
+                                      (ansi-stream-char-buffer-byte-position-at stream)
+                                      (ansi-stream-char-buffer-start stream)))
+                              (let ((byte (funcall char-size stream)))
+                                (setf (ansi-stream-char-buffer-byte-position-at stream) (ansi-stream-in-index stream)
+                                      (ansi-stream-char-buffer-byte-position stream) byte)
+                                byte)))))))))))))
 
 ;;; You're not allowed to specify NIL for the position but we were permitting
 ;;; it, which made it impossible to test for a bad call that tries to assign
@@ -344,20 +408,27 @@
                      (replace res chunk :start1 start1)))))
         (declare (inline refill-buffer))
         (if (or (< %frc-index% +ansi-stream-in-buffer-length+) (refill-buffer))
-            (loop
-             (let ((pos (position #\Newline %frc-buffer%
-                                  :test #'char= :start %frc-index%)))
-               (when pos
-                 (return (values (build-result pos (- pos %frc-index%)) nil)))
-               (let ((chunk (subseq %frc-buffer% %frc-index%)))
-                 (incf chunks-total-length (length chunk))
-                 (push chunk chunks))
-               (unless (refill-buffer)
-                 (return (values (build-result -1 0) t)))))
-          ;; EOF had been reached before we read anything
-          ;; at all. Return the EOF value or signal the error.
-            (progn (done-with-fast-read-char)
-                   (eof-or-lose stream eof-error-p (values eof-value t))))))))
+            (let ((pos (position #\Newline %frc-buffer%
+                                 :test #'char= :start %frc-index%)))
+              (if pos
+                  (let ((result (subseq %frc-buffer% %frc-index% pos)))
+                    (setf %frc-index% (1+ pos))
+                    (done-with-fast-read-char)
+                    (values result nil))
+                  (loop
+                   (let ((chunk (subseq %frc-buffer% %frc-index%)))
+                     (incf chunks-total-length (length chunk))
+                     (push chunk chunks))
+                   (unless (refill-buffer)
+                     (return (values (build-result -1 0) t)))
+                   (let ((pos (position #\Newline %frc-buffer%
+                                        :test #'char= :start %frc-index%)))
+                     (when pos
+                       (return (values (build-result pos (- pos %frc-index%)) nil)))))))
+            ;; EOF had been reached before we read anything
+            ;; at all. Return the EOF value or signal the error.
+          (progn (done-with-fast-read-char)
+                 (eof-or-lose stream eof-error-p (values eof-value t))))))))
 
 ;; to potentially avoid consing a buffer on successive calls to read-line
 ;; (just consing the result string)
@@ -454,12 +525,15 @@
 
 (declaim (inline ansi-stream-unread-char))
 (defun ansi-stream-unread-char (character stream)
-  (let ((index (1- (ansi-stream-in-index stream)))
-        (buffer (ansi-stream-cin-buffer stream)))
+  (let* ((start-index (ansi-stream-in-index stream))
+         (index (1- start-index))
+         (buffer (ansi-stream-cin-buffer stream)))
     (declare (fixnum index))
     (when (minusp index) (error "nothing to unread"))
     (cond (buffer
            (setf (aref buffer index) character)
+           (when (= start-index +ansi-stream-in-buffer-length+)
+             (setf (ansi-stream-char-buffer-byte-position-at stream) +ansi-stream-in-buffer-length+))
            (setf (ansi-stream-in-index stream) index))
           (t
            (call-ansi-stream-misc stream :unread character)))))
@@ -556,9 +630,9 @@
 ;;; Read NUMBYTES bytes into BUFFER beginning at START, and return the
 ;;; number of bytes read.
 ;;;
-;;; Note: CMU CL's version of this had a special interpretation of
+;;; Note: CMUCL's version of this had a special interpretation of
 ;;; EOF-ERROR-P which SBCL does not have. (In the EOF-ERROR-P=NIL
-;;; case, CMU CL's version would return as soon as any data became
+;;; case, CMUCL's version would return as soon as any data became
 ;;; available.) This could be useful behavior for things like pipes in
 ;;; some cases, but it wasn't being used in SBCL, so it was dropped.
 ;;; If we ever need it, it could be added later as a new variant N-BIN
@@ -591,9 +665,9 @@
                  (%byte-blt in-buffer index buffer start num-buffered)
                  (setf (ansi-stream-in-index stream) +ansi-stream-in-buffer-length+)
                  (funcall (ansi-stream-n-bin stream)
-                          stream buffer nil
+                          stream buffer
                           (+ start num-buffered) end eof-error-p))))
-        (funcall (ansi-stream-n-bin stream) stream buffer nil start end eof-error-p))))
+        (funcall (ansi-stream-n-bin stream) stream buffer start end eof-error-p))))
 
 ;;; This function is called by the FAST-READ-CHAR expansion to refill
 ;;; the IN-BUFFER for text streams. There is definitely an IN-BUFFER,
@@ -605,11 +679,9 @@
   (when (ansi-stream-input-char-pos stream)
     (update-input-char-pos stream))
   (let* ((ibuf (ansi-stream-cin-buffer stream))
-         (sizebuf (ansi-stream-csize-buffer stream))
          (count (- (funcall (ansi-stream-n-bin stream)
                             stream
                             ibuf
-                            sizebuf
                             +ansi-stream-in-buffer-extra+
                             +ansi-stream-in-buffer-length+)
                    +ansi-stream-in-buffer-extra+))
@@ -649,7 +721,12 @@
                  ;; we resynced or were given something instead
                  (t
                   (setf (aref ibuf index) value)
-                  (setf (aref sizebuf index) size)
+                  (setf (ansi-stream-char-buffer-byte-position-at stream) index
+                        (ansi-stream-char-buffer-start stream) (if (zerop size) ;; a replacement used
+                                                                   +ansi-stream-in-buffer-length+
+                                                                   index)
+                        (ansi-stream-char-buffer-byte-position-start stream)
+                        (setf (ansi-stream-char-buffer-byte-position stream) (- (buffer-head (fd-stream-ibuf stream)) size)))
                   (when (ansi-stream-input-char-pos stream)
                     (decf (ansi-stream-input-char-pos stream) index)
                     (setf (form-tracking-stream-last-newline stream) index))
@@ -669,19 +746,20 @@
                 ibuf +ansi-stream-in-buffer-extra+
                 ibuf start
                 count)
-             (replace sizebuf sizebuf :start1 start :end1 (+ start count)
-                                      :start2 +ansi-stream-in-buffer-extra+))
+             (incf (ansi-stream-char-buffer-start stream) (- start +ansi-stream-in-buffer-extra+)))
+
            (when (ansi-stream-input-char-pos stream)
              (decf (ansi-stream-input-char-pos stream) start)
              (setf (form-tracking-stream-last-newline stream) start))
-           (setf (ansi-stream-in-index stream) start)))))
+           (setf (ansi-stream-char-buffer-byte-position-at stream) (ansi-stream-char-buffer-start stream)
+                 (ansi-stream-in-index stream) start)))))
 
 ;;; This is similar to FAST-READ-CHAR-REFILL, but we don't have to
 ;;; leave room for unreading.
 (defun fast-read-byte-refill (stream eof-error-p eof-value)
   (let* ((ibuf (ansi-stream-in-buffer stream))
          (count (funcall (ansi-stream-n-bin stream) stream
-                         ibuf nil 0 +ansi-stream-in-buffer-length+
+                         ibuf 0 +ansi-stream-in-buffer-length+
                          nil))
          (start (- +ansi-stream-in-buffer-length+ count)))
     (declare (type index start count))
@@ -1000,12 +1078,11 @@
 (macrolet ((in-fun (name fun &rest args)
              `(defun ,name (stream ,@args)
                 (declare (optimize (safety 1) (sb-c:verify-arg-count 0)))
-                ,@(when (member 'sbuffer args) '((declare (ignore sbuffer))))
                 (,fun (symbol-value (synonym-stream-symbol stream))
-                      ,@(remove 'sbuffer args)))))
+                      ,@args))))
   (in-fun synonym-in read-char eof-error-p eof-value)
   (in-fun synonym-bin read-byte eof-error-p eof-value)
-  (in-fun synonym-n-bin read-n-bytes buffer sbuffer start end eof-error-p))
+  (in-fun synonym-n-bin read-n-bytes buffer start end eof-error-p))
 
 (defun synonym-misc (stream operation arg1)
   (declare (optimize (safety 1)))
@@ -1082,11 +1159,10 @@
 
 (macrolet ((in-fun (name fun &rest args)
              `(defun ,name (stream ,@args)
-                ,@(when (member 'sbuffer args) '((declare (ignore sbuffer))))
-                (,fun (two-way-stream-input-stream stream) ,@(remove 'sbuffer args)))))
+                (,fun (two-way-stream-input-stream stream) ,@args))))
   (in-fun two-way-in read-char eof-error-p eof-value)
   (in-fun two-way-bin read-byte eof-error-p eof-value)
-  (in-fun two-way-n-bin read-n-bytes buffer sbuffer start end eof-error-p))
+  (in-fun two-way-n-bin read-n-bytes buffer start end eof-error-p))
 
 (defun two-way-misc (stream operation arg1)
   (let* ((in (two-way-stream-input-stream stream))
@@ -1121,6 +1197,9 @@
            in-mode)))
       (:close
        (set-closed-flame stream))
+      ((:get-file-position :set-file-position)
+       ;; Unclear to which stream it should apply
+       nil)
       (t
        (or (if in-ansi-stream-p
                (call-ansi-stream-misc in operation arg1)
@@ -1175,8 +1254,7 @@
   (in-fun concatenated-in read-char)
   (in-fun concatenated-bin read-byte))
 
-(defun concatenated-n-bin (stream buffer sbuffer start end eof-errorp)
-  (declare (ignore sbuffer))
+(defun concatenated-n-bin (stream buffer start end eof-errorp)
   (do ((streams (concatenated-stream-list stream) (cdr streams))
        (current-start start))
       ((null streams)
@@ -1217,6 +1295,9 @@
       (:unread (when left (unread-char arg1 current)))
       (:close
        (set-closed-flame stream))
+      (:get-file-position
+       (when current
+         (file-position current)))
       (t
        (when left
          (if (ansi-stream-p current)
@@ -1275,8 +1356,7 @@
   (in-fun echo-in read-char write-char eof-error-p eof-value)
   (in-fun echo-bin read-byte write-byte eof-error-p eof-value))
 
-(defun echo-n-bin (stream buffer sbuffer start end eof-error-p)
-  (declare (ignore sbuffer))
+(defun echo-n-bin (stream buffer start end eof-error-p)
   (let ((index start))
     ;; Note: before ca 1.0.27.18, the logic for handling unread
     ;; characters never could have worked, so probably nobody has ever
@@ -1762,7 +1842,7 @@ benefit of the function GET-OUTPUT-STREAM-STRING."
   (declare (type string-output-stream stream))
   (let* ((length (max (string-output-stream-index stream)
                       (string-output-stream-index-cache stream)))
-         (prev (nreverse (string-output-stream-prev stream)))
+         (prev (string-output-stream-prev stream))
          (this (string-output-stream-buffer stream))
          (next (string-output-stream-next stream))
          (base-string-p (neq (string-output-stream-unicode-p stream) t))
@@ -1800,7 +1880,7 @@ benefit of the function GET-OUTPUT-STREAM-STRING."
     (flet ((copy (fun scale)
              (let ((start 0)) ; index into RESULT
                (declare (index start))
-               (dolist (buffer prev)
+               (dolist (buffer (nreverse prev))
                  ;; It doesn't look as though we should have to pass RESULT
                  ;; in to FUN to avoid closure consing, but indeed we do.
                  (funcall fun result buffer start scale)
@@ -1810,6 +1890,7 @@ benefit of the function GET-OUTPUT-STREAM-STRING."
                (dolist (buffer next)
                  (funcall fun result buffer start scale)
                  (incf start (length buffer))))))
+      (declare (inline copy))
       (if (and (eq (string-output-stream-element-type stream) '*)
                base-string-p)
           ;; This is the most common case, arising from WRITE-TO-STRING,
@@ -1828,7 +1909,9 @@ benefit of the function GET-OUTPUT-STREAM-STRING."
                                            system-area-pointer system-area-pointer unsigned)
                                  :extern))
               (copy (lambda (result source start scale)
-                      (declare (index start))
+                      (declare (optimize speed)
+                               (index start)
+                               (simple-string source))
                       (let* ((nchars (min (- length start) (length source)))
                              (nbytes (the index (ash (the index nchars) scale))))
                         (with-pinned-objects (source)
@@ -2111,9 +2194,20 @@ benefit of the function GET-OUTPUT-STREAM-STRING."
   (let ((target (case-frob-stream-target stream))
         (c (char-upcase char)))
     (if (ansi-stream-p target)
-        ;; ansi stream method for character out has to return the original char
-        (progn (funcall (ansi-stream-cout target) target c) char)
-        (stream-write-char target c))))
+        (funcall (ansi-stream-cout target) target c)
+        (stream-write-char target c))
+    ;; return the original char
+    char))
+
+(defun case-frob-downcase-out (stream char)
+  (declare (type case-frob-stream stream)
+           (type character char))
+  (let ((target (case-frob-stream-target stream))
+        (c (char-downcase char)))
+    (if (ansi-stream-p target)
+        (funcall (ansi-stream-cout target) target c)
+        (stream-write-char target c))
+    char))
 
 (defun case-frob-upcase-sout (stream str start end)
   (declare (type case-frob-stream stream)
@@ -2130,15 +2224,6 @@ benefit of the function GET-OUTPUT-STREAM-STRING."
     (if (ansi-stream-p target)
         (funcall (ansi-stream-sout target) target string 0 string-len)
         (stream-write-string target string 0 string-len))))
-
-(defun case-frob-downcase-out (stream char)
-  (declare (type case-frob-stream stream)
-           (type character char))
-  (let ((target (case-frob-stream-target stream))
-        (c (char-downcase char)))
-    (if (ansi-stream-p target)
-        (progn (funcall (ansi-stream-cout target) target c) char)
-        (stream-write-char target c))))
 
 (defun case-frob-downcase-sout (stream str start end)
   (declare (type case-frob-stream stream)
@@ -2314,13 +2399,12 @@ benefit of the function GET-OUTPUT-STREAM-STRING."
                 stream sequence-element-type))))))
 
 (defun compatible-vector-and-stream-element-types-p (vector stream)
-  (declare (type vector vector)
-           (type ansi-stream stream))
-  (or (and (typep vector '(simple-array (unsigned-byte 8) (*)))
-           (memq (stream-element-mode stream) '(unsigned-byte :bivalent))
-           t)
-      (and (typep vector '(simple-array (signed-byte 8) (*)))
-           (eq (stream-element-mode stream) 'signed-byte))))
+  (declare (type fd-stream stream))
+  (cond ((typep vector '(simple-array (unsigned-byte 8) (*)))
+         (or (equal (fd-stream-element-type stream) '(unsigned-byte 8))
+             (eq (fd-stream-element-mode stream) :bivalent)))
+        ((typep vector '(simple-array (signed-byte 8) (*)))
+         (equal (fd-stream-element-type stream) '(signed-byte 8)))))
 
 ;;;; READ-SEQUENCE
 
@@ -2376,9 +2460,9 @@ benefit of the function GET-OUTPUT-STREAM-STRING."
                      (replace seq %frc-buffer%
                               :start1 start
                               :start2 %frc-index%)
-                     (setf (ansi-stream-in-index %frc-stream%)
-                           +ansi-stream-in-buffer-length+)
-                     (incf start buffered))))
+                     (setf (ansi-stream-in-index %frc-stream%) +ansi-stream-in-buffer-length+)
+                     (incf start buffered))
+                   (setf (ansi-stream-char-buffer-start %frc-stream%) +ansi-stream-in-buffer-extra+)))
           (declare (inline refill-buffer copy))
           (cond
             ;; Read directly into the string when possible
@@ -2463,8 +2547,6 @@ benefit of the function GET-OUTPUT-STREAM-STRING."
                         (setf iterator (funcall step seq iterator from-end))
                      finally (return i)))))
     (cond
-      ((typep seq 'list)
-       (read-list (compute-read-function nil)))
       ((and (ansi-stream-p stream)
             (ansi-stream-cin-buffer stream)
             (typep seq 'simple-string))
@@ -2475,11 +2557,13 @@ benefit of the function GET-OUTPUT-STREAM-STRING."
                            (offset-start start)
                            (offset-end end)
                            :check-fill-pointer t)
-           (if (and (ansi-stream-p stream)
+           (if (and (fd-stream-p stream)
                     (compatible-vector-and-stream-element-types-p data stream))
                (read-vector/fast data offset-start offset-end offset)
                (read-vector (compute-read-function (array-element-type data))
                             data offset-start offset-end end)))))
+      ((typep seq 'list)
+       (read-list (compute-read-function nil)))
       (t
        (read-generic-sequence (compute-read-function nil))))))
 
@@ -2707,7 +2791,6 @@ benefit of the function GET-OUTPUT-STREAM-STRING."
   ;; before we're ready (or after we think it's been deinitialized).
   ;; This uses the internal %MAKUNBOUND because the CL: function would
   ;; rightly complain that *AVAILABLE-BUFFERS* is proclaimed always bound.
-  (%makunbound '*available-ub8-buffers*)
   (%makunbound '*available-char-buffers*)
   (%makunbound '*available-buffers*))
 
@@ -2741,8 +2824,7 @@ benefit of the function GET-OUTPUT-STREAM-STRING."
     ;; Use the internal %BOUNDP for similar reason to that cited above-
     ;; BOUNDP on a known global transforms to the constant T.
     (aver (not (%boundp '*available-buffers*)))
-    (setf *available-char-buffers* nil
-          *available-ub8-buffers* nil)
+    (setf *available-char-buffers* nil)
     (setf *available-buffers* nil))
   (%with-output-to-string (*error-output*)
     (multiple-value-bind (in out err)

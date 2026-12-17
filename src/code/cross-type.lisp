@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -25,46 +25,6 @@
 ;;; during cross-compilation.
 (define-condition cross-type-giving-up (cross-type-warning)
   ((message :initform "giving up conservatively")))
-
-;; Return T if SYMBOL is a predicate acceptable for use in a SATISFIES type
-;; specifier. We assume that anything in CL: is allowed.
-(defvar *seen-xtypep-preds* nil)
-(defun acceptable-cross-typep-pred (symbol usage)
-  #+nil
-  (cond ((not (fboundp symbol))
-         (format t "~&XTYPEP: ~S is not fboundp~%" symbol))
-        ((not (member symbol *seen-xtypep-preds*))
-         (format t "~&XTYPEP: checking applicability of ~S for ~S~%"
-                 symbol usage)
-         (push symbol *seen-xtypep-preds*)))
-  ;; For USAGE = TYPEP, always call the predicate.
-  ;; For USAGE = CTYPEP, call it only if it is a foldable function.
-  ;;
-  ;; Exceptions:
-  ;; 1. CLOSUREP and SIMPLE-FUN-P. These can get called from WEAKEN-TYPE with
-  ;;    a symbol as the argument. It's ok to call either one in that case.
-  ;;
-  ;; 2. UNBOUND-MARKER-P is needed when compiling CLOSURE-EXTRA-VALUES
-  ;;    and maybe some other things too.
-  ;;
-  ;; 3. VECTOR-WITH-FILL-POINTER-P - as long as the argument is not a vector
-  ;;    we can safely say that the answer is NIL.
-  ;;
-  ;; 4. LEGAL-FUN-NAME-P and EXTENDED-FUNCTION-DESIGNATOR-P.
-  ;;    These are harmless enough to call, so why not.
-  ;;
-  ;; 5. Anything else needed by a particular backend.
-  (or (member symbol
-              '(closurep simple-fun-p unbound-marker-p
-                sb-impl::vector-with-fill-pointer-p
-                legal-fun-name-p extended-function-designator-p
-                numeric-type-p proper-list-p))
-      (member symbol sb-vm::*backend-cross-foldable-predicates*)
-      (and (eq (sb-xc:symbol-package symbol) *cl-package*)
-           (or (eq usage 'sb-xc:typep)
-               (awhen (info :function :info symbol)
-                 (sb-c::ir1-attributep (sb-c::fun-info-attributes it)
-                                       sb-c:foldable))))))
 
 ;;; Return true of any SBCL-internal package.
 ;;; Defined here so that CROSS-TYPEP can use it.
@@ -135,7 +95,8 @@
        ;; But the empty (OR) should match nothing, so, what's up with that?
        ;; Maybe we can define host-side types named simd-pack-blah deftyped to NIL?
        ((or #+sb-simd-pack simd-pack-type
-            #+sb-simd-pack-256 simd-pack-256-type)
+            #+sb-simd-pack-256 simd-pack-256-type
+            #+sb-simd-pack-512 simd-pack-512-type)
         (values nil t))
        (character-set-type
         ;; provided that CHAR-CODE doesn't fail, the answer is certain
@@ -147,11 +108,12 @@
                 (symbol (values (symbolp obj) t)) ; 1:1 correspondence with host
                 (function
                  (if (functionp obj)
-                     (uncertain)
+                     (values t t)
                      ;; probably not a function. What about FMT-CONTROL instances?
                      (values nil t)))
                 ((system-area-pointer stream fdefn weak-pointer file-stream
-                  code-component pathname logical-pathname)
+                  code-component pathname logical-pathname
+                  #+sb-simd-pack-512 simd-pack-512-mask)
                  (values nil t)))
               (cond ((eq name 'pathname)
                      (values (pathnamep obj) t))
@@ -183,56 +145,60 @@
           ;; The post-initialization occurrences are for computing DD-BITMAP
           ;; of structures, which requires testing whether (TYPEP NIL X) is
           ;; true for various X that are not known yet.
-          (cond ((and (symbolp spec)
-                      (cl:find-class spec nil)
-                      ;; See if the host knows our DEFSTRUCT yet
-                      (cl:subtypep spec 'instance))
-                 (values (cl:typep obj spec) t))
-                ;; Sometimes we try to test a forward-referenced type
-                ;; that was unknown at the point of creation but has
-                ;; been resolved at the point of testing via block
-                ;; compilation. Retry with the now resolved type if
-                ;; this is the case.
-                ((and (symbolp spec)
-                      (not (unknown-type-p (specifier-type spec))))
-                 (cross-typep caller obj (specifier-type spec)))
-                ;; Special-case a few forward-referenced instance types.
-                ;; Some are picked off by the quick exit case in (DEFUN SB-XC:TYPEP)
-                ;; but a bunch of other cases arise within the type methods per se
-                ;; which tend not to call via SB-XC:TYPEP but rather CTYPEP.
-                ;; So you might think to pick off (%CROSS-TYPEP NIL AN-UNKNOWN-TYPE)
-                ;; in this function, but then you have a new problem: bootstrap falls down
-                ;; an infinite hole because simplifying unions and intersections often involves
-                ;; asking whether NIL is a member of a type. The stub code we formerly had
-                ;; for SB-XC:TYPEP tried to avoid parsing, and CROSS-TYPEP was almost entirely
-                ;; implemented in terms of unparsed specifiers, not parsed specifiers,
-                ;; which sort of accidentally worked for things like
-                ;; (typep nil '(or (member null ...) blah)). That was a solution, but unprincipled
-                ;; and not very testable, which was a problem considering how much it diverged
-                ;; from the real implementations of CTYPEP and %%TYPEP.
-                ;; So unfortunately we still munst handle a few cases without parsing,
-                ;; but fewer than before, and then some after parsing.
-                ((and (symbolp obj)
-                      (member
-                       spec
-                       (if (member :sb-xc sb-xc:*features*)
-                           ;; If :sb-xc is present, then we're cross-compiling.
-                           ;; CROSS-TYPEP should not see any unknowns.
-                           '()
-                           ;; If :sb-xc is absent, then we're either running CL:COMPILE
-                           ;; or CL:LOAD in make-host-1.
-                           ;; It is permissible to make forward references to the following
-                           ;; subtypes of structure-object in make-host-1.
-                           '(hash-table lexenv sb-c::abstract-lexenv
-                             condition restart
-                             pathname sb-impl::host sb-impl::pattern
-                             synonym-stream
-                             ;; why on earth is LABEL needed here?
-                             sb-assem:label))))
-                 #+nil (format t "~&(XTYPEP '~S '~S) -> (NIL T)~%" obj spec)
-                 (values nil t))
-                (t
-                 (uncertain)))))
+          (cond
+            ;; Special-case a few forward-referenced instance types before
+            ;; querying the host class hierarchy (which varies across hosts,
+            ;; e.g. whether RESTART is a structure-class or built-in-class)
+            ;; or calling SPECIFIER-TYPE (which advances *CTYPE-LCG-STATE*).
+            ;; Some are picked off by the quick exit case in (DEFUN SB-XC:TYPEP)
+            ;; but a bunch of other cases arise within the type methods per se
+            ;; which tend not to call via SB-XC:TYPEP but rather CTYPEP.
+            ;; So you might think to pick off (%CROSS-TYPEP NIL AN-UNKNOWN-TYPE)
+            ;; in this function, but then you have a new problem: bootstrap falls down
+            ;; an infinite hole because simplifying unions and intersections often involves
+            ;; asking whether NIL is a member of a type. The stub code we formerly had
+            ;; for SB-XC:TYPEP tried to avoid parsing, and CROSS-TYPEP was almost entirely
+            ;; implemented in terms of unparsed specifiers, not parsed specifiers,
+            ;; which sort of accidentally worked for things like
+            ;; (typep nil '(or (member null ...) blah)). That was a solution, but unprincipled
+            ;; and not very testable, which was a problem considering how much it diverged
+            ;; from the real implementations of CTYPEP and %%TYPEP.
+            ;; So unfortunately we still munst handle a few cases without parsing,
+            ;; but fewer than before, and then some after parsing.
+            ((and (symbolp obj)
+                  (member
+                   spec
+                   (if (member :sb-xc sb-xc:*features*)
+                       ;; If :sb-xc is present, then we're cross-compiling.
+                       ;; CROSS-TYPEP should not see any unknowns.
+                       '(fd-stream) ;; or maybe just this?
+                       ;; If :sb-xc is absent, then we're either running CL:COMPILE
+                       ;; or CL:LOAD in make-host-1.
+                       ;; It is permissible to make forward references to the following
+                       ;; subtypes of structure-object in make-host-1.
+                       '(hash-table lexenv sb-c::abstract-lexenv
+                         condition restart
+                         pathname sb-impl::host sb-impl::pattern
+                         synonym-stream fd-stream
+                         ;; why on earth is LABEL needed here?
+                         sb-assem:label))))
+             #+nil (format t "~&(XTYPEP '~S '~S) -> (NIL T)~%" obj spec)
+             (values nil t))
+            ((and (symbolp spec)
+                  (cl:find-class spec nil)
+                  ;; See if the host knows our DEFSTRUCT yet
+                  (cl:subtypep spec 'instance))
+             (values (cl:typep obj spec) t))
+            ;; Sometimes we try to test a forward-referenced type
+            ;; that was unknown at the point of creation but has
+            ;; been resolved at the point of testing via block
+            ;; compilation. Retry with the now resolved type if
+            ;; this is the case.
+            ((and (symbolp spec)
+                  (not (unknown-type-p (specifier-type spec))))
+             (cross-typep caller obj (specifier-type spec)))
+            (t
+             (uncertain)))))
        (hairy-type
         (let ((spec (hairy-type-specifier type)))
           (if (cl:typep spec '(cons (eql satisfies) (cons symbol null)))
@@ -244,7 +210,7 @@
                       ;; for the initial pprint dispatch table.
                       ((and (eq obj nil) (member predicate '(fboundp macro-function)))
                        (values nil t))
-                      ((acceptable-cross-typep-pred predicate caller)
+                      ((fboundp predicate)
                        (values (funcall predicate obj) t))
                       (t
                        (uncertain))))
@@ -381,3 +347,11 @@
 
 (defun sb-bignum:%bignum-length (x)
   (values (ceiling (1+ (integer-length x)) sb-vm:n-word-bits)))
+
+(defun ensure-layout-id (layout) (declare (ignore layout)) (error "Should not get here"))
+
+(defun %other-pointer-subtype-p (x choices)
+  (cond ((or (fixnump x)
+             (null x)) nil)
+        (t
+         (error "Cross-unimplemented: (%other-pointer-subtype-p ~a '~a)" x choices))))

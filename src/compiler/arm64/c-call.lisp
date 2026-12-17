@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -125,7 +125,7 @@
   (float-arg state 'double-float double-reg-sc-number double-stack-sc-number))
 ;;;
 
-(defknown sign-extend ((signed-byte 64) t) fixnum
+(defknown sign-extend ((signed-byte 64) t) (signed-byte 32)
     (foldable flushable movable))
 
 (defoptimizer (sign-extend derive-type) ((x size))
@@ -134,7 +134,6 @@
 
 (define-vop (sign-extend)
   (:translate sign-extend)
-  (:policy :fast-safe)
   (:args (val :scs (signed-reg)))
   (:arg-types signed-num (:constant fixnum))
   (:info size)
@@ -274,7 +273,7 @@
         ;; Small non-HFA: return in x0 (and x1 if 9-16 bytes)
         ((<= byte-size 16)
          (sb-alien::make-struct-classification
-          :register-slots (make-list (max 1 (ceiling byte-size 8)) :initial-element :integer)
+          :register-slots (make-list (ceiling byte-size 8) :initial-element :integer)
           :size byte-size
           :alignment alignment
           :memory-p nil))
@@ -506,7 +505,6 @@
 
 (define-vop (foreign-symbol-sap)
   (:translate foreign-symbol-sap)
-  (:policy :fast-safe)
   (:args)
   (:arg-types (:constant simple-string))
   (:info foreign-symbol)
@@ -517,7 +515,6 @@
 
 (define-vop (foreign-symbol-dataref-sap)
   (:translate foreign-symbol-dataref-sap)
-  (:policy :fast-safe)
   (:args)
   (:arg-types (:constant simple-string))
   (:info foreign-symbol)
@@ -533,10 +530,18 @@
   (loop for i from 0 to 18 collect i)
   #'equal)
 
-(defun emit-c-call (vop nfp-save temp temp2 cfunc function)
+(defun emit-c-call (vop nfp-save temp temp2 cfunc function args)
   (let ((cur-nfp (current-nfp-tn vop)))
     (when cur-nfp
       (store-stack-tn nfp-save cur-nfp))
+    (when (sb-c:msan-unpoison sb-c:*compilation*)
+      (loadw temp thread-tn thread-msan-param-tls-slot)
+      ;; Unpoison parameters
+      (do ((n 0 (+ n n-word-bytes))
+           (arg args (tn-ref-across arg)))
+          ((null arg))
+        ;; KLUDGE: assume all parameters are 8 bytes or less
+        (inst str zr-tn (@ temp n))))
     (assemble ()
       #+sb-thread
       (progn
@@ -603,7 +608,7 @@
   (:args (function :scs (sap-reg sap-stack))
          (args :more t))
   (:results (results :more t))
-  (:ignore args results lr)
+  (:ignore results lr)
   (:temporary (:sc non-descriptor-reg :offset lr-offset) lr)
   (:temporary (:sc any-reg :offset r9-offset
                :from (:argument 0) :to (:result 0)) cfunc)
@@ -612,7 +617,7 @@
   (:temporary (:sc any-reg :offset lexenv-offset) temp2)
   (:vop-var vop)
   (:generator 0
-    (emit-c-call vop nfp-save temp temp2 cfunc function))
+    (emit-c-call vop nfp-save temp temp2 cfunc function args))
   .
   #. (destroyed-c-registers))
 
@@ -621,7 +626,7 @@
 (define-vop (call-out-named call-out)
   (:args (args :more t))
   (:info function variadic)
-  (:ignore args results variadic lr))
+  (:ignore results variadic lr))
 
 (define-vop (alloc-number-stack-space)
   (:info amount)
@@ -632,11 +637,24 @@
       (let ((delta (logandc2 (+ amount +number-stack-alignment-mask+)
                              +number-stack-alignment-mask+)))
         (inst sub nsp-tn nsp-tn (add-sub-immediate delta))
-        (inst mov-sp result nsp-tn)))))
+        (inst mov-sp result nsp-tn)
+        (when (sb-c:msan-unpoison sb-c:*compilation*)
+          (inst eor tmp-tn result #x800000000000)
+          (inst eor tmp-tn tmp-tn #x300000000000)
+          (cond ((<= delta 64)
+                 (dotimes (i (ash delta -4))
+                   (inst stp zr-tn zr-tn (@ tmp-tn (* i 16)))))
+                (t
+                 (inst mov result delta)
+                 (let ((loop (gen-label)))
+                   (emit-label loop)
+                   (inst stp zr-tn zr-tn (@ tmp-tn 16 :post-index))
+                   (inst subs result result 16)
+                   (inst b :ne loop))
+                 (inst mov-sp result nsp-tn))))))))
 
 (define-vop (dealloc-number-stack-space)
   (:info amount)
-  (:policy :fast-safe)
   (:generator 0
     (unless (zerop amount)
       (let ((delta (logandc2 (+ amount +number-stack-alignment-mask+)
@@ -696,6 +714,9 @@
       ;; Return value allocation size - must be 16-byte aligned for stack alignment
       (let ((return-bytes (logandc2 (+ (* n-word-bytes return-slot-count) 15) 15)))
       (assemble (segment 'nil)
+        ;; Reserve 8 bytes before the entrypoint for a KCFI type ID,
+        ;; optionally filled in before passing to foreign code.
+        (inst nop) (inst nop)
         (inst mov-sp nsp-save-tn nsp-tn)
         (inst str lr-tn (@ nsp-tn -16 :pre-index))
         ;; Save x8 (hidden struct return pointer) to stack if returning large struct

@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -30,10 +30,6 @@ only."
            (when (typep def '(cons (eql macro))) (cdr def)))))))
   (values (info :function :macro-function symbol)))
 
-(defvar *setf-macro-function-hook* nil
-  "A list of functions that (SETF MACRO-FUNCTION) invokes before storing the new
-   value. The functions take the macro name and the new value.")
-
 (defun (setf macro-function) (function symbol &optional environment)
   (declare (symbol symbol) (type function function))
   (when environment
@@ -47,10 +43,10 @@ only."
            symbol environment))
   (when (eq (info :function :kind symbol) :special-form)
     (error "~S names a special operator." symbol))
-  (when (boundp '*setf-macro-function-hook*) ; unbound during cold init
-    (dolist (f *setf-macro-function-hook*)
-      (funcall f symbol function)))
   (with-single-package-locked-error (:symbol symbol "setting the macro-function of ~S")
+    #-sb-xc-host
+    (dolist (f *setf-fdefinition-hook*)
+      (funcall f symbol function))
     (clear-info :function :type symbol)
     (setf (info :function :kind symbol) :macro)
     (setf (info :function :macro-function symbol) function)

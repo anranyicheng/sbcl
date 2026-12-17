@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -13,7 +13,6 @@
 
 (define-vop ()
   (:translate current-sp)
-  (:policy :fast-safe)
   (:results (res :scs (sap-reg)))
   (:result-types system-area-pointer)
   (:generator 1
@@ -21,7 +20,6 @@
 
 (define-vop (current-fp-sap)
   (:translate current-fp)
-  (:policy :fast-safe)
   (:results (res :scs (sap-reg)))
   (:result-types system-area-pointer)
   (:generator 1
@@ -29,7 +27,6 @@
 
 (define-vop ()
   (:translate stack-ref)
-  (:policy :fast-safe)
   (:args (object :scs (sap-reg) :target sap)
          (offset :scs (any-reg)))
   (:arg-types system-area-pointer positive-fixnum)
@@ -45,7 +42,6 @@
 
 (define-vop ()
   (:translate %set-stack-ref)
-  (:policy :fast-safe)
   (:args (object :scs (sap-reg) :target sap)
          (offset :scs (any-reg))
          (value :scs (descriptor-reg)))
@@ -59,7 +55,6 @@
     (storew value sap 0)))
 
 (define-vop (code-from-mumble)
-  (:policy :fast-safe)
   (:args (thing :scs (descriptor-reg)))
   (:results (code :scs (descriptor-reg)))
   (:temporary (:scs (non-descriptor-reg)) temp)
@@ -85,16 +80,14 @@
   (:variant fun-pointer-lowtag))
 
 (define-vop (%make-lisp-obj)
-  (:policy :fast-safe)
   (:translate %make-lisp-obj)
   (:args (value :scs (unsigned-reg) :target result))
   (:arg-types unsigned-num)
-  (:results (result :scs (descriptor-reg)))
+  (:results (result :scs (descriptor-reg any-reg)))
   (:generator 1
     (move result value)))
 
 (define-vop (get-lisp-obj-address)
-  (:policy :fast-safe)
   (:translate sb-di::get-lisp-obj-address)
   (:args (thing :scs (descriptor-reg any-reg) :target result))
   (:results (result :scs (unsigned-reg)))

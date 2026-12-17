@@ -6,7 +6,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -26,7 +26,7 @@
              (setf *!cold-init-forms* nil))
   #-sb-xc nil)
 
-;;; Note: Unlike the analogous COLD-INIT macro in CMU CL, this macro
+;;; Note: Unlike the analogous COLD-INIT macro in CMUCL, this macro
 ;;; makes no attempt to simulate a top level situation by treating
 ;;; EVAL-WHEN forms specially.
 (defmacro !cold-init-forms (&rest forms)
@@ -66,8 +66,6 @@
         ((nil) ; default
          (values '(cl:make-load-form-saving-slots obj :environment env)
                  '(make-load-form-saving-slots obj :environment env)))
-        ((:ignore-it)
-         (values '(values nil nil) '(values nil nil)))
         (t
          (assert (not (member :host usable-by)))
          (values nil `(funcall ,method obj env))))
@@ -91,3 +89,15 @@
 ;;; of specialized arguments or qualifiers.
 (define-load-time-global sb-pcl::*!deferred-methods* '())
 
+(defvar *dont-shake* ())
+
+;;; Tell the tree shaker not to delete SYMBOLS.
+;;;
+;;; REASONS is one or more of e.g. :TEST, :CONTRIB, :SEMI-PUBLIC. Feel
+;;; free to add more. REASONS is currently unused; it is intended to
+;;; eventually support dropping symbols only necessary for e.g. tests.
+(defun !dont-shake (symbols &rest reasons)
+  (declare (ignore reasons #+sb-xc-host symbols))
+  #-sb-xc-host
+  (dolist (symbol symbols)
+    (pushnew symbol *dont-shake*)))

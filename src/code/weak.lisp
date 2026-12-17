@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -44,17 +44,32 @@
 
 #-weak-vector-readbarrier
 ;; legacy implementation of weak vector is basically SIMPLE-VECTOR
-(defun weak-vector-p (x)
-  (and (simple-vector-p x)
-       (test-header-data-bit x (ash sb-vm:vector-weak-flag sb-vm:array-flags-data-position))))
+(defun weak-vector-p (object)
+  "See if OBJECT is a weak vector."
+  (and (simple-vector-p object)
+       (test-header-data-bit object (ash sb-vm:vector-weak-flag sb-vm:array-flags-data-position))))
 
 (defun make-weak-vector (length &key (initial-contents nil contents-p)
                                      (initial-element nil element-p))
+  "Allocate a weak vector of LENGTH elements. See MAKE-ARRAY for a
+description of INITIAL-CONTENTS and INITIAL-ELEMENT. Note that unlike
+in MAKE-ARRAY, here INITIAL-ELEMENT always defaults to NIL.
+
+A weak vector is similar to a general VECTOR whose elements are
+WEAK-POINTERs, but in weak vectors the weak pointers are implicit.
+Hence, there is no need for MAKE-WEAK-POINTER and WEAK-POINTER-VALUE
+when writing or reading its elements.
+
+If an element is garbage collected, it is replaced by NIL in the
+vector.
+
+> __Warning__: Do not rely on weak vector being SIMPLE-VECTORs. Access
+> to elements must be through SB-C::WEAK-VECTOR-REF."
   (declare (index length))
   (when (and element-p contents-p)
     (error "Can't specify both :INITIAL-ELEMENT and :INITIAL-CONTENTS"))
   ;; Since weak vectors are not in theory merely arrays any more, but potentially
-  ;; some kind of weak pointers with a varing enumber of slots, this isn't badly
+  ;; some kind of weak pointers with a varing number of slots, this isn't badly
   ;; OAOO-violating in regard to make-array transforms.
   (when contents-p
     (let ((contents-length (length initial-contents)))
@@ -69,15 +84,16 @@
         (dotimes (i length)
           (setf (weak-vector-ref v i) initial-element)))
     v))
+
 (defun make-weak-pointer (object)
-  "Allocate and return a weak pointer which points to OBJECT."
+  "Allocate and return a WEAK-POINTER that points to OBJECT."
   (make-weak-pointer object))
 
 (declaim (inline weak-pointer-value))
 (defun weak-pointer-value (weak-pointer)
   "If WEAK-POINTER is valid, return the value of WEAK-POINTER and T.
-If the referent of WEAK-POINTER has been garbage collected,
-returns the values NIL and NIL."
+If the referent of WEAK-POINTER has been garbage collected, return the
+values NIL and NIL."
   (declare (type weak-pointer weak-pointer))
   (let ((value (sb-vm::%weak-pointer-value weak-pointer)))
     (if (sb-vm::unbound-marker-p value)

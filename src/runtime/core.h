@@ -2,7 +2,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -38,7 +38,9 @@ struct ndir_entry {
 #define RUNTIME_OPTIONS_WORDS (1 + 1 + 3)
 
 struct memsize_options {
-    os_vm_size_t dynamic_space_size;
+    size_t dynamic_space_size;
+    // The global var for thread control stack size is unsigned-int, but this field
+    // mirrors the core file, which uses uword_t for everything.
     os_vm_size_t thread_control_stack_size;
     os_vm_size_t thread_tls_bytes;
     int present_in_core;

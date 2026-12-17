@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -254,14 +254,12 @@
                 ,(unless (= bytes-per-word 1)
                   `(unless (zerop length)
                      (%set-vector-raw-bits dst dst-word-offset
-                              (if (>= length ,bytes-per-word)
-                                  value
-                                  (let ((mask (shift-towards-end
-                                               (start-mask (* length ,bitsize))
-                                               (* dst-byte-offset ,bitsize))))
-                                    (word-logical-or (word-logical-and value mask)
-                                                     (word-logical-andc2 (%vector-raw-bits dst dst-word-offset)
-                                                                         mask)))))))
+                                           (let ((mask (shift-towards-end
+                                                        (start-mask (* length ,bitsize))
+                                                        (* dst-byte-offset ,bitsize))))
+                                             (word-logical-or (word-logical-and value mask)
+                                                              (word-logical-andc2 (%vector-raw-bits dst dst-word-offset)
+                                                                                  mask))))))
                 (let ((interior (floor (- length final-bytes) ,bytes-per-word)))
                   ,@(unless (= bytes-per-word 1)
                      `((unless (zerop dst-byte-offset)
@@ -685,7 +683,7 @@
 ;;;;
 ;;;; Similar search would work well for base-strings as well.
 ;;;; (Technically for all unboxed sequences of sub-word size elements,
-;;;; but somehow I doubt eg. octet vectors get POSITION or FIND used
+;;;; but somehow I doubt e.g. octet vectors get POSITION or FIND used
 ;;;; as much on them.)
 (defconstant +bit-position-base-mask+ (1- n-word-bits))
 (defconstant +bit-position-base-shift+ (integer-length +bit-position-base-mask+))

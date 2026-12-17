@@ -2,7 +2,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -13,23 +13,19 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #endif
+#include <errno.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/file.h>
 
 #include "genesis/sbcl.h"
-#ifdef LISP_FEATURE_WIN32
-#include "pthreads_win32.h"
-#else
 #include <signal.h>
-#endif
 #include "runtime.h"
 #include "os.h"
 #include "core.h"
 #include "globals.h"
 #include "lispregs.h"
-#include "validate.h"
 #include "gc.h"
 #include "thread.h"
 #include "arch.h"
@@ -334,7 +330,7 @@ void save_to_filehandle(FILE *file, char *filename, lispobj init_function,
 #ifdef LISP_FEATURE_LINKAGE_SPACE
     // Lisp linkage space precedes the general space directory
     int i;
-    extern void illegal_linkage_space_call();
+    extern void illegal_linkage_space_call(void);
     /* The C runtime is theoretically position-independent so don't write out the address
      * of the unused entry sentinel. The affected elements needn't be restored on restart.
      * (Maybe add a renumbering pass in Lisp to ensure the table is 100% dense) */
@@ -528,7 +524,8 @@ load_runtime(char *runtime_path, size_t *size_out)
 
     core_offset = search_for_embedded_core (runtime_path, 0);
     if ((input = fopen(runtime_path, "rb")) == NULL) {
-        fprintf(stderr, "Unable to open runtime: %s\n", runtime_path);
+        fprintf(stderr, "Unable to open runtime: %s: %s\n", runtime_path,
+                strerror(errno));
         goto lose;
     }
 
@@ -613,11 +610,10 @@ bool save_runtime_to_filehandle(FILE *output, void *runtime, size_t runtime_size
 }
 
 FILE *
-prepare_to_save(char *filename, bool prepend_runtime, void **runtime_bytes,
+prepare_to_save(char *filename, char *runtime, void **runtime_bytes,
                 size_t *runtime_size)
 {
     FILE *file;
-    extern char *sbcl_runtime;
 
     // SB-IMPL::DEINIT already checked for exactly 1 thread,
     // so this really shouldn't happen.
@@ -628,12 +624,8 @@ prepare_to_save(char *filename, bool prepend_runtime, void **runtime_bytes,
         return NULL;
     }
 
-    if (prepend_runtime) {
-        if (!sbcl_runtime) {
-            fprintf(stderr, "Unable to get default runtime path.\n");
-            return NULL;
-        }
-        *runtime_bytes = load_runtime(sbcl_runtime, runtime_size);
+    if (runtime) {
+        *runtime_bytes = load_runtime(runtime, runtime_size);
 
         if (*runtime_bytes == NULL)
             return 0;
@@ -767,7 +759,7 @@ extern bool generate_elfcore_obj(const char *filename, FILE* input_core,
  *  as empty pages, because we can't represent discontiguous ranges.
  */
 void
-gc_and_save(char *filename, int core_format, bool purify,
+gc_and_save(char *filename, int core_format, char *runtime, bool purify,
             int save_runtime_options, bool compressed,
             int compression_level, int application_type)
 {
@@ -805,7 +797,7 @@ gc_and_save(char *filename, int core_format, bool purify,
       snprintf(copy, tempnamelen, "%s.tmp", filename);
       filename = copy;
     }
-    file = prepare_to_save(filename, prepend_runtime, &runtime_bytes,
+    file = prepare_to_save(filename, runtime, &runtime_bytes,
                            &runtime_size);
     if (file == NULL) {
        free(filename);

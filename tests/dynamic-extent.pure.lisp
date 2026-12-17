@@ -1417,9 +1417,22 @@
               t))
   (assert (and (= i 1) (= j 1))))
 
+(declaim (ftype (function (double-float function) fixnum) unboxed-hof))
+(defun unboxed-hof (x fun)
+  (declare (dynamic-extent fun))
+  (if (> x 0d0) (funcall fun 1) 0))
+(defun autodxclosure3 (x &aux (y 2))
+  (declare (double-float x) (fixnum y) (optimize speed (safety 0) (debug 0)))
+  (unboxed-hof x (lambda (a) (+ a y))))
+
 (with-test (:name (:no-consing :auto-dx-closures))
   (assert-no-consing (autodxclosure1 42))
-  (assert-no-consing (autodxclosure2)))
+  (assert-no-consing (autodxclosure2))
+  #+(or arm64 x86-64)
+  (assert (equal (ctu:find-named-callees #'autodxclosure3)
+                 '((sb-int:specialized-xep unboxed-hof (double-float function)
+                                           (values fixnum &rest t)))))
+  (assert-no-consing (autodxclosure3 3d0)))
 
 (with-test (:name (:no-consing :more-auto-dx-closures))
   (assert-no-consing
@@ -2505,7 +2518,9 @@
 
 (with-test (:name :auto-dx-monster)
   (assert (equal (auto-dx-monster 3 #(1 2 3)) 3))
-  (assert-no-consing (auto-dx-monster 3 #(1 2 3))))
+  (assert-no-consing (auto-dx-monster 3 #(1 2 3)))
+  (assert (equal (auto-dx-monster nil #(1 2 3)) 3))
+  (assert-no-consing (auto-dx-monster nil #(1 2 3))))
 
 (defun auto-dx-recursive-ref (seq)
   (labels ((f (x)
@@ -2517,8 +2532,7 @@
 (with-test (:name :auto-dx-recursive-ref.correct)
   (assert (equal (auto-dx-recursive-ref '(1 2 3 4)) nil)))
 
-(with-test (:name :auto-dx-recursive-ref.stack-allocates
-            :fails-on :sbcl)
+(with-test (:name :auto-dx-recursive-ref.stack-allocates)
   (assert-no-consing (auto-dx-recursive-ref '(1 2 3 4))))
 
 (defun auto-dx-recursive-ref-2 (seq)
@@ -2532,8 +2546,7 @@
 (with-test (:name :auto-dx-recursive-ref-2.correct)
   (assert (equal (auto-dx-recursive-ref-2 '(1 2 3 4)) nil)))
 
-(with-test (:name :auto-dx-recursive-ref-2.stack-allocates
-            :fails-on :sbcl)
+(with-test (:name :auto-dx-recursive-ref-2.stack-allocates)
   (assert-no-consing (auto-dx-recursive-ref-2 '(1 2 3 4))))
 
 ;;; Even though #'f's direct references do not escape, it is closed
@@ -2636,3 +2649,202 @@
                                          (declare (notinline f))
                                          (f (lambda () x)))))
                    1)))
+
+(with-test (:name :reverse-remove-dx)
+  (declare (optimize (debug 1)))
+  (checked-compile-and-assert
+   ()
+   `(lambda (a b)
+      (sb-int:dx-let ((a (list a b)))
+        (stack-allocated-p (reverse a))))
+   ((1 2) nil)))
+
+(with-test (:name :dynamic-extent-assignment-lambda)
+  (checked-compile-and-assert
+   ()
+   '(lambda (x y z)
+     (let ((f (lambda (values)
+                (declare (dynamic-extent values))
+                (declare (ignore values)))))
+       (if z
+           (funcall f (cons x y))
+           (funcall f (cons y x)))))
+   ((1 2 t) nil)
+   ((3 2 nil) nil)))
+
+(with-test (:name :dynamic-extent-lp2156347)
+  (checked-compile-and-assert
+   ()
+   '(lambda (n j)
+     (let ((elt
+             (let ((cr (make-array (the integer n))))
+               (declare (dynamic-extent cr))
+               (if j
+                   (list (list 1)
+                         (let ((n (make-array (length cr))))
+                           (declare (dynamic-extent n))
+                           n))))))
+       (declare (dynamic-extent elt))
+       (assert (sb-ext:stack-allocated-p elt))))
+   ((0 t) nil)))
+
+(with-test (:name :dynamic-extent-lp2156347.reduced)
+  (checked-compile-and-assert
+   ()
+   '(lambda (n j)
+     (let ((elt
+             (let ((cr (cons n 2)))
+               (declare (dynamic-extent cr))
+               (if j
+                   (list (list 1)
+                         (let ((z (cons cr 2)))
+                           (declare (dynamic-extent z))
+                           z))))))
+       (declare (dynamic-extent elt))
+       (assert (sb-ext:stack-allocated-p elt))
+       2))
+   ((0 t) 2)))
+
+(defun auto-dx-mutually-recursive-map (seq1 seq2)
+  (let ((count 0))
+    (labels ((ping (x)
+               (incf count)
+               (when (listp x)
+                 (map nil #'pong x)))
+             (pong (x)
+               (incf count)
+               (when (listp x)
+                 (map nil #'ping x))))
+      (map nil #'ping seq1)
+      (map nil #'pong seq2)
+      count)))
+
+(with-test (:name :auto-dx-mutually-recursive.correct)
+  (assert (= (auto-dx-mutually-recursive-map '((1) (2 3)) '((4 5) (6)))
+             10)))
+
+(with-test (:name :auto-dx-mutually-recursive.stack-allocates)
+  (assert-no-consing
+   (auto-dx-mutually-recursive-map '((1) (2 3)) '((4 5) (6)))))
+
+(defun auto-dx-transitive-carriers (seq)
+  (let ((count 0))
+    (labels ((f (x)
+               (incf count x))
+             (g (x)
+               (map nil #'f x))
+             (h (x)
+               (g x)
+               (g x)))
+      (h seq)
+      (h seq)
+      count)))
+
+(with-test (:name :auto-dx-transitive-carriers.correct)
+  (assert (= (auto-dx-transitive-carriers '(-1 2 -3 4)) 8)))
+
+(with-test (:name :auto-dx-transitive-carriers.stack-allocates)
+  (assert-no-consing (auto-dx-transitive-carriers '(-1 2 -3 4))))
+
+(defun auto-dx-disjoint-sequential (seq)
+  (let ((z 0))
+    (labels ((y (a)
+               (incf z a))
+             (g ()
+               (map nil #'y seq)))
+      (map nil #'y seq)
+      (g)
+      (let ((x (cons 1 2)))
+        (declare (dynamic-extent x))
+        (opaque-identity x))
+      (g)
+      z)))
+
+(with-test (:name :auto-dx-disjoint-sequential.correct)
+  (assert (= (auto-dx-disjoint-sequential '(1 2 3)) 18)))
+
+(with-test (:name :auto-dx-disjoint-sequential.stack-allocates)
+  (assert-no-consing (auto-dx-disjoint-sequential '(1 2 3))))
+
+(defun auto-dx-directed-escape-precision (seq)
+  (let ((state 0))
+    (labels ((f (x)
+               (incf state)
+               (when (listp x)
+                 (map nil #'g x)))
+             (g (x)
+               (incf state)
+               (when (listp x)
+                 (map nil #'f x)))
+             (h ()
+               state))
+      (map nil #'f seq)
+      #'h)))
+
+;;; FIXME: We need to find a way to check that #'g and #'f do get
+;;; stack-allocated.
+(with-test (:name :auto-dx-directed-escape-precision.correct)
+  (let ((h-fun (auto-dx-directed-escape-precision '((1) (2)))))
+    (assert (functionp h-fun))
+    (assert (= (funcall h-fun) 4))))
+
+(defun auto-dx-escaping-carrier (seq)
+  (let ((z (car seq)))
+    (labels ((f (x)
+               (when (member x seq)
+                 (return-from f z))
+               (map nil #'f (cdr seq)))
+             (g ()
+               (map nil #'f (cdr seq))))
+      (values (f seq) #'g))))
+
+(with-test (:name :auto-dx-escaping-carrier.correct)
+  (multiple-value-bind (val g-fun)
+      (auto-dx-escaping-carrier '(1 2 3 4))
+    (assert (eq val nil))
+    (assert (eq (funcall g-fun) nil))))
+
+(with-test (:name :auto-dx-local-call-in-lambda.correct)
+  (checked-compile-and-assert
+   ()
+   '(lambda (flag forms)
+     (let ((count 0))
+       (labels ((z (c)
+                  (declare (ignore c))
+                  (incf count)
+                  nil)
+                (trap (form)
+                  (handler-bind ((condition #'z))
+                    (when (eq form :boom)
+                      (warn "boo")))))
+         (if flag
+             (map nil (lambda (form)
+                        (trap form))
+                  forms)
+             (trap '(print)))
+         count)))
+   ((t '(:boom :boom)) 2 :allow-conditions 'warning)))
+
+(with-test (:name (:delete-set :dynamic-extent :bug-2172663))
+  (checked-compile
+   '(lambda ()
+     (declare (optimize compilation-speed))
+     (let ((v5 1))
+       (min -12014818848224
+            (max -529565849163824
+                 (let* ((v1 2))
+                   (declare (dynamic-extent v1))
+                   (decf v5 (multiple-value-setq (v1) (decf v1))))))))
+   :allow-warnings t :allow-style-warnings t))
+
+(with-test (:name (:delete-set :dynamic-extent :bug-2172699))
+  (checked-compile
+   '(lambda (c d)
+     (identity
+      (let* ((v1 (1+ d)))
+        (declare (dynamic-extent v1))
+        (incf v1)
+        (restart-case (if c
+                          (identity (decf v1))
+                          (incf v1))))))
+   :allow-warnings t :allow-style-warnings t))

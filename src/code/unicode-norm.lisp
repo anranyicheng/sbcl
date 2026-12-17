@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -15,7 +15,7 @@
 
 (declaim (inline combining-class))
 (defun combining-class (character)
-  "Returns the canonical combining class (CCC) of CHARACTER"
+  "Return the canonical combining class (CCC) of CHARACTER."
   (aref +character-misc-database+ (+ 2 (misc-index character))))
 
 ;;; Implements UAX#15: Normalization Forms
@@ -78,12 +78,9 @@
 
 (defun decompose-string (string compatibility filter)
   (let (chars
-        (length 0)
         (previous-combining-class 0))
-    (declare (type index length))
     (dx-flet ((callback (char)
                         (let ((combining-class (combining-class char)))
-                          (incf length)
                           (cond ((< 0 combining-class previous-combining-class)
                                  ;; Ensure it's sorted
                                  (loop for cons on chars
@@ -196,7 +193,7 @@ only characters for which it returns T are collected."
       'string))))
 
 (defun normalized-p (string &optional (form :nfd))
-  "Tests if STRING is normalized to FORM"
+  "Test if STRING is normalized to FORM."
   (declare (string string))
   (etypecase string
     (base-string t)

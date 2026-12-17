@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -63,7 +63,6 @@
 ;;; argument type is known. It might be better to do this with
 ;;; DEFTRANSFORMs, though.
 (declaim (inline coerce-to-list))
-(declaim (inline coerce-to-vector))
 
 (defun coerce-to-extended-sequence (object class)
   (let ((prototype (sb-mop:class-prototype
@@ -107,11 +106,6 @@
                 (vector-to-list object)
                 (sequence-to-list object)))
 
-(defun coerce-to-vector (object output-type-spec)
-  (etypecase object
-    (list (list-to-vector object output-type-spec))
-    (vector (vector-to-vector object output-type-spec))))
-
 ;;; old working version
 (defun coerce (object output-type-spec)
   "Coerce the Object to an object of type Output-Type-Spec."
@@ -148,7 +142,9 @@
          (vector
           (vector-to-list object))
          (sequence
-          (sb-sequence:make-sequence-like nil (length object) :initial-contents object))))
+          (sb-sequence:make-sequence-like nil (length object) :initial-contents object))
+         (t
+          (coerce-error))))
       (function
        (coerce-to-fun object))
       (t
@@ -183,44 +179,26 @@
                  (unless (typep res output-type-spec)
                    (coerce-error))
                  res))
+              ((eq type (specifier-type '(complex single-float)))
+               (complex (%single-float (realpart object))
+                        (%single-float (imagpart object))))
+              ((eq type (specifier-type '(complex double-float)))
+               (complex (%double-float (realpart object))
+                        (%double-float (imagpart object))))
+              #+long-float
+              ((eq type (specifier-type '(complex long-float)))
+               (complex (%long-float (realpart object))
+                        (%long-float (imagpart object))))
+              ((eq type (specifier-type '(complex float)))
+               (complex (float (realpart object))
+                        (float (imagpart object))))
+              ((eq type (specifier-type 'complex))
+               (complex object))
+              ((and (eq type (specifier-type '(complex rational)))
+                    (rationalp object))
+               object)
               (t
-               (let ((res
-                       (cond
-                         ((csubtypep type (specifier-type '(complex single-float)))
-                          (complex (%single-float (realpart object))
-                                   (%single-float (imagpart object))))
-                         ((csubtypep type (specifier-type '(complex double-float)))
-                          (complex (%double-float (realpart object))
-                                   (%double-float (imagpart object))))
-                         #+long-float
-                         ((csubtypep type (specifier-type '(complex long-float)))
-                          (complex (%long-float (realpart object))
-                                   (%long-float (imagpart object))))
-                         ((csubtypep type (specifier-type '(complex float)))
-                          (complex (%single-float (realpart object))
-                                   (%single-float (imagpart object))))
-                         ((and (typep object 'rational) ; TODO jmoringe unreachable?
-                               (csubtypep type (specifier-type '(complex float))))
-                          ;; Perhaps somewhat surprisingly, ANSI specifies
-                          ;; that (COERCE FOO 'FLOAT) is a SINGLE-FLOAT,
-                          ;; not dispatching on
-                          ;; *READ-DEFAULT-FLOAT-FORMAT*.  By analogy, we
-                          ;; do the same for complex numbers. -- CSR,
-                          ;; 2002-08-06
-                          (complex (%single-float object)))
-                         ((csubtypep type (specifier-type 'complex))
-                          (complex object))
-                         (t
-                          (coerce-error)))))
-                 ;; If RES has the wrong type, that means that rule of
-                 ;; canonical representation for complex rationals was
-                 ;; invoked. According to the Hyperspec, (coerce 7/2
-                 ;; 'complex) returns 7/2. Thus, if the object was a
-                 ;; rational, there is no error here.
-                 (unless (or (typep res output-type-spec)
-                             (rationalp object))
-                   (coerce-error))
-                 res))))
+               (coerce-error))))
            ((csubtypep type (specifier-type 'list))
             (if (vectorp object)
                 (cond
@@ -275,7 +253,8 @@
               (t
                (coerce-error))))
            ((csubtypep type (specifier-type 'sequence))
-            (let ((class (find-class output-type-spec nil)))
+            (let ((class (and (classoid-p type)
+                              (classoid-pcl-class type))))
               (if class
                   (coerce-to-extended-sequence object class)
                   (coerce-error))))

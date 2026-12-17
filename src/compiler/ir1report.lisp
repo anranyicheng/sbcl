@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -17,7 +17,7 @@
 (declaim (special *current-path*))
 
 (defvar *enclosing-source-cutoff* 1
-  "The maximum number of enclosing non-original source forms (i.e. from
+  "The maximum number of enclosing actual source forms (i.e. from
   macroexpansion) that we print in full. For additional enclosing forms, we
   print only the CAR.")
 (declaim (type unsigned-byte *enclosing-source-cutoff*))
@@ -81,17 +81,25 @@
       (collect ((full nil cons)
                 (short nil cons))
         (flet ((no-transforms (x)
+                 ;; Skip 'TRANSFORMED and following *TRANSFORMING*
+                 ;; value that ENSURE-SOURCE-PATH put there. This is
+                 ;; the right solution because without the context of
+                 ;; tranformations, the compiler messages can be
+                 ;; challenging to understand, but even
+                 ;; DEFINE-SOURCE-TRANSFORMs introduce so much noise
+                 ;; into the actual form that they obscure more than
+                 ;; enlighten.
                  (let ((pos (position 'transformed x :from-end t)))
                    (if pos
-                       (subseq x (1+ pos))
+                       (subseq x (+ pos 2))
                        x)))
                (hide-inlines (x)
-                 (loop for elt = (pop x)
-                       while x
-                       if (eq elt 'inlined)
-                       do (pop x)
+                 (loop while x
+                       if (eq (first x) 'inlined)
+                         ;; Similarly, skip the *INLINING* value.
+                         do (pop x) (pop x)
                        else
-                       collect elt)))
+                         collect (pop x))))
           (let* ((forms (source-path-forms path))
                  (n 0)
                  (forms (if (member (first forms) args)
@@ -119,26 +127,19 @@
 ;;; function returns the source-context list for that form.
 (defglobal *source-context-methods* nil)
 
-;;; documentation originally from cmu-user.tex:
-;;;   This macro defines how to extract an abbreviated source context from
-;;;   the \var{name}d form when it appears in the compiler input.
-;;;   \var{lambda-list} is a \code{defmacro} style lambda-list used to
-;;;   parse the arguments. The \var{body} should return a list of
-;;;   subforms that can be printed on about one line. There are
-;;;   predefined methods for \code{defstruct}, \code{defmethod}, etc. If
-;;;   no method is defined, then the first two subforms are returned.
-;;;   Note that this facility implicitly determines the string name
-;;;   associated with anonymous functions.
-;;; So even though SBCL itself only uses this macro within this file,
+;;; Even though SBCL itself only uses this macro within this file,
 ;;; it's a reasonable thing to put in SB-EXT in case some dedicated
 ;;; user wants to do some heavy tweaking to make SBCL give more
-;;; informative output about his code.
+;;; informative output about their code.
 (defmacro define-source-context (name lambda-list &body body)
-  "DEFINE-SOURCE-CONTEXT Name Lambda-List Form*
-   This macro defines how to extract an abbreviated source context from the
-   Named form when it appears in the compiler input. Lambda-List is a DEFMACRO
-   style lambda-list used to parse the arguments. The Body should return a
-   list of subforms suitable for a \"~{~S ~}\" format string."
+  "Define how to abbreviate a source context form whose CAR is
+  NAME when it appears in the compiler input. LAMBDA-LIST is a
+  DEFMACRO style lambda-list used to parse the form.
+
+  BODY should return a list of subforms that fit on one line when
+  printed with the `\"~{~S ~}\"` format string. There are predefined
+  extractors for DEFSTRUCT and FUNCTION forms. If there is no
+  definition, then the first two subforms are returned."
   (with-unique-names (whole)
     `(setf (getf *source-context-methods* ',name)
            (lambda (,whole)
@@ -452,10 +453,8 @@
         (*print-circle* t)
         #-sb-xc-host
         (*print-circle-not-shared* t))
-    (print-compiler-message
-     *error-output*
-     (format nil "caught ~S:~%~~@<  ~~@;~~A~~:>" what)
-     (list (princ-to-string condition)))))
+    (print-compiler-message *error-output* "caught ~S:~%~@<  ~@;~A~:>"
+                            (list what condition))))
 
 ;;; The act of signalling one of these beasts must not cause WARNINGSP
 ;;; (or FAILUREP) to be set from COMPILE or COMPILE-FILE, so we can't
@@ -513,24 +512,15 @@ has written, having proved that it is unreachable."))
     (force-output stream)
     (values)))
 
-;;; Return a string that somehow names the code in COMPONENT. We use
-;;; the source path for the bind node for an arbitrary entry point to
-;;; find the source context, then return that as a string.
-(declaim (ftype (function (component) simple-string) find-component-name))
+;;; We use the source path for the bind node for an arbitrary entry
+;;; point to find the source context.
+(declaim (ftype (sfunction (component) t) find-component-name))
 (defun find-component-name (component)
-  (let ((ep (first (block-succ (component-head component)))))
-    (aver ep) ; else no entry points??
-    (multiple-value-bind (form context)
-        (find-original-source (node-source-path (block-start-node ep)))
-      (declare (ignore form))
-      (let ((*print-level* 2)
-            (*print-pretty* nil))
-        ;; It's arbitrary how this name is stringified.
-        ;; Using ~A in lieu of ~S prevents "SB-" strings from getting in.
-        (format nil
-                "~{~{~A~^ ~}~^ => ~}"
-                #+sb-xc-host (list (list (caar context)))
-                #-sb-xc-host context)))))
+  (let* ((ep (first (block-succ (component-head component))))
+         (context (nth-value 1
+                             (find-original-source (node-source-path (block-start-node ep))))))
+
+    (car context)))
 
 ;;;; condition system interface
 

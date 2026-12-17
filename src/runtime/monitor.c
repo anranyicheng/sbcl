@@ -2,7 +2,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -141,7 +141,7 @@ void save_gc_crashdump(char *pathname,
     if (verbose) fprintf(stderr, "save: %d threads\n", nthreads);
     struct crash_preamble preamble;
     unsigned long nbytes_heap = next_free_page * GENCGC_PAGE_BYTES;
-    int nbytes_tls = SymbolValue(FREE_TLS_INDEX,0);
+    int nbytes_tls = SYMBOL(FREE_TLS_INDEX)->value;
     preamble.signature = CRASH_PREAMBLE_SIGNATURE;
 #ifdef LISP_FEATURE_LINKAGE_SPACE
     preamble.linkage_start = (uword_t)linkage_space;
@@ -202,7 +202,8 @@ void save_gc_crashdump(char *pathname,
     int usage = (uword_t)fixedobj_free_pointer - FIXEDOBJ_SPACE_START;
     checked_write("fixedobj", &writer, (char*)FIXEDOBJ_SPACE_START, usage);
     int total_npages = FIXEDOBJ_SPACE_SIZE / IMMOBILE_CARD_BYTES;
-    checked_write("fixedobj_PTE", &writer, fixedobj_pages, total_npages * sizeof sizeof(struct fixedobj_page));
+    checked_write("fixedobj_PTE", &writer, fixedobj_pages,
+                  total_npages * sizeof sizeof(struct fixedobj_page));
     usage = (uword_t)text_space_highwatermark - TEXT_SPACE_START;
     // write the block_header_t that is just beyond the high water mark
     checked_write("text", &writer, (char*)TEXT_SPACE_START, usage+3*N_WORD_BYTES);
@@ -1282,7 +1283,9 @@ void init_ldb_service()
 
 #ifdef STANDALONE_LDB
 # ifdef LISP_FEATURE_X86_64
-void callback_wrapper_trampoline() { }
+void callback_wrapper_trampoline(lispobj __attribute__((unused)) arg0,
+                                 lispobj __attribute__((unused)) arg1,
+                                 lispobj __attribute__((unused)) arg2) { }
 # endif
 void set_thread_state(struct thread *thread, char state, bool sigblocked) {
     lose("can't set_thread_state %p %d %d", thread, state, sigblocked);
@@ -1336,7 +1339,6 @@ char *pagetypedesc(int type)
 extern void gc_allocate_ptes();
 extern void recompute_gen_bytes_allocated();
 extern void print_generation_stats();
-extern struct thread *alloc_thread_struct(void*);
 
 /* For the time being at least, the standalone monitor requires that all spaces in
  * a dump file map exactly as requested. I'd prefer if that were not so, but I don't
@@ -1348,7 +1350,7 @@ extern struct thread *alloc_thread_struct(void*);
 int load_gc_crashdump(char* pathname)
 {
     int fd;
-    os_context_t *contexts[10], *context;
+    os_context_t /* *contexts[10],*/ *context;
     struct thread* threads = 0;
     fd = open(pathname, O_RDONLY);
     if (fd < 0) {
@@ -1472,7 +1474,7 @@ int load_gc_crashdump(char* pathname)
     checked_read("fixedobj", fd, (char*)FIXEDOBJ_SPACE_START, usage);
     // Always read the whole page table regardless of the current space usage
     int total_npages = FIXEDOBJ_SPACE_SIZE / IMMOBILE_CARD_BYTES;
-    checked_read("fixedobj_PTE", fd, fixedobj_pages, total_npages * sizeof sizeof(struct fixedobj_page));
+    checked_read("fixedobj_PTE", fd, fixedobj_pages, total_npages * sizeof(struct fixedobj_page));
     // Read text space
     usage = (uword_t)text_space_highwatermark - TEXT_SPACE_START;
     char *tlsf_memory_end = (char*)TEXT_SPACE_START + text_space_size;
@@ -1485,19 +1487,26 @@ int load_gc_crashdump(char* pathname)
     int n_bitmap_elts = ALIGN_UP(total_npages, 32) / 32;
     checked_read("text_gen", fd, text_page_genmask, total_npages); // 1 byte per page
     checked_read("text_WP", fd, text_page_touched_bits, n_bitmap_elts * sizeof (int));
-    tlsf_control = preamble.tlsf_control_address; // already mapped at a fixed address
     // TLSF control was mapped in gc_init_immobile()
+    fprintf(stderr, "TLSF control was @ %p, currently @ %p\n",
+            preamble.tlsf_control_address, tlsf_control);
     checked_read("TLSF_control", fd, tlsf_control, preamble.tlsf_control_size);
     int n_tlsf_pages = tlsf_memory_size / IMMOBILE_CARD_BYTES;
     fprintf(stderr, "%d TLSF pages\n", n_tlsf_pages);
-    tlsf_page_sso = malloc(n_tlsf_pages * sizeof (short));
+    tlsf_page_sso = malloc(n_tlsf_pages * sizeof *tlsf_page_sso);
     checked_read("TLSF_sso", fd, tlsf_page_sso, n_tlsf_pages * sizeof (short));
     write_protect_immobile_space();
 #endif
     fprintf(stderr, "%d threads:\n", (int)preamble.nthreads);
     int i;
     for(i=0; i<(int)preamble.nthreads; ++i) {
-        struct thread* th = alloc_thread_struct(0);
+        struct thread* th = alloc_thread_struct(0, thread_control_stack_size);
+#if !(defined LISP_FEATURE_WIN32 && defined LISP_FEATURE_C_STACK_IS_CONTROL_STACK)
+        protect_control_stack_hard_guard_page(0, th);
+        protect_control_stack_guard_page(0, th);
+#endif
+        protect_binding_stack_hard_guard_page(0, th);
+        protect_binding_stack_guard_page(0, th);
         // Push it on the front
         th->prev = 0;
         th->next = threads;
@@ -1505,7 +1514,7 @@ int load_gc_crashdump(char* pathname)
         threads = th;
         checked_read("thread", fd, &thread_preamble, sizeof thread_preamble);
         uword_t* stackptr = (uword_t*)((char*)th->control_stack_end - thread_preamble.control_stack_nbytes);
-        context = contexts[i] = malloc(preamble.sizeof_context);
+        context = /*contexts[i] =*/ malloc(preamble.sizeof_context);
         nth_interrupt_context(0, th) = context;
         if (thread_preamble.has_context) {
             checked_read(" ctxt", fd, context, preamble.sizeof_context);
@@ -1606,11 +1615,16 @@ int main(int argc, char *argv[], char **envp)
     }
     extern void sb_query_os_page_size();
     sb_query_os_page_size();
-    bool have_hardwired_spaces = os_preinit(argv, envp);
-    // Unlike in ordinary startup where we might try to call personality()
-    // to disable ASLR, this can't proceed if the preinit fails.
-    if (!have_hardwired_spaces) lose("failed to preinit");
-    load_gc_crashdump(argv[1]);
+    if (setjmp(ldb_toplevel) == 0) {
+        bool have_hardwired_spaces = os_preinit(argv, envp);
+        // Unlike in ordinary startup where we might try to call personality()
+        // to disable ASLR, this can't proceed if the preinit fails.
+        if (!have_hardwired_spaces) lose("failed to preinit");
+        load_gc_crashdump(argv[1]);
+    } else {
+        fprintf(stderr, "lose() was called while loading the crashdump. Exiting\n");
+        exit(1);
+    }
     calc_asm_routine_bounds();
     gencgc_verbose = 1;
     if (setjmp(ldb_toplevel) != 0)

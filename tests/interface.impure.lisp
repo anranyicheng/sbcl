@@ -113,20 +113,57 @@
   (setf (documentation (find-package '#:documentation.package) t) "PACKAGE2")
   (assert-documentation (find-package '#:documentation.package) t "PACKAGE2"))
 
+(defun find-slot-definition (class slot-name)
+  (find slot-name (sb-mop:class-direct-slots (find-class class))
+        :key #'sb-mop:slot-definition-name))
+
 (defclass foo ()
-  ()
+  ((foo-a :documentation "foo-a doc"))
   (:documentation "FOO"))
 
+(with-test (:name (documentation class slot))
+  (assert (equal (documentation (find-slot-definition 'foo 'foo-a) t)
+                 "foo-a doc"))
+  (setf (documentation (find-slot-definition 'foo 'foo-a) t)
+        "foo-a doc 2")
+  (assert (equal (documentation (find-slot-definition 'foo 'foo-a) t)
+                 "foo-a doc 2")))
+
 (defclass documentation.funcallable-instance ()
-  ()
+  ((d.f-i :documentation "d.f-i doc"))
   (:metaclass sb-mop:funcallable-standard-class)
   (:documentation "FEZ"))
 
-(defstruct bar "BAR")
+(with-test (:name (documentation class slot))
+  (let ((class 'documentation.funcallable-instance))
+    (assert (equal (documentation (find-slot-definition class 'd.f-i) t)
+                   "d.f-i doc"))
+    (setf (documentation (find-slot-definition class 'd.f-i) t)
+          "d.f-i doc 2")
+    (assert (equal (documentation (find-slot-definition class 'd.f-i) t)
+                   "d.f-i doc 2"))))
+
+(defstruct bar
+  "BAR"
+  (bar-a))
+
+(with-test (:name (documentation structure slot))
+  (setf (documentation (find-slot-definition 'bar 'bar-a) t)
+        "bar-a doc")
+  (assert (equal (documentation (find-slot-definition 'bar 'bar-a) t)
+                 "bar-a doc")))
 
 (define-condition baz ()
-  ()
+  ((baz-a :documentation "baz-a doc"))
   (:documentation "BAZ"))
+
+(with-test (:name (documentation condition slot))
+  (assert (equal (documentation (find-slot-definition 'baz 'baz-a) t)
+                 "baz-a doc"))
+  (setf (documentation (find-slot-definition 'baz 'baz-a) t)
+        "baz-a doc 2")
+  (assert (equal (documentation (find-slot-definition 'baz 'baz-a) t)
+                 "baz-a doc 2")))
 
 (macrolet
     ((do-class (name expected &optional structurep)
@@ -321,6 +358,9 @@
 (with-test (:name (documentation :built-in-function) :skipped-on (not :sb-doc))
   (assert (documentation 'cons 'function)))
 
+(with-test (:name (documentation :built-in-variable) :skipped-on (not :sb-doc))
+  (assert (documentation '*load-pathname* 'variable)))
+
 (defvar documentation.variable nil
   "foo variable documentation")
 
@@ -372,6 +412,17 @@
   (assert (equal "foo" (documentation 'bug-643958-test 'function)))
   (setf (documentation 'bug-643958-test 'function) "bar")
   (assert (equal "bar" (documentation 'bug-643958-test 'function))))
+
+(with-test (:name :nil-type-documentation)
+  (assert-no-signal (setf (documentation nil 'type) "this")
+                    warning)
+  (assert (equal (documentation nil 'type) "this")))
+
+(with-test (:name :nil-non-type-documentation)
+  (dolist (doc-type '(function variable constant t))
+    (assert-signal (setf (documentation nil doc-type) "this")
+                   style-warning)
+    (assert (null (documentation nil doc-type)))))
 
 (with-test (:name (:endianness :in *features*))
   (assert

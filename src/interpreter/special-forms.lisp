@@ -1,7 +1,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -546,7 +546,10 @@
                        (new-body `(,op ,test ,branch))
                        (when fallthru
                          (new-body
-                          (if (atom fallthru) `(progn ,fallthru) fallthru)))
+                          (if (or (atom fallthru)
+                                  (quoted-form fallthru))
+                              `(progn ,fallthru)
+                              fallthru)))
                        t))))
             ;; Transform a WHEN or UNLESS if there is more than one subform
             ;; in the consequent, and the last subform is a control transfer.
@@ -562,8 +565,14 @@
                    (new-body
                     `(when (,(car item) ,(cadr item) ,@(butlast (cddr item)) t)
                        (go ,(car it))))))
-            (new-body item))) ; everything else
-      (let ((body (or (new-body) body)))
+            ;; A quoted list will interfere with (form . line-number) below
+            (unless (quoted-form item)
+              (new-body item)))) ; everything else
+      (let* ((body (or (new-body) body))
+             (n-lines (- (1+ (length body)) (length (tags)))))
+        (when (= n-lines 1)
+          ;; quoted forms were discarded and nothing is left to evaluate
+          (return-from parse-tagbody (return-constant nil)))
         ;; Next assign tags their indices. Interleaving this with the final
         ;; pass would need a fixup step for forward branches, so do this first.
         (let ((line-num 1))
@@ -573,7 +582,7 @@
                 (incf line-num))))
         ;; Collect the executable statements.
         (let ((line-num 1)
-              (lines (make-array (- (1+ (length body)) (length (tags))))))
+              (lines (make-array n-lines)))
           (setf (aref lines 0) (tags))
           (dolist (form body (handler #'eval-tagbody lines))
             (unless (atom form)
@@ -1065,8 +1074,9 @@
                         (forms (if (has-return-p `(progn ,@forms) env block)
                                    `((block ,block ,@forms))
                                    forms)))
-                   (%make-proto-fn `(,kind ,name) lambda-list decls forms
-                                   docstring)))))))
+                   (%make-proto-fn `(,kind ,name) lambda-list
+                                   (lambda-list-to-parts lambda-list t)
+                                   decls forms docstring)))))))
     (multiple-value-bind (forms decls) (parse-body body nil t)
       (make-local-fn-scope decls (map 'vector #'proto-functionize bindings)
                            forms env))))

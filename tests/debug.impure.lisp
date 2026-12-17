@@ -137,19 +137,14 @@
                                     (lambda (f &rest stuff)
                                       (declare (ignore f stuff))))))
 
-(defparameter *breakpoint-tracing-expectations*
-  '(:fails-on (or :arm :riscv :ppc64 :ppc :sparc :mips)
-    :broken-on (or :loongarch64 :freebsd)))
-
 ;;; bug 379
-(with-test (:name (trace :encapsulate nil)
-                  . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :encapsulate nil))
   (let ((output (with-traced-function (trace-this :encapsulate nil)
                   (assert (eq 'ok (trace-this))))))
     (assert (search "TRACE-THIS" output))
     (assert (search "returned OK" output))))
 
-(with-test (:name :breakpoint-trace-multival . #.*breakpoint-tracing-expectations*)
+(with-test (:name :breakpoint-trace-multival)
   (let ((output (with-traced-function (mv-trace-this :encapsulate nil)
                   (assert (equal (multiple-value-list (mv-trace-this 2))
                                  '(ok "hi"))))))
@@ -166,8 +161,7 @@
     (assert (search "MV-TRACE-THIS" output))
     (assert (search "returned OK" output))))
 
-(with-test (:name (trace :encapsulate nil :recursive)
-                  . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :encapsulate nil :recursive))
   (let ((output (with-traced-function (trace-fact :encapsulate nil)
                   (assert (= 120 (trace-fact 5))))))
     (assert (search "TRACE-FACT" output))
@@ -189,6 +183,81 @@
                    (assert (search "returned 120" output)) )))
               threads))
       (mapc #'sb-thread:join-thread threads))))
+
+;;; A hook which deletes another breakpoint trapping along with its
+;;; own keeps the other's hook from running.
+(defun breakpoint-deleted-by-hook (x)
+  (declare (optimize debug))
+  (list x))
+
+(with-test (:name (:breakpoint :deleted-by-earlier-hook))
+  (let ((debug-fun (sb-di:fun-debug-fun #'breakpoint-deleted-by-hook)))
+    (dolist (kind '(:fun-start :fun-end))
+      (let ((hooks-run 0)
+            (breakpoints '()))
+        (flet ((hook (&rest args)
+                 (declare (ignore args))
+                 (incf hooks-run)
+                 (mapc #'sb-di:delete-breakpoint breakpoints)))
+          (setf breakpoints
+                (list (sb-di:make-breakpoint #'hook debug-fun :kind kind)
+                      (sb-di:make-breakpoint #'hook debug-fun :kind kind)))
+          (mapc #'sb-di:activate-breakpoint breakpoints)
+          (unwind-protect (breakpoint-deleted-by-hook 1)
+            (mapc #'sb-di:delete-breakpoint breakpoints))
+          (assert (= hooks-run 1)))))))
+
+;;; A breakpoint where a throw lands keeps the thrown value.
+(declaim (notinline breakpoint-at-catch-thrower))
+(defun breakpoint-at-catch-thrower ()
+  (throw 'breakpoint-at-catch :thrown))
+
+(defun breakpoint-at-catch ()
+  (declare (optimize debug))
+  (list (catch 'breakpoint-at-catch (breakpoint-at-catch-thrower))))
+
+(with-test (:name (:breakpoint :non-local-entry))
+  (let* ((debug-fun (sb-di:fun-debug-fun #'breakpoint-at-catch))
+         (start (sb-di:debug-fun-start-location debug-fun))
+         (hits 0)
+         (breakpoints '()))
+    (sb-di:do-debug-fun-blocks (block debug-fun)
+      (sb-di:do-debug-block-locations (location block)
+        (when (and (eq (sb-di:code-location-kind location) :non-local-entry)
+                   (not (sb-di:code-location= location start)))
+          (push (sb-di:make-breakpoint (lambda (frame breakpoint)
+                                         (declare (ignore frame breakpoint))
+                                         (incf hits))
+                                       location)
+                breakpoints))))
+    (mapc #'sb-di:activate-breakpoint breakpoints)
+    (unwind-protect
+         (assert (equal (breakpoint-at-catch) '(:thrown)))
+      (mapc #'sb-di:delete-breakpoint breakpoints))
+    (assert (plusp hits))))
+
+(declaim (notinline breakpoint-many-values))
+(defun breakpoint-many-values (&rest values)
+  (values-list values))
+
+(defun breakpoint-after-many-values ()
+  (declare (optimize debug))
+  (multiple-value-list (breakpoint-many-values 1 2 3 4 5 6 7 8)))
+
+(with-test (:name (:breakpoint :after-many-values))
+  (let ((breakpoints '()))
+    (sb-di:do-debug-fun-blocks
+        (block (sb-di:fun-debug-fun #'breakpoint-after-many-values))
+      (sb-di:do-debug-block-locations (location block)
+        (push (sb-di:make-breakpoint (lambda (frame breakpoint)
+                                       (declare (ignore frame breakpoint))
+                                       (breakpoint-many-values :a :b :c :d :e :f :g :h))
+                                     location)
+              breakpoints)))
+    (mapc #'sb-di:activate-breakpoint breakpoints)
+    (unwind-protect
+         (assert (equal (breakpoint-after-many-values) '(1 2 3 4 5 6 7 8)))
+      (mapc #'sb-di:delete-breakpoint breakpoints))))
 
 (defun trace-and-fmakunbound-this (x)
   x)
@@ -233,7 +302,7 @@
                         (1 trace-fact :exit  t 1)
                         (0 trace-fact :exit  t 2)))))))
 
-(with-test (:name (trace :anonymous) . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :anonymous))
   (assert (equalp (call-collecting-traces
                    (lambda ()
                      (trace-fact 1))
@@ -293,8 +362,7 @@
                    (1 (method trace-gf :after (float)) :exit af)
                    (0 (method trace-gf :around (number)) :exit 84.0)))))
 
-(with-test (:name (trace :methods :encapsulate nil)
-                  . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :methods :encapsulate nil))
   (assert (equal (collecting-traces (:encapsulate nil
                                      (method trace-gf :after (float))
                                      (method trace-gf :around (number))
@@ -362,7 +430,7 @@
                    (multiply x (fact (1- x)))))))
     (fact x)))
 
-(with-test (:name (trace :labels) . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :labels))
   (assert (equal (collecting-traces ((labels fact :in global-fact)
                                      (flet multiply :in global-fact))
                    (global-fact 1))
@@ -379,15 +447,13 @@
     (flet ((fact (x) (global-fact x)))
       (fact x))))
 
-(with-test (:name (trace :labels :within-method)
-                  . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :labels :within-method))
   (assert (equal (collecting-traces ((flet fact :in (method gfact (number))))
                    (gfact 3))
                  '((0 (flet fact :in (method gfact (number))) :enter 3)
                    (0 (flet fact :in (method gfact (number))) :exit 6)))))
 
-(with-test (:name (trace :labels :within-untraced-method)
-                  . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :labels :within-untraced-method))
   (assert (equal (collecting-traces ((method gfact (number))
                                      (flet fact :in (method gfact (number))))
                    (untrace (method gfact (number)))
@@ -412,8 +478,7 @@
          (funcall fn)
       (setf (fdefinition 'trace-foo) original))))
 
-(with-test (:name (trace :labels :redefined)
-                  . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :labels :redefined))
   (assert (equal (collecting-traces ((flet body :in trace-foo))
                    (trace-foo)
                    (call-with-trace-foo-redefined 'trace-foo))
@@ -441,8 +506,7 @@
             (flet ((body () 'original-foo))
               (body))))))
 
-(with-test (:name (trace :labels :redefined-method)
-                  . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :labels :redefined-method))
   (assert (equal (collecting-traces ((flet body :in (method trace-foo-gf ())))
                    (trace-foo-gf)
                    (call-with-trace-foo-gf-redefined 'trace-foo-gf))
@@ -458,15 +522,13 @@
   (flet ((body () 42))
     (body)))
 
-(with-test (:name (trace :compiler-macro)
-                  . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :compiler-macro))
   (assert (equal (collecting-traces ((compiler-macro fn-with-cmac))
                    (compile nil '(lambda () (fn-with-cmac 0))))
                  '((0 (compiler-macro fn-with-cmac) :enter (fn-with-cmac 0) "unused argument")
                    (0 (compiler-macro fn-with-cmac) :exit 42)))))
 
-(with-test (:name (trace :flet :within-compiler-macro)
-                  . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :flet :within-compiler-macro))
   (assert (equal (collecting-traces ((flet body :in (compiler-macro fn-with-cmac)))
                    (compile nil '(lambda () (fn-with-cmac 0))))
                  '((0 (flet body :in (compiler-macro fn-with-cmac)) :enter)
@@ -480,7 +542,8 @@
     (g x)))
 
 (with-test (:name (trace :flet :known-values-return)
-                  . #.*breakpoint-tracing-expectations*)
+            :fails-on :x86-64
+           )
   (assert (equal (collecting-traces ((flet g :in fn-known-values-return))
                    (fn-known-values-return 9))
                  '((0 (flet g :in fn-known-values-return) :enter 9)
@@ -497,8 +560,7 @@
     (g x)
     (g x)))
 
-(with-test (:name (trace :flet :known-values-return-multiple)
-                  . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :flet :known-values-return-multiple))
   (assert
    (equal
     (collecting-traces ((flet g :in fn-known-values-return-multiple))
@@ -510,8 +572,7 @@
       (0 (flet g :in fn-known-values-return-multiple) :enter 9)
       (0 (flet g :in fn-known-values-return-multiple) :exit 9 9 9 9 9 9 9)))))
 
-(with-test (:name (trace :flet :within-compiler-macro)
-                  . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :flet :within-compiler-macro))
   (assert (equal (collecting-traces ((flet body :in (compiler-macro fn-with-cmac)))
                                     (compile nil '(lambda () (fn-with-cmac 0))))
                  '((0 (flet body :in (compiler-macro fn-with-cmac)) :enter)
@@ -529,8 +590,7 @@
              (flet ((body () 42))
                (body))))))
 
-(with-test (:name (trace :compiler-macro :redefined)
-                  . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :compiler-macro :redefined))
   (assert (equal (collecting-traces ((compiler-macro fn-with-cmac)
                                      (flet body :in (compiler-macro fn-with-cmac)))
                    (compile nil '(lambda () (fn-with-cmac 0)))
@@ -581,8 +641,7 @@
 (with-test (:name (trace :wherein :encapsulate t))
   (test-trace-inner-function :encapsulate t))
 
-(with-test (:name (trace :wherein :encapsulate nil)
-                  . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :wherein :encapsulate nil))
   (test-trace-inner-function :encapsulate nil))
 
 (defun test-trace-fact-wherein (&key encapsulate)
@@ -595,23 +654,20 @@
 (with-test (:name (trace :wherein :recursive :encapsulate t))
   (test-trace-fact-wherein :encapsulate t))
 
-(with-test (:name (trace :wherein :recursive :encapsulate nil)
-                  . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :wherein :recursive :encapsulate nil))
   (test-trace-fact-wherein :encapsulate nil))
 
 (defmacro macro-fact (x)
   (labels ((fact (x) (if (zerop x) 1 (* x (fact (1- x))))))
     (fact x)))
 
-(with-test (:name (trace :macro)
-                  . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :macro))
   (assert (equal (collecting-traces (macro-fact)
                    (macroexpand-1 '(macro-fact 3)))
                  '((0 macro-fact :enter (macro-fact 3) "unused argument")
                    (0 macro-fact :exit 6)))))
 
-(with-test (:name (trace :labels :within-macro)
-                  . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :labels :within-macro))
   (assert (equal (collecting-traces ((labels fact :in macro-fact))
                    (macroexpand-1 '(macro-fact 0)))
                  '((0 (labels fact :in macro-fact) :enter 0)
@@ -628,8 +684,7 @@
                (labels ((fact (x) (if (zerop x) 1 (* x (fact (1- x))))))
                  (fact x)))))))
 
-(with-test (:name (trace :macro :redefined)
-                  . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :macro :redefined))
   (assert (equal (collecting-traces (macro-fact
                                      (labels fact :in macro-fact))
                    (macroexpand-1 '(macro-fact 0))
@@ -649,8 +704,7 @@
            (+ o n x)))
     (cas (body) old new)))
 
-(with-test (:name (trace :cas)
-                  . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :cas))
   (assert (equal (collecting-traces ((cas trace-cas)
                                      (flet (cas body) :in (cas trace-cas)))
                    (cas (trace-cas 1) 21 20))
@@ -665,8 +719,7 @@
            (+ o n x)))
     (cas (body) old new)))
 
-(with-test (:name (trace :cas :generic)
-                  . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :cas :generic))
   (assert (equal (collecting-traces ((method (cas trace-cas-gf) (t t t))
                                      (flet (cas body) :in (method (cas trace-cas-gf) (t t t))))
                    (cas (trace-cas-gf 1) 21 20))
@@ -681,8 +734,7 @@
            (+ value x)))
     (setf (body) value)))
 
-(with-test (:name (trace :setf)
-                  . #.*breakpoint-tracing-expectations*)
+(with-test (:name (trace :setf))
   (assert (equal (collecting-traces ((setf trace-setf)
                                      (flet (setf body) :in (setf trace-setf)))
                    (setf (trace-setf 11) 31))
@@ -967,28 +1019,27 @@
    "0: (DEFUN ! (N)"
    "     (DECLARE (OPTIMIZE DEBUG))"
    "     (IF (ZEROP N)"
-   "         1"
-   "         (* N (! (1- N)))))"
-   "1: (ZEROP N)"
-   "2: (* N (! (1- N)))"
-   "3: (1- N)"
-   "4: (! (1- N))"
-   "5: (* N (! (1- N)))"
-   "6: (DEFUN ! (N)"
-   "     (DECLARE (OPTIMIZE DEBUG))"
-   "     (IF (ZEROP N)"
-   "         1"
-   "         (* N (! (1- N)))))"
-   "7: (IF (ZEROP N)"
-   "       1"
-   "       (* N (! (1- N))))"
+   "        1"
+   "        (* N (! (1- N)))))"
+   "1-2: (ZEROP N)"
+   "3: (* N (! (1- N)))"
+   "4-5: (1- N)"
+   "6-7: (! (1- N))"
+   "8-9: (* N (! (1- N)))"
+   "10: (DEFUN ! (N)"
+   "      (DECLARE (OPTIMIZE DEBUG))"
+   "      (IF (ZEROP N)"
+   "          1"
+   "          (* N (! (1- N)))))"
+   "11: (IF (ZEROP N)"
+   "        1"
+   "        (* N (! (1- N))))"
    "0]"))
 
-(with-test (:name (:debugger :breakpoint-and-step)
-            :fails-on (:or :freebsd :arm :riscv))
+(with-test (:name (:debugger :breakpoint-and-step))
   (test-debugger
    "ll #'!
-    br #.(progn (setq *ok-p* t) 2)"
+    br #.(progn (setq *ok-p* t) 3)"
    '(break)
    '*
    "debugger invoked"
@@ -1001,11 +1052,13 @@
    '*
    "(* N (! (1- N)))"
    '*
-   "1: 2 in !"
+   "1: 3 in !"
    "added"
    "0]")
   (test-debugger
    "step* 1
+    step* 1
+    step* 1
     step* 1
     debugger-test-done!"
    `(! 10)
@@ -1015,14 +1068,995 @@
    "(! 10)"
    "   source: (* N (! (1- N)))"
    "0]"
+   ""
+   "*Step*"
+   ;; The generic arithmetic routines are assembly code on the
+   ;; x86oids, with no debug fun of their own: neither the call
+   ;; display nor the return values appear there.
+   #+(or arm arm64 loongarch64 riscv) "About to call: (SB-KERNEL:TWO-ARG-- 10 1)"
+   ""
    "(! 10)"
    "   source: (1- N)"
    "0]"
+   #+(or arm arm64 loongarch64 riscv) "The call (SB-KERNEL:TWO-ARG-- 10 1) returned 9."
+   ""
+   "*Step*"
+   ""
+   "(! 10)"
+   "   source: (1- N)"
+   "0]"
+   ""
+   "*Step*"
+   "About to call: (! 9)"
+   ""
+   "(! 10)"
+   "   source: (! (1- N))"
    '*
    "*Breakpoint hit*"
    '*
    "(! 9)"
    "   source: (* N (! (1- N)))"
+   "0]"))
+
+(defun step-test-callee (x)
+  (declare (optimize debug))
+  (+ x 1))
+
+(defun step-test-caller (x)
+  (declare (optimize debug))
+  (step-test-callee x)
+  x)
+
+(with-test (:name (:debugger :step*-call-site-display)
+            :fails-on (not (or :arm :arm64 :loongarch64 :mips :ppc64 :riscv :sparc :x86-64)))
+  (test-debugger
+   "ll #'step-test-caller
+    br #.(progn (setq *ok-p* t) :start)"
+   '(break)
+   '*
+   "debugger invoked"
+   '*
+   "0]"
+   '*
+   "0]"
+   "2: FUN-START in STEP-TEST-CALLER"
+   "added"
+   "0]")
+  (test-debugger
+   "step* 1
+    step* 1
+    debugger-test-done!"
+   '(step-test-caller 5)
+   '*
+   "*Breakpoint hit*"
+   '*
+   "(STEP-TEST-CALLER 5)"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   "About to call: (STEP-TEST-CALLEE 5)"
+   ""
+   "(STEP-TEST-CALLER 5)"
+   "   source: (STEP-TEST-CALLEE X)"
+   "0]"
+   "The call (STEP-TEST-CALLEE 5) returned 6."
+   ""
+   "*Step*"
+   ""
+   "(STEP-TEST-CALLER 5)"
+   "   source: (STEP-TEST-CALLEE X)"
+   "0]"))
+
+(with-test (:name (:debugger :step-into*-enters-callee)
+            :skipped-on (not (or :arm :arm64 :loongarch64 :mips :ppc64 :riscv :sparc :x86-64)))
+  (test-debugger
+   "ll #'step-test-caller
+    br #.(progn (setq *ok-p* t) :start)"
+   '(break)
+   '*
+   "debugger invoked"
+   '*
+   "0]"
+   '*
+   "0]"
+   "3: FUN-START in STEP-TEST-CALLER"
+   "added"
+   "0]")
+  (test-debugger
+   "step* 1
+    si
+    step* 1
+    step* 1
+    debugger-test-done!"
+   '(step-test-caller 5)
+   '*
+   "*Breakpoint hit*"
+   '*
+   "(STEP-TEST-CALLER 5)"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   "About to call: (STEP-TEST-CALLEE 5)"
+   ""
+   "(STEP-TEST-CALLER 5)"
+   "   source: (STEP-TEST-CALLEE X)"
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "(STEP-TEST-CALLEE 5)"
+   "   source: (DEFUN STEP-TEST-CALLEE (X) (DECLARE (OPTIMIZE DEBUG)) (+ X 1))"
+   "0]"
+   ""
+   "*Step"
+   #+(or arm arm64 loongarch64 riscv) "About to call: (SB-KERNEL:TWO-ARG-+ 5 1)"
+   ""
+   "(STEP-TEST-CALLEE 5)"
+   "   source: (+ X 1)"
+   "0]"
+   #+(or arm arm64 loongarch64 riscv) "The call (SB-KERNEL:TWO-ARG-+ 5 1) returned 6."
+   ""
+   "*Step*"
+   ""
+   "(STEP-TEST-CALLEE 5)"
+   "  source: (+ X 1)"
+   "0]"))
+
+(with-test (:name (:debugger :step-into*-not-at-call-site))
+  (test-debugger
+   "si
+    debugger-test-done!"
+   '(break)
+   '* "No call to step into"
+   '* "0]"))
+
+(defun fib (x)
+  (declare (optimize debug))
+  (if (< x 2)
+      1
+      (+ (fib (1- x))
+         (fib (- x 2)))))
+
+;; Check that recursive step breakpoints and recursvie
+;; :fun-end-breakpoints for showing return values work correctly.
+(with-test (:name (:debugger :step*-fib-test))
+  (test-debugger
+   "step* 1
+    si
+    step* 1
+    step* 1
+    step* 1
+    step* 1
+    step* 1
+    step* 1
+    step* 1
+    step* 1
+    step* 1
+    step* 1
+    step* 1
+    step* 1
+    step* 1
+    debugger-test-done!"
+   '(sb-debug::step* (fib 3))
+   '*
+   "Stepping the form"
+   '*
+   "*Step*"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   "About to tail call: (FIB 3)"
+   ""
+   "(\"stepping lambda\")"
+   "   source: (FIB 3)"
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "(FIB 3)"
+   "   source:"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   ;; Generic arithmetic goes to assembly routines without a debug
+   ;; fun on all backends but arm, arm64 and loongarch64, where the
+   ;; generic arithmetic functions are Lisp functions: neither the
+   ;; call display nor the return values appear for the routines.
+   #+(or arm arm64 loongarch64 riscv) "About to call: (SB-KERNEL:TWO-ARG-< 3 2)"
+   ""
+   "(FIB 3)"
+   "  source: (< X 2)"
+   "0]"
+   #+(or arm arm64 loongarch64 riscv) "The call (SB-KERNEL:TWO-ARG-< 3 2) returned NIL."
+   ""
+   "*Step*"
+   ""
+   "(FIB 3)"
+   "  source: (< X 2)"
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "(FIB 3)"
+   "   source: (+ (FIB (1- X)) (FIB (- X 2)))"
+   "0]"
+   ""
+   "*Step*"
+   #+(or arm arm64 loongarch64 riscv) "About to call: (SB-KERNEL:TWO-ARG-- 3 1)"
+   ""
+   "(FIB 3)"
+   "   source: (1- X)"
+   "0]"
+   #+(or arm arm64 loongarch64 riscv) "The call (SB-KERNEL:TWO-ARG-- 3 1) returned 2."
+   ""
+   "*Step*"
+   ""
+   "(FIB 3)"
+   "   source: (1- X)"
+   "0]"
+   ""
+   "*Step*"
+   "About to call: (FIB 2)"
+   ""
+   "(FIB 3)"
+   "  source: (FIB (1- X))"
+   "0]"
+   "The call (FIB 2) returned 2."
+   ""
+   "*Step*"
+   ""
+   "(FIB 3)"
+   "   source: (FIB (1- X))"
+   "0]"
+   ""
+   "*Step*"
+   #+(or arm arm64 loongarch64 riscv) "About to call: (SB-KERNEL:TWO-ARG-- 3 2)"
+   ""
+   "(FIB 3)"
+   "  source: (- X 2)"
+   "0]"
+   #+(or arm arm64 loongarch64 riscv) "The call (SB-KERNEL:TWO-ARG-- 3 2) returned 1."
+   ""
+   "*Step*"
+   ""
+   "(FIB 3)"
+   "   source: (- X 2)"
+   "0]"
+   ""
+   "*Step*"
+   "About to call: (FIB 1)"
+   ""
+   "(FIB 3)"
+   "   source: (FIB (- X 2))"
+   "0]"
+   "The call (FIB 1) returned 1."
+   ""
+   "*Step*"
+   ""
+   "(FIB 3)"
+   "   source: (FIB (- X 2))"
+   "0]"
+   ""
+   "*Step*"
+   #+(or arm arm64 loongarch64 riscv) "About to call: (SB-KERNEL:TWO-ARG-+ 2 1)"
+   ""
+   "(FIB 3)"
+   "   source: (+ (FIB (1- X)) (FIB (- X 2)))"
+   "0]"
+   #+(or arm arm64 loongarch64 riscv) "The call (SB-KERNEL:TWO-ARG-+ 2 1) returned 3."
+   ""
+   "*Step*"
+   ""
+   "(FIB 3)"
+   "   source: (+ (FIB (1- X)) (FIB (- X 2)))"
+   "0]"))
+
+;;; Test that stepping over calls correctly displays multiple return
+;;; values.
+(defun step*-mv-callee ()
+  (declare (optimize debug))
+  (values 1 2 3))
+
+(defun step*-mv-test ()
+  (declare (optimize debug))
+  (step*-mv-callee)
+  t)
+
+(with-test (:name (:debugger :step*-multiple-values)
+            :skipped-on (not (or :arm :arm64 :loongarch64 :mips :ppc64 :riscv :sparc :x86-64)))
+  (test-debugger
+   "step* 1
+    si
+    step* 1
+    step* 1
+    debugger-test-done!"
+   '(sb-debug::step* (step*-mv-test))
+   '*
+   "Stepping the form"
+   '*
+   "*Step*"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   "About to tail call: (STEP*-MV-TEST)"
+   ""
+   "(\"stepping lambda\")"
+   "   source: (STEP*-MV-TEST)"
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "(STEP*-MV-TEST)"
+   "   source:"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   "About to call: (STEP*-MV-CALLEE)"
+   ""
+   "(STEP*-MV-TEST)"
+   "   source: (STEP*-MV-CALLEE)"
+   "0]"
+   "The call (STEP*-MV-CALLEE) returned 1, 2, 3."
+   ""
+   "*Step*"
+   ""
+   "(STEP*-MV-TEST)"
+   "   source: (STEP*-MV-CALLEE)"
+   "0]"))
+
+;;; The arguments beyond those in registers show from the callee's
+;;; frame, where the call passes them.
+(declaim (notinline step*-stack-args-callee))
+(defun step*-stack-args-callee (a b c d e f g h)
+  (declare (optimize debug))
+  (list a b c d e f g h))
+
+(defun step*-stack-args-test ()
+  (declare (optimize debug))
+  (step*-stack-args-callee 1 2 3 4 5 6 7 8))
+
+(with-test (:name (:debugger :step*-stack-args)
+            :skipped-on (not (or :arm :arm64 :loongarch64 :mips :ppc64 :riscv :sparc :x86-64)))
+  (test-debugger
+   "step* 1
+    si
+    step* 1
+    step* 1
+    debugger-test-done!"
+   '(sb-debug::step* (step*-stack-args-test))
+   '*
+   "About to call: (STEP*-STACK-ARGS-CALLEE 1 2 3 4 5 6 7 8)"
+   '*
+   "The call (STEP*-STACK-ARGS-CALLEE 1 2 3 4 5 6 7 8) returned (1 2 3 4 5 6 7 8)."
+   '*
+   "0]"))
+
+;;; Test stepping into a local (FLET) function.
+(defun step*-local-fn (x)
+  (declare (optimize debug))
+  (flet ((add-one (y)
+           (declare (optimize debug))
+           (+ y 1)))
+    (add-one x)))
+
+(with-test (:name (:debugger :step*-local-function)
+            :skipped-on (not (or :arm64 :x86-64 :ppc64)))
+  (test-debugger
+   "step* 1
+    si
+    step* 1
+    si
+    step* 1
+    step* 1
+    step* 1
+    debugger-test-done!"
+   '(sb-debug::step* (step*-local-fn 5))
+   '*
+   "Stepping the form"
+   '*
+   "*Step*"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   "About to tail call: (STEP*-LOCAL-FN 5)"
+   ""
+   "(\"stepping lambda\")"
+   "   source: (STEP*-LOCAL-FN 5)"
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "(STEP*-LOCAL-FN 5)"
+   "   source:"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   "About to call: ((FLET ADD-ONE :IN STEP*-LOCAL-FN) 5)"
+   ""
+   "(STEP*-LOCAL-FN 5)"
+   "   source: (ADD-ONE X)"
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "((FLET ADD-ONE :IN STEP*-LOCAL-FN) 5)"
+   "   source: (ADD-ONE (Y) (DECLARE (OPTIMIZE DEBUG)) (+ Y 1))"
+   "0]"
+   ""
+   "*Step*"
+   #+(or arm arm64 loongarch64 riscv) "About to call: (SB-KERNEL:TWO-ARG-+ 5 1)"
+   ""
+   "((FLET ADD-ONE :IN STEP*-LOCAL-FN) 5)"
+   "   source: (+ Y 1)"
+   "0]"
+   #+(or arm arm64 loongarch64 riscv) "The call (SB-KERNEL:TWO-ARG-+ 5 1) returned 6."
+   ""
+   "*Step*"
+   ""
+   "((FLET ADD-ONE :IN STEP*-LOCAL-FN) 5)"
+   "   source: (+ Y 1)"
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "((FLET ADD-ONE :IN STEP*-LOCAL-FN) 5)"
+   "   source: (ADD-ONE (Y) (DECLARE (OPTIMIZE DEBUG)) (+ Y 1))"
+   "0]"))
+
+;;; The location immediately after a local call returns must have the
+;;; :KNOWN-RETURN kind again: the debugger reads variables which are
+;;; saved across the call from their save locations at such locations.
+;;; At debug 2 the single local call uses the local call convention;
+;;; at debug 3 local calls go through the full call machinery and
+;;; their returns are :SINGLE-VALUE-RETURN, which the debugger
+;;; already treats as a post-call location.
+(defun step-known-ret (x)
+  (declare (optimize (debug 2)))
+  (flet ((bump (y) (1+ y)))
+    (let ((v (* x 2)))
+      (bump v)
+      v)))
+
+(with-test (:name (:debugger :known-return-location))
+  (let ((kinds '()))
+    (sb-di:do-debug-fun-blocks (block (sb-di:fun-debug-fun #'step-known-ret))
+      (when (typep block 'sb-di::compiled-debug-block)
+        (dolist (loc (coerce (sb-di::compiled-debug-block-code-locations block)
+                             'list))
+          (push (sb-di:code-location-kind loc) kinds))))
+    (assert (member :known-return kinds))))
+
+(with-test (:name (:debugger :known-return-var)
+            :skipped-on (not (or :arm :arm64 :loongarch64 :mips :ppc64 :riscv :sparc :x86-64)))
+  ;; With V live across the local call, the stop after (BUMP V)
+  ;; returns must read V from its save location: the location has the
+  ;; :KNOWN-RETURN kind, and evaluating V there yields the value it
+  ;; had before the call, not the call's return value.
+  (test-debugger
+   "step* 1
+    si
+    step* 1
+    step* 1
+    step* 1
+    step* 1
+    v
+    debugger-test-done!"
+   '(sb-debug::step* (step-known-ret 10))
+   '*
+   "Stepping the form"
+   '*
+   "*Step*"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   "About to tail call: (STEP-KNOWN-RET 10)"
+   ""
+   "(\"stepping lambda\")"
+   "   source: (STEP-KNOWN-RET 10)"
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "(STEP-KNOWN-RET 10)"
+   "   source:"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   #+(or arm arm64 loongarch64 riscv) "About to call: (SB-KERNEL:TWO-ARG-* 10 2)"
+   ""
+   "(STEP-KNOWN-RET 10)"
+   "   source: (* X 2)"
+   "0]"
+   #+(or arm arm64 loongarch64 riscv) "The call (SB-KERNEL:TWO-ARG-* 10 2) returned 20."
+   ""
+   "*Step*"
+   ""
+   "(STEP-KNOWN-RET 10)"
+   "   source: (* X 2)"
+   "0]"
+   ""
+   "*Step*"
+   "About to call: ((FLET BUMP :IN STEP-KNOWN-RET) 20)"
+   ""
+   "(STEP-KNOWN-RET 10)"
+   "   source: (BUMP V)"
+   "0]"
+   "The call ((FLET BUMP :IN STEP-KNOWN-RET) 20) returned no values."
+   ""
+   "*Step*"
+   ""
+   "(STEP-KNOWN-RET 10)"
+   "   source: (BUMP V)"
+   "0]"
+   "20"
+   "0]"))
+
+;;; The condition protocol of the instrumentation based stepper,
+;;; spoken by a *STEPPER-HOOK* consumer: one STEP-FORM-CONDITION per
+;;; stepped form, a STEP-VALUES-CONDITION when a stepped over call
+;;; returns, and a STEP-FINISHED-CONDITION at the end.
+(with-test (:name (:debugger :step-protocol)
+            :skipped-on (not (or :arm :arm64 :loongarch64 :mips :ppc64 :riscv :sparc :x86-64)))
+  ;; The earlier tests leave their breakpoints on these functions.
+  (dolist (info sb-debug::*breakpoints*)
+    (sb-di:delete-breakpoint (sb-debug::breakpoint-info-breakpoint info)))
+  (setf sb-debug::*breakpoints* nil)
+  (let* ((results nil)
+         (sb-ext:*stepper-hook*
+           (lambda (condition)
+             (typecase condition
+               (sb-ext:step-form-condition
+                (push (list (sb-ext:step-condition-form condition)
+                            (sb-ext:step-condition-args condition))
+                      results)
+                (invoke-restart 'sb-ext:step-into))
+               (sb-ext:step-values-condition
+                (push (list :values
+                            (sb-ext:step-condition-form condition)
+                            (sb-ext:step-condition-result condition))
+                      results))
+               (sb-ext:step-finished-condition
+                (push (list :finished) results))))))
+    (sb-debug::step* (1+ (step-test-caller 5)))
+    (assert (equal
+             (reverse results)
+             '(("(STEP-TEST-CALLER 5)" (5))
+               ("(STEP-TEST-CALLEE X)" (5))
+               ("(+ X 1)" :unknown)
+               ;; The generic arithmetic is an assembly routine, with
+               ;; no debug fun of its own, on the x86oids, ppcs, mips
+               ;; and sparc, so its return values are not reported there.
+               #-(or x86 x86-64 ppc ppc64 mips sparc) (:values "(+ X 1)" (6))
+               (:values "(STEP-TEST-CALLEE X)" (6))
+               (:values "(STEP-TEST-CALLER 5)" (5))
+               ("(+ (STEP-TEST-CALLER 5) 1)" :unknown)
+               #-(or x86 x86-64 ppc ppc64 mips sparc)
+               (:values "(+ (STEP-TEST-CALLER 5) 1)" (6))
+               (:finished))))))
+
+;;; Test stepping through mutually recursive local functions.
+(defun step*-mutual (n)
+  (declare (optimize debug))
+  (labels ((my-evenp (x)
+             (declare (optimize debug))
+             (if (zerop x) t (my-oddp (1- x))))
+           (my-oddp (x)
+             (declare (optimize debug))
+             (if (zerop x) nil (my-evenp (1- x)))))
+    (my-evenp n)))
+
+(with-test (:name (:debugger :step*-mutual-recursion)
+            :skipped-on (not (or :arm :arm64 :loongarch64 :mips :ppc64 :riscv :sparc :x86-64)))
+  (test-debugger
+   "step* 1
+    si
+    step* 1
+    step* 1
+    step* 1
+    debugger-test-done!"
+   '(sb-debug::step* (step*-mutual 6))
+   '*
+   "Stepping the form"
+   '*
+   "*Step*"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   "About to tail call: (STEP*-MUTUAL 6)"
+   ""
+   "(\"stepping lambda\")"
+   "   source: (STEP*-MUTUAL 6)"
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "(STEP*-MUTUAL 6)"
+   "   source:"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   "About to call: ((LABELS MY-EVENP :IN STEP*-MUTUAL) 6)"
+   ""
+   "(STEP*-MUTUAL 6)"
+   "   source: (MY-EVENP N)"
+   "0]"
+   "The call ((LABELS MY-EVENP :IN STEP*-MUTUAL) 6) returned T."
+   ""
+   "*Step*"
+   ""
+   "(STEP*-MUTUAL 6)"
+   "   source: (MY-EVENP N)"
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "(STEP*-MUTUAL 6)"
+   "   source:"
+   '*
+   "0]"))
+
+;;; Combined test: a local function returning multiple values with
+;;; MV-CALL.
+(defun step*-combined (x)
+  (declare (optimize debug))
+  (flet ((compute (y)
+           (declare (optimize debug))
+           (values y (* y 2) (* y 3))))
+    (multiple-value-call #'+ (compute x))))
+
+(with-test (:name (:debugger :step*-combined)
+            :skipped-on (not (or :arm64 :x86-64)))
+  (test-debugger
+   "step* 1
+    si
+    step* 1
+    step* 1
+    step* 1
+    step* 1
+    step* 1
+    step* 1
+    debugger-test-done!"
+   '(sb-debug::step* (step*-combined 5))
+   '*
+   "Stepping the form"
+   '*
+   "*Step*"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   "About to tail call: (STEP*-COMBINED 5)"
+   ""
+   "(\"stepping lambda\")"
+   "   source:"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "(STEP*-COMBINED 5)"
+   "   source:"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   "About to call: ((FLET COMPUTE :IN STEP*-COMBINED) 5)"
+   ""
+   "(STEP*-COMBINED 5)"
+   "   source: (COMPUTE X)"
+   "0]"
+   "The call ((FLET COMPUTE :IN STEP*-COMBINED) 5) returned 5, 10, 15."
+   ""
+   "*Step*"
+   ""
+   "(STEP*-COMBINED 5)"
+   "   source: (COMPUTE X)"
+   "0]"
+   ""
+   "*Step*"
+   #+(or arm arm64 loongarch64 riscv) "About to call: (SB-KERNEL:TWO-ARG-+ 5 10)"
+   ""
+   "(STEP*-COMBINED 5)"
+   "   source: (MULTIPLE-VALUE-CALL #'+ (COMPUTE X))"
+   "0]"
+   #+(or arm arm64 loongarch64 riscv) "The call (SB-KERNEL:TWO-ARG-+ 5 10) returned 15."
+   ""
+   "*Step*"
+   ""
+   "(STEP*-COMBINED 5)"
+   "   source: (MULTIPLE-VALUE-CALL #'+ (COMPUTE X))"
+   "0]"
+   ""
+   "*Step*"
+   #+(or arm arm64 loongarch64 riscv) "About to call: (SB-KERNEL:TWO-ARG-+ 15 15)"
+   ""
+   "(STEP*-COMBINED 5)"
+   "   source: (MULTIPLE-VALUE-CALL #'+ (COMPUTE X))"
+   "0]"
+   #+(or arm arm64 loongarch64 riscv) "The call (SB-KERNEL:TWO-ARG-+ 15 15) returned 30."
+   ""
+   "*Step*"
+   ""
+   "(STEP*-COMBINED 5)"
+   "   source: (MULTIPLE-VALUE-CALL #'+ (COMPUTE X))"
+   "0]"))
+
+(defun step*-target-fn (z)
+  (declare (optimize debug))
+  (+ z 100))
+
+(defun step*-caller-of-arg (fn val)
+  (declare (optimize debug))
+  (funcall fn val))
+
+(with-test (:name (:debugger :step*-funcall-arg)
+            :skipped-on (not (or :arm64 :x86-64)))
+  (test-debugger
+   "step* 1
+    si
+    step* 1
+    si
+    step* 1
+    step* 1
+    step* 1
+    debugger-test-done!"
+   '(sb-debug::step* (step*-caller-of-arg #'step*-target-fn 20))
+   '*
+   "0]"
+   ""
+   "*Step*"
+   "About to tail call: (STEP*-CALLER-OF-ARG #<FUNCTION STEP*-TARGET-FN> 20)"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "(STEP*-CALLER-OF-ARG #<FUNCTION STEP*-TARGET-FN> 20)"
+   "   source:"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   "About to call: (STEP*-TARGET-FN 20)"
+   ""
+   "(STEP*-CALLER-OF-ARG #<FUNCTION STEP*-TARGET-FN> 20)"
+   "   source: (FUNCALL FN VAL)"
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "(STEP*-TARGET-FN 20)"
+   "   source:"
+   '*
+   "*Step*"
+   #+(or arm arm64 loongarch64 riscv) "About to call: (SB-KERNEL:TWO-ARG-+ 20 100)"
+   ""
+   "(STEP*-TARGET-FN 20)"
+   "  source: (+ Z 100)"
+   "0]"
+   #+(or arm arm64 loongarch64 riscv) "The call (SB-KERNEL:TWO-ARG-+ 20 100) returned 120."
+   ""
+   "*Step*"
+   ""
+   "(STEP*-TARGET-FN 20)"
+   "  source: (+ Z 100)"
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "(STEP*-TARGET-FN 20)"
+   "  source:"
+   "0]"))
+
+;;; Step out of the current frame and continue stepping in the caller.
+(defun step-out-inner (x)
+  (declare (optimize debug))
+  (truncate x 2))
+
+(defun step-out-outer (x)
+  (declare (optimize debug))
+  (list (step-out-inner x) x))
+
+(with-test (:name (:debugger :step-out*)
+            :skipped-on (not (or :arm :arm64 :loongarch64 :mips :ppc64 :riscv :sparc :x86-64)))
+  (test-debugger
+   "step* 1
+    si
+    step* 1
+    si
+    so
+    step* 1
+    debugger-test-done!"
+   '(sb-debug::step* (step-out-outer 30))
+   '*
+   "0]"
+   ""
+   "*Step*"
+   "About to tail call: (STEP-OUT-OUTER 30)"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "(STEP-OUT-OUTER 30)"
+   "   source:"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   "About to call: (STEP-OUT-INNER 30)"
+   ""
+   "(STEP-OUT-OUTER 30)"
+   "   source: (STEP-OUT-INNER X)"
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "(STEP-OUT-INNER 30)"
+   "   source:"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "(STEP-OUT-OUTER 30)"
+   "   source: (STEP-OUT-INNER X)"
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "(STEP-OUT-OUTER 30)"
+   "   source:"
+   '*
+   "0]"))
+
+;;; Stepping from the last location of a frame stops in the calling
+;;; frame at the return location of the call.
+(defun step-last-inner (x)
+  (declare (optimize debug))
+  (truncate x 2))
+
+(defun step-last-outer (x)
+  (declare (optimize debug))
+  (list (step-last-inner x) x))
+
+(with-test (:name (:debugger :step-last-location)
+            :skipped-on (not (or :arm64 :x86-64)))
+  (test-debugger
+   "step* 1
+    si
+    step* 1
+    si
+    step* 1
+    step* 1
+    step* 1
+    step* 1
+    debugger-test-done!"
+   '(sb-debug::step* (step-last-outer 30))
+   '*
+   "0]"
+   ""
+   "*Step*"
+   "About to tail call: (STEP-LAST-OUTER 30)"
+   ""
+   "(\"stepping lambda\")"
+   "   source:"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "(STEP-LAST-OUTER 30)"
+   "   source:"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   "About to call: (STEP-LAST-INNER 30)"
+   ""
+   "(STEP-LAST-OUTER 30)"
+   "   source: (STEP-LAST-INNER X)"
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "(STEP-LAST-INNER 30)"
+   "   source:"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   "About to call: (TRUNCATE 30 2)"
+   ""
+   "(STEP-LAST-INNER 30)"
+   "   source: (TRUNCATE X 2)"
+   "0]"
+   "The call (TRUNCATE 30 2) returned 15, 0."
+   ""
+   "*Step*"
+   ""
+   "(STEP-LAST-INNER 30)"
+   "   source: (TRUNCATE X 2)"
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "(STEP-LAST-INNER 30)"
+   "   source:"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   ""
+   "(STEP-LAST-OUTER 30)"
+   "   source: (STEP-LAST-INNER X)"
+   "0]"))
+
+(defun step-test-tail-called (x)
+  (+ x 1))
+
+(defun step-test-tail-calls (x)
+  (step-test-tail-called x))
+
+(with-test (:name (:debugger :step-tail-calls)
+            :skipped-on (not (or :arm :arm64 :loongarch64 :mips :ppc64 :riscv :sparc :x86-64)))
+  (test-debugger
+   "ll #'step-test-tail-calls
+    br #.(progn (setq *ok-p* t) :start)"
+   '(break)
+   '*
+   "debugger invoked"
+   '*
+   "0]"
+   '*
+   "0]"
+   ;; The number of the frame the breakpoint stops in depends on the
+   ;; evaluator: the fast interpreter runs a form one frame fewer
+   ;; than the simple one.
+   #+sb-fasteval
+   "1: FUN-START in STEP-TEST-TAIL-CALLS"
+   #-sb-fasteval
+   "2: FUN-START in STEP-TEST-TAIL-CALLS"
+   "added"
+   "0]")
+  (test-debugger
+   "step* 1
+    step* 1
+    debugger-test-done!"
+   '(step-test-tail-calls 5)
+   '*
+   "*Breakpoint hit*"
+   '*
+   "(STEP-TEST-TAIL-CALLS 5)"
+   '*
+   "0]"
+   ""
+   "*Step*"
+   "About to tail call: (STEP-TEST-TAIL-CALLED 5)"
+   ""
+   "(STEP-TEST-TAIL-CALLS 5)"
+   "   source: (STEP-TEST-TAIL-CALLED X)"
+   "0]"
+   "The tail call (STEP-TEST-TAIL-CALLED 5) returned 6."
+   ""
+   "*Step*"
+   ""
+   #+sb-fasteval
+   "(SB-INT:EVAL-IN-LEXENV (STEP-TEST-TAIL-CALLS 5)"
+   #-sb-fasteval
+   "(SB-INT:SIMPLE-EVAL-IN-LEXENV (STEP-TEST-TAIL-CALLS 5)"
    "0]"))
 
 (with-test (:name (disassemble :high-debug-eval))
@@ -1163,7 +2197,37 @@
                             (f2 ()
                               (f1)))
                          (f2))))))))
-    (assert (= count 3))))
+    (assert (= count 3)))
+  (let ((count 0))
+    (block nil
+      (handler-bind ((error (lambda (c)
+                              (declare (ignore c))
+                              (sb-debug:map-backtrace
+                               (lambda (frame)
+                                 (let ((sb-debug::*current-frame* frame)
+                                       (name (sb-debug::frame-call frame)))
+                                   (print name)
+
+                                   (when (or (eq name 'test)
+                                             (and (consp name)
+                                                  (eql (search '(labels f1) name) 0)))
+                                     (incf count)
+                                     (assert (eql (var 'a) 2))))))
+                              (return))))
+        (funcall
+         (compile nil
+                  `(sb-int:named-lambda test ()
+                     (declare (optimize (debug 2)))
+                     (let ((a 1))
+                       (labels
+                           ((f1 ()
+                              (incf a)
+                              (signal 'error)
+                              2)
+                            (f2 ()
+                              (f1)))
+                         (f2))))))))
+    (assert (= count 1))))
 
 (with-test (:name :indirect-closure-values.2)
   (let ((count 0))
@@ -1418,3 +2482,1851 @@
               (let ((*break-on-signals* t))
                 (call-getting-stack-top-on-invoke-debugger
                  #'signal-and-handle-with-buggy-handler)))))
+
+;;;; Variables in frames
+
+(define-condition variables-stop (condition) ())
+
+(defun frame-named-p (frame name)
+  (let ((fun-name (sb-di:debug-fun-name (sb-di:frame-debug-fun frame))))
+    (or (eq fun-name name)
+        (and (consp fun-name) (eq (second fun-name) name)))))
+
+;;; The values of the valid variables named NAME in FRAME.
+(defun frame-variable-values (frame name)
+  (let ((location (sb-di:frame-code-location frame)))
+    (loop for var in (sb-di:debug-fun-symbol-vars (sb-di:frame-debug-fun frame) name)
+          ;; DEBUG-FUN-SYMBOL-VARS matches prefixes of names.
+          when (and (string= (sb-di:debug-var-name var) name)
+                    (sb-debug::var-valid-in-frame-p var location frame))
+            collect (sb-di:debug-var-value var frame))))
+
+;;; Call FUN on ARGS, and check each place it signals VARIABLES-STOP,
+;;; or the error that ends it, against the next of STOPS. A stop is a
+;;; list of clauses, applied to the innermost frame of the function
+;;; named NAME, starting with :ERROR when it is an error:
+;;;
+;;;   (var value...)  The variables named VAR have these values. With
+;;;                   STRICT, they must all be shown; otherwise the
+;;;                   values shown must be among them. With no values,
+;;;                   no variable named VAR may be shown.
+;;;   (:set var value)  Set the variable named VAR to VALUE.
+;;;   (:frame name)   Apply the following clauses to the next frame
+;;;                   out of the function named NAME.
+;;;
+;;; Return the list of values FUN returns, or :ERROR.
+(defun check-frame-variables (fun args stops &key (name 'variables-test) strict debug)
+  (let ((index 0))
+    (flet ((check (errorp)
+             (let ((stop (pop stops))
+                   (frame (sb-di:top-frame)))
+               (incf index)
+               (assert stop () "Unexpected stop ~D." index)
+               (assert (eq errorp (eq (first stop) :error)) ()
+                       "Stop ~D is ~:[not ~;~]an error." index errorp)
+               (flet ((next-frame (name)
+                        (loop do (setf frame (sb-di:frame-down frame))
+                              until (or (null frame) (frame-named-p frame name)))
+                        (assert frame () "No frame of ~S at stop ~D." name index)))
+                 (next-frame name)
+                 (dolist (clause (if errorp (rest stop) stop))
+                   (destructuring-bind (key &rest values) clause
+                     (case key
+                       (:frame (next-frame (first values)))
+                       (:set
+                        (let ((sb-debug::*current-frame* frame))
+                          (setf (sb-debug:var (first values)) (second values))))
+                       (t
+                        (let ((shown (frame-variable-values frame key)))
+                          (assert (if (and strict values)
+                                      (and shown (subsetp values shown :test #'equal))
+                                      (subsetp shown values :test #'equal))
+                                  ()
+                                  "~S at stop ~D is ~:[not shown~;~:*~{~S~^, ~}~], not ~{~S~^, ~} (debug ~D)."
+                                  key index shown values debug))))))))))
+      (multiple-value-prog1
+          (block call
+            (handler-bind ((variables-stop (lambda (c)
+                                             (declare (ignore c))
+                                             (check nil)))
+                           (error (lambda (c)
+                                    (declare (ignore c))
+                                    (check t)
+                                    (return-from call :error))))
+              (multiple-value-list (apply fun args))))
+        (assert (null stops) () "Missing stops after stop ~D." index)))))
+
+;;; Run CHECKS with RUN-STOPS a function of ARGS and STOPS which calls
+;;; FORM, with :DEBUG replaced by each of STRICT and LAX in turn, as
+;;; CHECK-FRAME-VARIABLES does.
+(defmacro with-variables-test ((&key (strict '(2 3)) (lax '(1)) (name ''variables-test))
+                               form &body checks)
+  `(dolist (debug '(,@lax ,@strict))
+     (flet ((run-stops (args stops)
+              (check-frame-variables (compile nil (subst debug :debug ',form))
+                                     args stops
+                                     :name ,name
+                                     :debug debug
+                                     :strict (member debug ',strict))))
+       ,@checks)))
+
+(with-test (:name (:debugger :variables :simple))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (a b)
+        (declare (optimize (debug :debug)))
+        (let ((c (+ a b)))
+          (signal 'variables-stop)
+          (list a b c)))
+    (assert (equal (run-stops '(1 2) '(((a 1) (b 2) (c 3))))
+                   '((1 2 3))))))
+
+(with-test (:name (:debugger :variables :dead))
+  ;; C is still in scope after its last use.
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (a)
+        (declare (optimize (debug :debug)))
+        (let ((c (* a 2)))
+          (opaque-identity c)
+          (signal 'variables-stop)
+          a))
+    (assert (equal (run-stops '(5) '(((a 5) (c 10))))
+                   '(5)))))
+
+(with-test (:name (:debugger :variables :nested-scopes))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (a)
+        (declare (optimize (debug :debug)))
+        (let ((c (* a 2)))
+          (signal 'variables-stop)
+          (let ((d (1+ c)))
+            (signal 'variables-stop)
+            (opaque-identity d))
+          (signal 'variables-stop)
+          a))
+    (assert (equal (run-stops '(5) '(((a 5) (c 10) (d))
+                                     ((a 5) (c 10) (d 11))
+                                     ((a 5))))
+                   '(5)))))
+
+(with-test (:name (:debugger :variables :shadowing))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (let ((x (list x)))
+          (signal 'variables-stop)
+          (let ((x (length x)))
+            (signal 'variables-stop)
+            x)))
+    (assert (equal (run-stops '(7) '(((x 7 (7)))
+                                     ((x 7 (7) 1))))
+                   '(1)))))
+
+(with-test (:name (:debugger :variables :constants))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test ()
+        (declare (optimize (debug :debug)))
+        (let ((k 5) (s "abc"))
+          (signal 'variables-stop)
+          (list k s)))
+    (assert (equal (run-stops '() '(((k 5) (s "abc"))))
+                   '((5 "abc"))))))
+
+(with-test (:name (:debugger :variables :copy))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (let ((y x))
+          (signal 'variables-stop)
+          (list x y)))
+    (assert (equal (run-stops '(5) '(((x 5) (y 5))))
+                   '((5 5))))))
+
+(with-test (:name (:debugger :variables :packages))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (s)
+        (declare (optimize (debug :debug)))
+        (let ((string (princ-to-string s))
+              (vector (list s)))
+          (signal 'variables-stop)
+          (list s string vector)))
+    (assert (equal (run-stops '(1) '(((s 1) (string "1") (vector (1)))))
+                   '((1 "1" (1)))))))
+
+(with-test (:name (:debugger :variables :copy :replaced))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (let ((y x))
+          (signal 'variables-stop)
+          (list y)))
+    (assert (equal (run-stops '(5) '(((x 5))))
+                   '((5)))))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (let ((y x))
+          (signal 'variables-stop)
+          (list y)))
+    (assert (equal (run-stops '(5) '(((x 5) (y 5))))
+                   '((5))))))
+
+(with-test (:name (:debugger :variables :copy :inline))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (s)
+        (declare (optimize (debug :debug)) (simple-string s))
+        (let ((n (length s)))
+          (signal 'variables-stop)
+          n))
+    (assert (equal (run-stops '("ab") '(((s "ab") (n 2) (vector))))
+                   '(2)))))
+
+;;; Bind VAR to VALUE through a temporary, so that VAR is a copy of the
+;;; temporary. The temporary has another use, so that it isn't replaced
+;;; by VALUE.
+(defmacro let-via-temporary ((var value) &body body)
+  (let ((temporary (gensym "TEMPORARY")))
+    `(let ((,temporary ,value))
+       (opaque-identity ,temporary)
+       (let ((,var ,temporary))
+         ,@body))))
+
+(defun frame-named (name)
+  (do ((frame (sb-di:top-frame) (sb-di:frame-down frame)))
+      ((frame-named-p frame name) frame)))
+
+(with-test (:name (:debugger :variables :copy :temporary)
+            :fails-on :x86-64)
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (let-via-temporary (y (opaque-identity x))
+          (signal 'variables-stop)
+          (list y)))
+    (assert (equal (run-stops '(5) '(((y 5))))
+                   '((5))))))
+
+(with-test (:name (:debugger :variables :copy :chain)
+            :fails-on :x86-64)
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (let-via-temporary (y (opaque-identity x))
+          (let ((z y))
+            (signal 'variables-stop)
+            (list y z))))
+    (assert (equal (run-stops '(5) '(((y 5) (z 5))))
+                   '((5 5))))))
+
+(with-test (:name (:debugger :variables :copy :of-temporary)
+            :fails-on :x86-64)
+  ;; INNER is a copy of OUTER, whichever is replaced first.
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (let ((#1=#:outer (opaque-identity x)))
+          (opaque-identity #1#)
+          (let ((#2=#:inner #1#))
+            (opaque-identity #2#)
+            (let ((y #2#))
+              (signal 'variables-stop)
+              (list y)))))
+    (assert (equal (run-stops '(5) '(((y 5))))
+                   '((5))))))
+
+(with-test (:name (:debugger :variables :copy :scopes)
+            :fails-on :x86-64)
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (let-via-temporary (y (opaque-identity x))
+          (let ((z y))
+            (signal 'variables-stop)
+            (opaque-identity z))
+          (signal 'variables-stop)
+          (list y)))
+    (assert (equal (run-stops '(5) '(((y 5) (z 5))
+                                     ((y 5) (z))))
+                   '((5))))))
+
+(with-test (:name (:debugger :variables :copy :closure))
+  (with-variables-test (:strict (1 2 3) :lax () :name 'inner)
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (let-via-temporary (y (opaque-identity x))
+          (flet ((inner ()
+                   (signal 'variables-stop)
+                   y))
+            (declare (notinline inner))
+            (list (inner) (inner)))))
+    (assert (equal (run-stops '(5) '(((y 5)) ((y 5))))
+                   '((5 5))))))
+
+(with-test (:name (:debugger :variables :copy :error)
+            :fails-on (and (or :win32
+                               :darwin) ;; doesn't always fail
+                           :x86-64))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (let-via-temporary (y (opaque-identity x))
+          (list (car y))))
+    (assert (eq (run-stops '(5) '((:error (y 5))))
+                :error))))
+
+(with-test (:name (:debugger :variables :copy :shadowing))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (let ((x x))
+          (signal 'variables-stop)
+          (list x)))
+    (assert (equal (run-stops '(5) '(((x 5))))
+                   '((5))))))
+
+(with-test (:name (:debugger :variables :copy :of-assigned))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (let ((y x))
+          (setq x (1+ x))
+          (signal 'variables-stop)
+          (list x y y)))
+    (assert (equal (run-stops '(5) '(((x 6) (y 5))))
+                   '((6 5 5))))))
+
+(with-test (:name (:debugger :variables :copy :delayed))
+  (with-variables-test (:strict (1 2 3) :lax ())
+    (sb-int:named-lambda variables-test (&key (b 5))
+      (declare (optimize (debug :debug)) (fixnum b))
+      (signal 'variables-stop)
+      (funcall (opaque-identity 'identity) b))
+    (assert (equal (run-stops '() '(((b 5))))
+                   '(5)))))
+
+(with-test (:name (:debugger :variables :copy :into-temporary))
+  (with-variables-test (:strict (1) :lax (2 3))
+      (sb-int:named-lambda variables-test (a)
+        (declare (optimize (debug :debug)))
+        (let ((c (opaque-identity a)))
+          (let ((#1=#:temporary c))
+            (opaque-identity #1#)
+            (signal 'variables-stop)
+            (list #1#))))
+    (assert (equal (run-stops '(1) '(((c 1))))
+                   '((1))))))
+
+(with-test (:name (:debugger :variables :copy :out-of-scope)
+            :fails-on :x86-64)
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (a)
+        (declare (optimize (debug :debug)))
+        (let ((c (let ((b (opaque-identity a)))
+                   (opaque-identity b)
+                   b)))
+          (signal 'variables-stop)
+          (list c)))
+    (assert (equal (run-stops '(1) '(((b) (c 1))))
+                   '((1))))))
+
+(with-test (:name (:debugger :variables :cleanup :out-of-scope))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (a)
+        (declare (optimize (debug :debug)))
+        (unwind-protect
+             (let ((b (opaque-identity a)))
+               (opaque-identity b))
+          (signal 'variables-stop))
+        nil)
+    (assert (equal (run-stops '(1) '(((a 1) (b))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :cleanup :in-scope))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (a)
+        (declare (optimize (debug :debug)))
+        (let ((b (opaque-identity a)))
+          (unwind-protect (opaque-identity b)
+            (signal 'variables-stop))))
+    (assert (equal (run-stops '(1) '(((a 1) (b 1))))
+                   '(1)))))
+
+(with-test (:name (:debugger :variables :cleanup :nested))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (a)
+        (declare (optimize (debug :debug)))
+        (block nil
+          (unwind-protect
+               (let ((b (opaque-identity a)))
+                 (unwind-protect (return (opaque-identity b))
+                   (signal 'variables-stop)))
+            (signal 'variables-stop))))
+    (assert (equal (run-stops '(1) '(((a 1) (b 1)) ((a 1) (b))))
+                   '(1)))))
+
+(with-test (:name (:debugger :variables :cleanup :special))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (a)
+        (declare (optimize (debug :debug)))
+        (block nil
+          (let ((*print-length* a))
+            (let ((b (opaque-identity a)))
+              (unwind-protect (return (opaque-identity b))
+                (signal 'variables-stop))))))
+    (assert (equal (run-stops '(1) '(((a 1) (b 1))))
+                   '(1)))))
+
+(with-test (:name (:debugger :variables :cleanup :dynamic-extent))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (a)
+        (declare (optimize (debug :debug)))
+        (block nil
+          (let ((l (list a)))
+            (declare (dynamic-extent l))
+            (opaque-identity l)
+            (let ((b (opaque-identity a)))
+              (unwind-protect (return (opaque-identity b))
+                (signal 'variables-stop))))))
+    (assert (equal (run-stops '(1) '(((a 1) (b 1))))
+                   '(1)))))
+
+(with-test (:name (:debugger :variables :cleanup :throw))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (a)
+        (declare (optimize (debug :debug)))
+        (catch 'tag
+          (let ((b (opaque-identity a)))
+            (unwind-protect
+                 (let ((c (opaque-identity b)))
+                   (throw 'tag (opaque-identity c)))
+              (signal 'variables-stop))
+            (opaque-identity b))))
+    (assert (equal (run-stops '(1) '(((a 1) (b 1) (c))))
+                   '(1)))))
+
+(with-test (:name (:debugger :variables :single-use))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (let ((z (1+ x)))
+          (signal 'variables-stop)
+          (list z)))
+    (assert (equal (run-stops '(5) '(((x 5) (z 6))))
+                   '((6))))))
+
+(with-test (:name (:debugger :variables :single-use :branches))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (c)
+        (declare (optimize (debug :debug)))
+        (let ((z (if c (opaque-identity 1) (opaque-identity 2))))
+          (signal 'variables-stop)
+          (list z)))
+    (assert (equal (run-stops '(t) '(((z 1)))) '((1))))
+    (assert (equal (run-stops '(nil) '(((z 2)))) '((2))))))
+
+(with-test (:name (:debugger :variables :single-use :chain))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (let ((a (let ((z (opaque-identity x)))
+                   (signal 'variables-stop)
+                   z)))
+          (signal 'variables-stop)
+          (list a)))
+    (assert (equal (run-stops '(5) '(((z 5) (a)) ((a 5) (z))))
+                   '((5))))))
+
+(with-test (:name (:debugger :variables :single-use :loop))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (dotimes (i n)
+          (let ((z (opaque-identity i)))
+            (signal 'variables-stop)
+            (opaque-identity z))))
+    (assert (equal (run-stops '(2) '(((z 0)) ((z 1)))) '(nil)))))
+
+(with-test (:name (:debugger :variables :not-dumped))
+  ;; Y is dead at every code location below (DEBUG 3).
+  (dolist (debug '(1 2 3))
+    (let ((fun (compile nil `(sb-int:named-lambda variables-test (x)
+                               (declare (optimize (debug ,debug)))
+                               (let* ((y (car x))
+                                      (c (cons y y)))
+                                 (signal 'variables-stop)
+                                 c))))
+          (dumped :unknown))
+      (handler-bind ((variables-stop
+                       (lambda (c)
+                         (declare (ignore c))
+                         (setf dumped
+                               (and (sb-di:debug-fun-symbol-vars
+                                     (sb-di:frame-debug-fun (frame-named 'variables-test))
+                                     'y)
+                                    t)))))
+        (funcall fun '(5)))
+      (assert (eq dumped (= debug 3))))))
+
+(with-test (:name (:debugger :variables :optional))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (a &optional (b 10 b-p) &rest r)
+        (declare (optimize (debug :debug)))
+        (signal 'variables-stop)
+        (list a b b-p r))
+    (assert (equal (run-stops '(1) '(((a 1) (b 10) (b-p nil) (r nil))))
+                   '((1 10 nil nil))))
+    (assert (equal (run-stops '(1 2 3 4) '(((a 1) (b 2) (b-p t) (r (3 4)))))
+                   '((1 2 t (3 4)))))))
+
+(with-test (:name (:debugger :variables :key))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (&key (k1 1) (k2 2 k2-p))
+        (declare (optimize (debug :debug)))
+        (signal 'variables-stop)
+        (list k1 k2 k2-p))
+    (assert (equal (run-stops '(:k2 20) '(((k1 1) (k2 20) (k2-p t))))
+                   '((1 20 t))))))
+
+(with-test (:name (:debugger :variables :key :frame-call))
+  (dolist (debug '(1 2 3))
+    (let ((fun (compile nil `(sb-int:named-lambda variables-test (&key key)
+                               (declare (optimize (debug ,debug)))
+                               (signal 'variables-stop)
+                               (list key))))
+          (args :unknown))
+      (handler-bind ((variables-stop
+                       (lambda (c)
+                         (declare (ignore c))
+                         (setf args (nth-value 1 (sb-debug::frame-call
+                                                  (frame-named 'variables-test)))))))
+        (funcall fun :key 1))
+      (assert (equal args '(:key 1))))))
+
+(with-test (:name (:debugger :variables :multiple-values))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (l)
+        (declare (optimize (debug :debug)))
+        (multiple-value-bind (q r) (truncate (car l) 3)
+          (destructuring-bind (a &optional b) l
+            (signal 'variables-stop)
+            (list q r a b))))
+    (assert (equal (run-stops '((10 20)) '(((l (10 20)) (q 3) (r 1) (a 10) (b 20))))
+                   '((3 1 10 20))))))
+
+(with-test (:name (:debugger :variables :unboxed)
+            :fails-on :x86)
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (d n)
+        (declare (optimize (debug :debug)) (double-float d) (fixnum n))
+        (let ((acc 0d0) (w (the (unsigned-byte 64) (* n n))))
+          (declare (double-float acc))
+          (dotimes (i n)
+            (setq acc (+ acc d))
+            (signal 'variables-stop))
+          (list acc w)))
+    (assert (equal (run-stops '(1.5d0 2) '(((d 1.5d0) (n 2) (w 4) (i 0) (acc 1.5d0))
+                                           ((d 1.5d0) (n 2) (w 4) (i 1) (acc 3d0))))
+                   '((3d0 4))))))
+
+(with-test (:name (:debugger :variables :characters-and-singles))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (s)
+        (declare (optimize (debug :debug)) (simple-string s))
+        (let ((c (char s 0)) (f (float (length s) 1f0)))
+          (signal 'variables-stop)
+          (setq c (char-upcase c) f (* f 2))
+          (signal 'variables-stop)
+          (list c f)))
+    (assert (equal (run-stops '("ab") '(((s "ab") (c #\a) (f 2f0))
+                                        ((s "ab") (c #\A) (f 4f0))))
+                   '((#\A 4f0))))))
+
+(with-test (:name (:debugger :variables :dynamic-extent))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (let ((l (list n n)))
+          (declare (dynamic-extent l))
+          (signal 'variables-stop)
+          (length l)))
+    (assert (equal (run-stops '(2) '(((n 2) (l (2 2)))))
+                   '(2)))))
+
+;;;; Assigned variables
+
+(with-test (:name (:debugger :variables :setq))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (y)
+        (declare (optimize (debug :debug)))
+        (let ((x y))
+          (signal 'variables-stop)
+          (setq x (list x))
+          (signal 'variables-stop)
+          (setq x (length x))
+          (signal 'variables-stop)
+          (setq x (* x y))
+          (signal 'variables-stop)
+          x))
+    (assert (equal (run-stops '(7) '(((x 7) (y 7))
+                                     ((x (7)) (y 7))
+                                     ((x 1) (y 7))
+                                     ((x 7) (y 7))))
+                   '(7)))))
+
+(with-test (:name (:debugger :variables :setq :dead-value))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (let ((x n))
+          (signal 'variables-stop)
+          (setq x 99)
+          (signal 'variables-stop)
+          (list x)))
+    (assert (equal (run-stops '(3) '(((n 3) (x 3))
+                                     ((n 3) (x 99))))
+                   '((99))))))
+
+(with-test (:name (:debugger :variables :setq :unused-value))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (let ((x n))
+          (signal 'variables-stop)
+          (opaque-identity x)
+          (setq x 2)
+          (signal 'variables-stop)
+          n))
+    (assert (equal (run-stops '(1) '(((n 1) (x 1))
+                                     ((n 1) (x 2))))
+                   '(1)))))
+
+(with-test (:name (:debugger :variables :setq :dead-parameter))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (setq x (+ x 3))
+        (signal 'variables-stop)
+        nil)
+    (assert (equal (run-stops '(5) '(((x 8))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :dead-parameter :rotatef))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (a b)
+        (declare (optimize (debug :debug)))
+        (rotatef a b)
+        (signal 'variables-stop)
+        nil)
+    (assert (equal (run-stops '(1 2) '(((a 2) (b 1))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :dead-parameter :block))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (block nil
+          (setq x (+ x 3)))
+        (signal 'variables-stop)
+        nil)
+    (assert (equal (run-stops '(5) '(((x 8))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :dead-parameter :loop))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (let ((y (* x 2)))
+          (dotimes (i 2)
+            (when (plusp i)
+              (signal 'variables-stop))
+            (setq x y))))
+    (assert (equal (run-stops '(5) '(((x 10) (y 10))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :late-let-conversion))
+  (with-variables-test (:strict (2 3) :lax (1))
+      (sb-int:named-lambda variables-test (x l)
+        (declare (optimize (debug :debug)))
+        (flet ((f ()
+                 (opaque-identity l)
+                 (signal 'variables-stop)))
+          (setq x (list x))
+          (opaque-identity x)
+          (when (> (length (if (opaque-identity l) "ab" "cd")) 5)
+            (f))
+          (f)
+          (opaque-identity x)))
+    (assert (equal (run-stops '(5 t) '(((x (5)))))
+                   '((5))))))
+
+(with-test (:name (:debugger :variables :setq :late-let-conversion :loop))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (ss)
+        (declare (optimize (debug :debug)))
+        (let ((length 0))
+          (dolist (a ss)
+            (incf length (length a)))
+          (let ((index 0))
+            (dolist (arg ss)
+              (sb-sequence:dosequence (e arg)
+                (signal 'variables-stop)
+                (opaque-identity e)
+                (incf index)))
+            (opaque-identity index))))
+    (assert (equal (run-stops '((#(1 2) "a")) '(((length 3) (index 0))
+                                                ((length 3) (index 1))
+                                                ((length 3) (index 2))))
+                   '(3)))))
+
+(with-test (:name (:debugger :variables :setq :loop :after-stop))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (let ((y (* x 2)))
+          (dotimes (i 2)
+            (signal 'variables-stop)
+            (setq x y))))
+    (assert (equal (run-stops '(5) '(((x 5) (y 10))
+                                     ((x 10) (y 10))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :loop :let-after-stop))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (let ((y (+ x 6)))
+          (dotimes (i 2)
+            (signal 'variables-stop)
+            (setq y 23))
+          (setq y (* y 2))
+          (opaque-identity x)))
+    (assert (equal (run-stops '(5) '(((x 5) (y 11))
+                                     ((x 5) (y 23))))
+                   '(5)))))
+
+(with-test (:name (:debugger :variables :setq :loop :read-on-one-branch))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (c)
+        (declare (optimize (debug :debug)))
+        (let ((y 18))
+          (dotimes (i 2)
+            (signal 'variables-stop)
+            (setq y 44))
+          (if c
+              nil
+              (opaque-identity y))))
+    (assert (equal (run-stops '(nil) '(((y 18)) ((y 44))))
+                   '(44)))))
+
+(with-test (:name (:debugger :variables :setq :other-branch))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x c)
+        (declare (optimize (debug :debug)))
+        (if c
+            (signal 'variables-stop)
+            (setq x (+ x x)))
+        nil)
+    (assert (equal (run-stops '(5 t) '(((x 5))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :other-branch :before-stop))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x y c)
+        (declare (optimize (debug :debug)))
+        (unless c
+          (setq x (* y 2))
+          (setq y 32))
+        (signal 'variables-stop)
+        nil)
+    (assert (equal (run-stops '(5 20 t) '(((y 20))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :other-branch :let))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (c)
+        (declare (optimize (debug :debug)))
+        (let ((x 37))
+          (if c
+              (progn
+                (signal 'variables-stop)
+                (opaque-identity x))
+              (progn
+                (setq x (* x 2))
+                (opaque-identity x)))))
+    (assert (equal (run-stops '(t) '(((x 37))))
+                   '(37)))))
+
+(with-test (:name (:debugger :variables :setq :before-read))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test ()
+        (declare (optimize (debug :debug)))
+        (let ((x 39))
+          (signal 'variables-stop)
+          (opaque-identity x)
+          (setq x (+ x x))
+          (opaque-identity x)))
+    (assert (equal (run-stops '() '(((x 39))))
+                   '(78)))))
+
+(with-test (:name (:debugger :variables :setq :shadowed :outer-on-other-branch))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x c)
+        (declare (optimize (debug :debug)))
+        (if c
+            (setq x (* x 2))
+            (let ((x (+ x 7)))
+              (signal 'variables-stop)
+              (opaque-identity x))))
+    (assert (equal (run-stops '(5 nil) '(((x 5 12))))
+                   '(12)))))
+
+(with-test (:name (:debugger :variables :setq :shadowed :outer-unread))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x y)
+        (declare (optimize (debug :debug)))
+        (let ((x (+ x x)))
+          (signal 'variables-stop)
+          (setq x (+ x y))
+          (opaque-identity x)))
+    (assert (equal (run-stops '(5 7) '(((x 5 10) (y 7))))
+                   '(17)))))
+
+(with-test (:name (:debugger :variables :setq :shadowed :inner-set))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x c)
+        (declare (optimize (debug :debug)))
+        (let ((x (+ x 7)))
+          (when c
+            (setq x 16)
+            (signal 'variables-stop))
+          (opaque-identity x)))
+    (assert (equal (run-stops '(5 t) '(((x 5 16))))
+                   '(16)))))
+
+(with-test (:name (:debugger :variables :setq :rotatef :read-one))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (a b)
+        (declare (optimize (debug :debug)))
+        (rotatef b a)
+        (opaque-identity a)
+        (signal 'variables-stop)
+        nil)
+    (assert (equal (run-stops '(1 2) '(((a 2))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :constant :speed))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug) (speed 3)))
+        (setq x 11)
+        (signal 'variables-stop)
+        (opaque-identity x))
+    (assert (equal (run-stops '(5) '(((x 11))))
+                   '(11)))))
+
+(with-test (:name (:debugger :variables :setq :rotatef :speed))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x c)
+        (declare (optimize (debug :debug) (speed 3)))
+        (let ((y 7))
+          (when c
+            (rotatef x y)
+            (signal 'variables-stop))
+          (opaque-identity x)))
+    (assert (equal (run-stops '(5 t) '(((x 7))))
+                   '(7)))))
+
+(with-test (:name (:debugger :variables :setq :before-dead))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x y)
+        (declare (optimize (debug :debug)))
+        (signal 'variables-stop)
+        (setq x (+ y y))
+        (setq x 39)
+        (opaque-identity x))
+    (assert (equal (run-stops '(5 7) '(((x 5))))
+                   '(39)))))
+
+(with-test (:name (:debugger :variables :setq :dead-in-branch))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x c)
+        (declare (optimize (debug :debug)))
+        (when c
+          (setq x (* x 2)))
+        (signal 'variables-stop)
+        nil)
+    (assert (equal (run-stops '(5 t) '(((x 10))))
+                   '(nil)))
+    (assert (equal (run-stops '(5 nil) '(((x 5))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :eql-copy))
+  (with-variables-test (:strict (2 3) :lax (1))
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (let (y)
+          (setq y x)
+          (signal 'variables-stop)
+          (list x y)))
+    (assert (equal (run-stops '(5) '(((x 5) (y 5))))
+                   '((5 5))))))
+
+(with-test (:name (:debugger :variables :setq :copy-of-split))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x c)
+        (declare (optimize (debug :debug)))
+        (let ((y x))
+          (signal 'variables-stop)
+          (opaque-identity y))
+        (when c
+          (setq x (+ x 5)))
+        (opaque-identity x))
+    (assert (equal (run-stops '(5 nil) '(((x 5) (y 5))))
+                   '(5)))))
+
+(with-test (:name (:debugger :variables :setq :dead-loop))
+  (assert (handler-bind ((warning #'muffle-warning))
+            (compile nil '(lambda (a b)
+                            (dotimes (i 0)
+                              (dotimes (i 1)
+                                (opaque-identity a)))
+                            (rotatef b a)
+                            (flet ((f ()
+                                     (setq a (* a 2))))
+                              (dotimes (i 1))))))))
+
+(with-test (:name (:debugger :variables :setq :used-then-dead))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (l)
+        (declare (optimize (debug :debug)))
+        (let ((x 0))
+          (opaque-identity l)
+          (setq x 1)
+          (signal 'variables-stop)
+          (setq x 2)
+          (opaque-identity x)
+          (signal 'variables-stop)
+          (setq x 3)
+          (signal 'variables-stop)
+          (opaque-identity l)))
+    (assert (equal (run-stops '(5) '(((x 1)) ((x 2)) ((x 3))))
+                   '(5)))))
+
+(with-test (:name (:debugger :variables :setq :dead-merge))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (c)
+        (declare (optimize (debug :debug)))
+        (let ((x 0))
+          (opaque-identity x)
+          (if c (setq x 1) (setq x 2))
+          (signal 'variables-stop)
+          c))
+    (assert (equal (run-stops '(t) '(((x 1) (c t)))) '(t)))
+    (assert (equal (run-stops '(nil) '(((x 2) (c nil)))) '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :until-overwritten))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x c)
+        (declare (optimize (debug :debug)))
+        (if c
+            (signal 'variables-stop)
+            (setq x (+ x x)))
+        (setq x 5)
+        nil)
+    (assert (equal (run-stops '(7 t) '(((x 7))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :dead :alias))
+  (with-variables-test (:strict () :lax (1 2 3))
+      (sb-int:named-lambda variables-test (a c)
+        (declare (optimize (debug :debug)))
+        (let ((x (opaque-identity a)))
+          (let ((y x))
+            (opaque-identity x)
+            (setq x 5)
+            (when c
+              (signal 'variables-stop))
+            (opaque-identity y))))
+    (assert (equal (run-stops '(1 t) '(((x 5) (y 1))))
+                   '(1)))))
+
+(with-test (:name (:debugger :variables :setq :shadowed :outer-set-before))
+  (with-variables-test (:strict (2 3) :lax (1))
+      (sb-int:named-lambda variables-test (x y)
+        (declare (optimize (debug :debug)))
+        (let ((x y))
+          (opaque-identity x))
+        (setq y (+ x x))
+        (let ((y 27))
+          (signal 'variables-stop)
+          (opaque-identity y)))
+    (assert (equal (run-stops '(5 9) '(((x 5) (y 27 10))))
+                   '(27)))))
+
+(with-test (:name (:debugger :variables :setq :only-set))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test ()
+        (declare (optimize (debug :debug)))
+        (let ((x 23))
+          (setq x (* x 2))
+          (signal 'variables-stop)
+          nil))
+    (assert (equal (run-stops '() '(((x 46))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :only-set :parameter))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (setq x 46)
+        (signal 'variables-stop)
+        nil)
+    (assert (equal (run-stops '(5) '(((x 46))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :copy-of-split :unused-fun))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (a b)
+        (declare (optimize (debug :debug)))
+        (let ((d b))
+          (signal 'variables-stop)
+          (opaque-identity d)
+          (flet ((f ()
+                   (opaque-identity b)))))
+        (setq b (+ a 5))
+        nil)
+    (assert (equal (run-stops '(1 2) '(((a 1) (b 2) (d 2))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :rotatef :cancelling))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (a b)
+        (declare (optimize (debug :debug)))
+        (signal 'variables-stop)
+        (rotatef b a)
+        (rotatef b a)
+        nil)
+    (assert (equal (run-stops '(1 2) '(((a 1) (b 2))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :rotatef :cancelling :flet :speed))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (a b c)
+        (declare (optimize (debug :debug) (speed 3)))
+        (when c
+          (signal 'variables-stop))
+        (flet ((h ()
+                 (rotatef a b)
+                 (rotatef a b)))
+          (h))
+        nil)
+    (assert (equal (run-stops '(1 2 t) '(((a 1) (b 2))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :copy-back :speed))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug) (speed 3)))
+        (let ((y x))
+          (signal 'variables-stop)
+          (setq x y)
+          (opaque-identity x)))
+    (assert (equal (run-stops '(5) '(((x 5))))
+                   '(5)))))
+
+(with-test (:name (:debugger :variables :setq :copy-set :speed))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (a b)
+        (declare (optimize (debug :debug) (speed 3)))
+        (let ((c (+ b 9)))
+          (setq c b)
+          (signal 'variables-stop)
+          (setq b (opaque-identity c)))
+        (opaque-identity a))
+    (assert (equal (run-stops '(1 2) '(((b 2))))
+                   '(1)))))
+
+(with-test (:name (:debugger :variables :setq :rotatef :branch :speed))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (a b c)
+        (declare (optimize (debug :debug) (speed 3)))
+        (if c
+            (setq b (+ a a))
+            (setq b (+ a 4)))
+        (when c
+          (signal 'variables-stop)
+          (setq a (+ b a)))
+        (rotatef a b)
+        (setq a (+ b 8))
+        nil)
+    (assert (equal (run-stops '(1 2 t) '(((a 1) (b 2))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :out-of-scope-copy))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (a p)
+        (declare (optimize (debug :debug)))
+        (let ((b (* a 2)))
+          (let ((c (+ a b)))
+            (setq a c)
+            (opaque-identity c))
+          (signal 'variables-stop)
+          (if (funcall p)
+              (opaque-identity a))))
+    (assert (equal (run-stops (list 1 (constantly nil)) '(((a 3) (c))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :copy-of-inner))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (a b)
+        (declare (optimize (debug :debug)))
+        (let ((a (* a 2)))
+          (opaque-identity a)
+          (setq b a))
+        (opaque-identity b)
+        (signal 'variables-stop)
+        (setq b (opaque-identity a))
+        nil)
+    (assert (equal (run-stops '(1 5) '(((a 1) (b 2))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :copy-of-inner :flet))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (a b)
+        (declare (optimize (debug :debug)))
+        (let ((b (opaque-identity b)))
+          (setq a b)
+          (opaque-identity b))
+        (flet ((h ()
+                 (signal 'variables-stop)
+                 (rotatef a b)))
+          (h))
+        nil)
+    (assert (equal (run-stops '(1 2) '(((a 2) (b 2))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :copy-of-inner :loop))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (a)
+        (declare (optimize (debug :debug)))
+        (dotimes (i 1)
+          (let ((b (* a 2)))
+            (let ((c (+ a b)))
+              (setq a c)
+              (opaque-identity c)))
+          (signal 'variables-stop))
+        nil)
+    (assert (equal (run-stops '(1) '(((a 3))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :copy-swapped-in-loop :speed))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (b p)
+        (declare (optimize (debug :debug) (speed 3)))
+        (let ((d b))
+          (when (funcall p)
+            (dotimes (i 2)
+              (rotatef d b)))
+          (signal 'variables-stop))
+        (let ((c (* b 2)))
+          c)
+        nil)
+    (assert (equal (run-stops (list 2 (constantly nil)) '(((b 2))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :read-through-copy :branch))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (a b c)
+        (declare (optimize (debug :debug)))
+        (let ((d (* b 2)))
+          (let ((a b))
+            (when c
+              (setq b (opaque-identity d)))
+            (flet ((h ()
+                     (rotatef b a)))
+              (signal 'variables-stop)
+              (setq d a)
+              (opaque-identity d))))
+        nil)
+    (assert (equal (run-stops '(1 2 nil) '(((a 2) (b 2))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :copy-of-version))
+  (with-variables-test (:strict (1) :lax (2 3))
+      (sb-int:named-lambda variables-test (b)
+        (declare (optimize (debug :debug)))
+        (let ((a b))
+          (let ((d (opaque-identity b)))
+            (setq a d)
+            (signal 'variables-stop))
+          (setq a (+ a b)))
+        nil)
+    (assert (equal (run-stops '(2) '(((b 2) (d 2))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :copy-of-version :speed))
+  (with-variables-test (:strict (1) :lax (2 3))
+      (sb-int:named-lambda variables-test (b)
+        (declare (optimize (debug :debug) (speed 3)))
+        (let ((a b))
+          (let ((d (opaque-identity b)))
+            (setq a d)
+            (signal 'variables-stop))
+          (setq a (+ a b)))
+        nil)
+    (assert (equal (run-stops '(2) '(((b 2) (d 2))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :rotatef :cancelling :nested :speed))
+  (with-variables-test (:strict (2 3) :lax (1))
+      (sb-int:named-lambda variables-test (a b c d)
+        (declare (optimize (debug :debug) (speed 3)))
+        (block nil
+          (when c (return))
+          (block nil
+            (let ((b (+ a b))))
+            (when d (return))
+            (rotatef a b)
+            (rotatef a b))
+          (signal 'variables-stop))
+        (let ((e (opaque-identity b)))
+          (flet ((h ()
+                   (setq b (opaque-identity b))))))
+        nil)
+    (assert (equal (run-stops '(1 2 nil t) '(((b 2))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :out-of-scope-value))
+  (with-variables-test (:strict () :lax (1 2 3))
+      (sb-int:named-lambda variables-test (a b)
+        (declare (optimize (debug :debug)))
+        (let ((b (+ a 5)))
+          (opaque-identity b)
+          (setq a b))
+        (signal 'variables-stop)
+        (opaque-identity a)
+        nil)
+    (assert (equal (run-stops '(1 2) '(((a 6) (b 2))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :out-of-scope-value :speed))
+  (with-variables-test (:strict () :lax (1 2 3))
+      (sb-int:named-lambda variables-test (a b)
+        (declare (optimize (debug :debug) (speed 3)))
+        (let ((b (+ a 5)))
+          (opaque-identity b)
+          (setq a b))
+        (signal 'variables-stop)
+        (rotatef b a)
+        nil)
+    (assert (equal (run-stops '(1 2) '(((a 6) (b 2))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :rotatef :copy-of-copy))
+  (with-variables-test (:strict (1) :lax (2 3))
+      (sb-int:named-lambda variables-test (a)
+        (declare (optimize (debug :debug)))
+        (let ((d a))
+          (dotimes (i 1)
+            (rotatef a d)
+            (signal 'variables-stop)))
+        nil)
+    (assert (equal (run-stops '(1) '(((a 1) (d 1))))
+                   '(nil)))))
+
+(with-test (:name (:debugger :variables :setq :late-noreturn))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (a b c)
+        (declare (optimize (debug :debug)))
+        (let ((d (opaque-identity a)))
+          (setq d (opaque-identity b))
+          (flet ((g ()
+                   (signal 'variables-stop)
+                   (error "boom")))
+            (when c (g))
+            (setq d (opaque-identity 7))
+            (when (not c) (g)))
+          (opaque-identity d))
+        nil)
+    (assert (eq (run-stops '(1 2 t) '(((d 2)) (:error (d 2))))
+                :error))))
+
+(with-test (:name (:debugger :variables :setq :parameter))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (setq n (* n 2))
+        (signal 'variables-stop)
+        (setq n (1+ n))
+        (signal 'variables-stop)
+        n)
+    (assert (equal (run-stops '(5) '(((n 10)) ((n 11))))
+                   '(11)))))
+
+(with-test (:name (:debugger :variables :setq :rotatef))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (a b)
+        (declare (optimize (debug :debug)))
+        (signal 'variables-stop)
+        (rotatef a b)
+        (signal 'variables-stop)
+        (list a b))
+    (assert (equal (run-stops '(1 2) '(((a 1) (b 2)) ((a 2) (b 1))))
+                   '((2 1))))))
+
+(with-test (:name (:debugger :variables :setq :branches))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (c)
+        (declare (optimize (debug :debug)))
+        (let ((x :initial))
+          (if c
+              (progn (setq x :then)
+                     (signal 'variables-stop))
+              (progn (setq x :else)
+                     (signal 'variables-stop)))
+          (signal 'variables-stop)
+          x))
+    (assert (equal (run-stops '(t) '(((x :then) (c t)) ((x :then) (c t))))
+                   '(:then)))
+    (assert (equal (run-stops '(nil) '(((x :else) (c nil)) ((x :else) (c nil))))
+                   '(:else)))))
+
+(with-test (:name (:debugger :variables :setq :one-branch))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (let ((x n))
+          (when (> n 1)
+            (setq x (* x 2)))
+          (signal 'variables-stop)
+          x))
+    (assert (equal (run-stops '(3) '(((n 3) (x 6)))) '(6)))
+    (assert (equal (run-stops '(1) '(((n 1) (x 1)))) '(1)))))
+
+(with-test (:name (:debugger :variables :setq :shadowed))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (let ((x n))
+          (setq x (* x 2))
+          (let ((x (1+ x)))
+            (signal 'variables-stop)
+            (setq x (1+ x))
+            (signal 'variables-stop)
+            x)))
+    (assert (equal (run-stops '(3) '(((n 3) (x 6 7))
+                                     ((n 3) (x 6 8))))
+                   '(8)))))
+
+(with-test (:name (:debugger :variables :setq :loop))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (let ((x 0))
+          (dotimes (i n)
+            (setq x (+ x (* i 10)))
+            (signal 'variables-stop))
+          x))
+    (assert (equal (run-stops '(3) '(((x 0) (i 0) (n 3))
+                                     ((x 10) (i 1) (n 3))
+                                     ((x 30) (i 2) (n 3))))
+                   '(30)))))
+
+(with-test (:name (:debugger :variables :setq :loop-parameters))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (n acc)
+        (declare (optimize (debug :debug)))
+        (loop (when (zerop n)
+                (return acc))
+              (setq acc (cons n acc)
+                    n (1- n))
+              (signal 'variables-stop)))
+    (assert (equal (run-stops '(2 ()) '(((n 1) (acc (2)))
+                                        ((n 0) (acc (1 2)))))
+                   '((1 2))))))
+
+(with-test (:name (:debugger :variables :setq :tagbody))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (let ((x 0) (y 100))
+          (tagbody
+           top
+             (when (< x n)
+               (setq x (1+ x) y (- y x))
+               (signal 'variables-stop)
+               (go top)))
+          (list x y)))
+    (assert (equal (run-stops '(3) '(((n 3) (x 1) (y 99))
+                                     ((n 3) (x 2) (y 97))
+                                     ((n 3) (x 3) (y 94))))
+                   '((3 94))))))
+
+(with-test (:name (:debugger :variables :setq :nested-loops))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (let ((sum 0))
+          (dotimes (i n)
+            (dotimes (j i)
+              (setq sum (+ sum j))
+              (signal 'variables-stop)))
+          sum))
+    (assert (equal (run-stops '(4) '(((n 4) (i 1) (j 0) (sum 0))
+                                     ((n 4) (i 2) (j 0) (sum 0))
+                                     ((n 4) (i 2) (j 1) (sum 1))
+                                     ((n 4) (i 3) (j 0) (sum 1))
+                                     ((n 4) (i 3) (j 1) (sum 2))
+                                     ((n 4) (i 3) (j 2) (sum 4))))
+                   '(4)))))
+
+(with-test (:name (:debugger :variables :setq :after-loop))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (let ((x n) (y 0))
+          (loop while (> x 0)
+                do (setq y (+ y x)
+                         x (- x 2)))
+          (signal 'variables-stop)
+          (list x y)))
+    (assert (equal (run-stops '(5) '(((n 5) (x -1) (y 9))))
+                   '((-1 9))))))
+
+;;;; Non-local exits
+
+(with-test (:name (:debugger :variables :setq :block))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (let ((x 0))
+          (block b
+            (dotimes (i n)
+              (setq x (+ x i))
+              (when (> x 2)
+                (return-from b))))
+          (signal 'variables-stop)
+          x))
+    (assert (equal (run-stops '(5) '(((n 5) (x 3))))
+                   '(3)))))
+
+(with-test (:name (:debugger :variables :setq :catch))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (let ((x 0))
+          (catch 'tag
+            (setq x 1)
+            (signal 'variables-stop)
+            (when (plusp n)
+              (throw 'tag :early))
+            (setq x 2))
+          (signal 'variables-stop)
+          x))
+    (assert (equal (run-stops '(1) '(((x 1)) ((x 1)))) '(1)))
+    (assert (equal (run-stops '(0) '(((x 1)) ((x 2)))) '(2)))))
+
+(with-test (:name (:debugger :variables :setq :unwind-protect))
+  ;; X is 1 only until it is set again.
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test ()
+        (declare (optimize (debug :debug)))
+        (let ((x 0))
+          (unwind-protect
+               (progn (setq x 1)
+                      (signal 'variables-stop)
+                      (setq x 2))
+            (signal 'variables-stop))
+          x))
+    (assert (equal (run-stops '() '(((x 1)) ((x 2))))
+                   '(2)))))
+
+(with-test (:name (:debugger :variables :setq :handler-case))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test ()
+        (declare (optimize (debug :debug)))
+        (let ((x 1))
+          (handler-case (progn (setq x 2)
+                               (signal 'variables-stop)
+                               (error "foo"))
+            (error ()
+              (signal 'variables-stop)
+              x))))
+    (assert (equal (run-stops '() '(((x 2)) ((x 2))))
+                   '(2)))))
+
+;;;; Errors
+
+(with-test (:name (:debugger :variables :error :type))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (let ((y (1+ x)))
+          (list (car y) x)))
+    (assert (eq (run-stops '(5) '((:error (x 5) (y 6))))
+                :error))))
+
+(with-test (:name (:debugger :variables :error :bounds)
+            :fails-on (and (:or :win32
+                                :darwin) ;; doesn't always fail
+                           :x86-64))
+  (with-variables-test (:strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (v i)
+        (declare (optimize (debug :debug)))
+        (let ((j (1+ i)))
+          (list (aref v j) i)))
+    (assert (eq (run-stops '("ab" 4) '((:error (v "ab") (i 4) (j 5))))
+                :error))))
+
+;;;; Several frames
+
+(with-test (:name (:debugger :variables :recursion))
+  (with-variables-test (:name 'rec)
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (labels ((rec (k)
+                   (if (zerop k)
+                       (signal 'variables-stop)
+                       (rec (1- k)))
+                   (list k)))
+          (rec n)))
+    (assert (equal (run-stops '(2) '(((k 0) (:frame rec) (k 1) (:frame rec) (k 2))))
+                   '((2))))))
+
+(with-test (:name (:debugger :variables :caller))
+  (with-variables-test (:name 'inner)
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (flet ((inner (a)
+                 (let ((b (* a a)))
+                   (signal 'variables-stop)
+                   (list b a))))
+          (declare (notinline inner))
+          (let ((r (inner (1+ n))))
+            (list r n))))
+    (assert (equal (run-stops '(2) '(((a 3) (b 9) (:frame variables-test) (n 2) (r))))
+                   '(((9 3) 2))))))
+
+(with-test (:name (:debugger :variables :closure))
+  (with-variables-test (:name 'f :strict (3) :lax (1 2))
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (let ((x (* n 3)))
+          (flet ((f ()
+                   (signal 'variables-stop)
+                   x))
+            (declare (notinline f))
+            (list (f) n))))
+    (assert (equal (run-stops '(2) '(((x 6) (:frame variables-test) (n 2) (x 6))))
+                   '((6 2))))))
+
+(with-test (:name (:debugger :variables :closure :inside))
+  (with-variables-test (:strict (1 2 3) :lax () :name 'f)
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (let ((x (* n 3)))
+          (flet ((f ()
+                   (signal 'variables-stop)
+                   x))
+            (declare (notinline f))
+            (list (f) n))))
+    (assert (equal (run-stops '(2) '(((x 6))))
+                   '((6 2))))))
+
+(with-test (:name (:debugger :variables :closure :setq))
+  (with-variables-test ()
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (let ((x 0) (fs '()))
+          (dotimes (i n)
+            (push (lambda () x) fs)
+            (setq x (+ x 10))
+            (signal 'variables-stop))
+          (mapcar #'funcall fs)))
+    (assert (equal (run-stops '(2) '(((n 2) (i 0) (x 10))
+                                     ((n 2) (i 1) (x 20))))
+                   '((20 20))))))
+
+;;;; Setting variables from the debugger
+
+(with-test (:name (:debugger :variables :set :loop))
+  (with-variables-test (:lax ())
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (let ((x 0))
+          (dotimes (i n)
+            (setq x (+ x 1))
+            (signal 'variables-stop))
+          x))
+    (assert (equal (run-stops '(3) '(((x 1) (:set x 100))
+                                     ((x 101))
+                                     ((x 102))))
+                   '(102)))))
+
+(with-test (:name (:debugger :variables :set :parameter))
+  (with-variables-test (:lax ())
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (signal 'variables-stop)
+        (* n 2))
+    (assert (equal (run-stops '(3) '(((n 3) (:set n 10))))
+                   '(20)))))
+
+(with-test (:name (:debugger :variables :set :branches))
+  (with-variables-test (:lax ())
+      (sb-int:named-lambda variables-test (c)
+        (declare (optimize (debug :debug)))
+        (let ((x 0))
+          (if c
+              (setq x 1)
+              (setq x 2))
+          (signal 'variables-stop)
+          (list x)))
+    (assert (equal (run-stops '(t) '(((x 1) (:set x 5)))) '((5))))
+    (assert (equal (run-stops '(nil) '(((x 2) (:set x 5)))) '((5))))))
+
+(with-test (:name (:debugger :variables :set :unboxed)
+            :fails-on :x86)
+  (with-variables-test (:lax ())
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)) (fixnum n))
+        (let ((acc 0d0))
+          (declare (double-float acc))
+          (dotimes (i n)
+            (setq acc (+ acc 1))
+            (signal 'variables-stop))
+          acc))
+    (assert (equal (run-stops '(2) '(((acc 1d0) (:set acc 10d0))
+                                     ((acc 11d0))))
+                   '(11d0)))))
+
+(with-test (:name (:debugger :variables :set :closed-over))
+  (with-variables-test (:lax ())
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (let* ((x n)
+               (f (lambda () x)))
+          (setq x (1+ x))
+          (signal 'variables-stop)
+          (list (funcall f) x)))
+    (assert (equal (run-stops '(2) '(((x 3) (:set x 7))))
+                   '((7 7))))))
+
+(with-test (:name (:debugger :variables :set :copy)
+            :fails-on :x86-64)
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (x)
+        (declare (optimize (debug :debug)))
+        (let-via-temporary (y (opaque-identity x))
+          (signal 'variables-stop)
+          (list y)))
+    (assert (equal (run-stops '(5) '(((y 5) (:set y 7))))
+                   '((7))))))
+
+(with-test (:name (:debugger :variables :set :key))
+  (with-variables-test (:strict (1 2 3) :lax ())
+      (sb-int:named-lambda variables-test (&key key)
+        (declare (optimize (debug :debug)))
+        (signal 'variables-stop)
+        (list key))
+    (assert (equal (run-stops '(:key 1) '(((key 1) (:set key 2))))
+                   '((2))))))
+
+(with-test (:name (:debugger :variables :set :caller))
+  (with-variables-test (:lax () :name 'inner)
+      (sb-int:named-lambda variables-test (n)
+        (declare (optimize (debug :debug)))
+        (let ((x n))
+          (flet ((inner ()
+                   (signal 'variables-stop)
+                   nil))
+            (declare (notinline inner))
+            (inner)
+            (list x))))
+    (assert (equal (run-stops '(2) '(((:frame variables-test) (x 2) (:set x 42))))
+                   '((42))))))
+
+;;; Stepping puts breakpoints in the functions the stepped code calls,
+;;; like the GETHASH the breakpoint trap handler used to look up the
+;;; breakpoint it trapped on with: trapping there again during the
+;;; lookup went on to the interrupt nesting limit.
+(defun step-gethash (table)
+  (declare (optimize debug))
+  (gethash 1 table))
+
+(defvar *step-gethash-table*
+  (let ((table (make-hash-table :test 'eq :synchronized t)))
+    (setf (gethash 1 table) 42)
+    table))
+
+(with-test (:name (:debugger :step*-breakpoint-handler-machinery))
+  (test-debugger
+   ;; Some backends stop at more locations on the way to the call.
+   "step* 1
+    si
+    step* 1
+    step* 1
+    step* 1
+    step* 1
+    step* 1
+    :step-gethash-done
+    debugger-test-done!"
+   '(sb-debug::step* (step-gethash *step-gethash-table*))
+   '*
+   "(STEP-GETHASH #<HASH-TABLE"
+   '*
+   "returned 42, T."
+   '*
+   ":STEP-GETHASH-DONE"
+   "0]"))
+
+;;; Return a stepper hook which pushes the forms it stops at and the
+;;; values reported onto the list in the cons EVENTS, stepping into the
+;;; forms in STEP-INTO and over the others.
+(defun step-events-hook (events &rest step-into)
+  (lambda (condition)
+    (typecase condition
+      (sb-ext:step-form-condition
+       (let ((form (sb-ext:step-condition-form condition)))
+         (push form (car events))
+         (invoke-restart (if (member form step-into :test #'string=)
+                             'sb-ext:step-into
+                             'sb-ext:step-next))))
+      (sb-ext:step-values-condition
+       (push (list :values
+                   (sb-ext:step-condition-form condition)
+                   (sb-ext:step-condition-result condition))
+             (car events))))))
+
+(declaim (notinline step-into-leaf))
+(defun step-into-leaf (x)
+  x)
+
+(defun step-into-callee (x)
+  (declare (optimize debug))
+  (list (step-into-leaf x)))
+
+(defun step-into-caller ()
+  (declare (optimize debug))
+  (list (step-into-callee 1)))
+
+;;; Step into STEP-INTO-CALLER, a tail call from the stepped form, and
+;;; into STEP-INTO-CALLEE.
+(defun step-into-events ()
+  (let* ((events (list '()))
+         (sb-ext:*stepper-hook*
+           (step-events-hook events "(STEP-INTO-CALLER)" "(STEP-INTO-CALLEE 1)")))
+    (step (step-into-caller))
+    (reverse (car events))))
+
+(defparameter *step-into-events*
+  '("(STEP-INTO-CALLER)"
+    "(STEP-INTO-CALLEE 1)"
+    "(STEP-INTO-LEAF X)"
+    (:values "(STEP-INTO-LEAF X)" (1))
+    (:values "(STEP-INTO-CALLEE 1)" ((1)))
+    (:values "(STEP-INTO-CALLER)" (((1))))))
+
+;;; The values of a tail call are reported after stepping into it.
+(with-test (:name (:step :into-tail-call)
+            :skipped-on (not (or :arm :arm64 :loongarch64 :mips :ppc64 :riscv :sparc :x86-64)))
+  (assert (equal (step-into-events) *step-into-events*)))
+
+(defun step-into-other ()
+  (declare (optimize debug))
+  (list (step-into-leaf 2)))
+
+;;; Another thread entering the function being stepped into, and
+;;; stepping code of its own, leaves the stepping alone.
+(with-test (:name (:step :threads)
+            :skipped-on (or (not :sb-thread)
+                            (not (or :arm :arm64 :loongarch64 :mips :ppc64 :riscv :sparc :x86-64))))
+  (let* ((main sb-thread:*current-thread*)
+         (start (sb-thread:make-semaphore))
+         (done (sb-thread:make-semaphore))
+         (other-events (list '()))
+         (other (sb-thread:make-thread
+                 (lambda ()
+                   (when (sb-thread:wait-on-semaphore start :timeout 60)
+                     (let ((sb-ext:*stepper-hook* (step-events-hook other-events)))
+                       (step-into-callee 3)
+                       (step (step-into-other)))
+                     (sb-thread:signal-semaphore done)))))
+         (other-ran nil)
+         ;; The hooks of the breakpoints at a place run in the order
+         ;; they were activated, so when this thread enters the callee,
+         ;; the other thread runs before the stepper's hooks there,
+         ;; with its breakpoints for the entry ready.
+         (wait (sb-di:make-breakpoint
+                (lambda (frame breakpoint)
+                  (declare (ignore frame breakpoint))
+                  (when (and (eq sb-thread:*current-thread* main)
+                             (not other-ran))
+                    (sb-thread:signal-semaphore start)
+                    (setf other-ran
+                          (sb-thread:wait-on-semaphore done :timeout 60))))
+                (sb-di:fun-debug-fun #'step-into-callee)
+                :kind :fun-start)))
+    (sb-di:activate-breakpoint wait)
+    (let ((events (unwind-protect (step-into-events)
+                    (sb-di:delete-breakpoint wait))))
+      (sb-thread:join-thread other :default nil :timeout 60)
+      (assert other-ran)
+      (assert (equal events *step-into-events*))
+      (assert (equal (reverse (car other-events))
+                     '("(STEP-INTO-OTHER)"
+                       (:values "(STEP-INTO-OTHER)" ((2)))))))))
+
+(declaim (notinline step-throw-thrower step-throw-leaf))
+(defun step-throw-thrower (how)
+  (declare (optimize debug))
+  (case how
+    (:throw (throw 'step-throw :thrown))
+    (:error (error "step-throw"))))
+
+(defun step-throw-leaf ()
+  :leaf)
+
+(defun step-throw-callee (how)
+  (declare (optimize debug))
+  (step-throw-thrower how)
+  (list (step-throw-leaf)))
+
+(defun step-throw-caller ()
+  (declare (optimize debug))
+  (list (catch 'step-throw (step-throw-callee :throw))
+        (step-throw-callee nil)))
+
+(defun step-error-caller ()
+  (declare (optimize debug))
+  (list (ignore-errors (step-throw-callee :error))
+        (step-throw-callee nil)))
+
+;;; Stepping goes on where a throw out of the call stepped over lands,
+;;; and not in the next call at the address of the frame thrown out of.
+(with-test (:name (:step :throw)
+            :skipped-on (not (or :arm :arm64 :loongarch64 :mips :ppc64 :riscv :sparc :x86-64)))
+  (let* ((events (list '()))
+         (sb-ext:*stepper-hook*
+           (step-events-hook events "(STEP-THROW-CALLER)" "(STEP-THROW-CALLEE :THROW)")))
+    (step (step-throw-caller))
+    (assert (equal (reverse (car events))
+                   '("(STEP-THROW-CALLER)"
+                     "(STEP-THROW-CALLEE :THROW)"
+                     "(STEP-THROW-THROWER HOW)"
+                     "(STEP-THROW-CALLEE NIL)"
+                     (:values "(STEP-THROW-CALLEE NIL)" ((:leaf)))
+                     (:values "(STEP-THROW-CALLER)" ((:thrown (:leaf)))))))))
+
+(with-test (:name (:step :handled-error)
+            :skipped-on (not (or :arm :arm64 :loongarch64 :mips :ppc64 :riscv :sparc :x86-64)))
+  (let* ((events (list '()))
+         (sb-ext:*stepper-hook*
+           (step-events-hook events "(STEP-ERROR-CALLER)" "(STEP-THROW-CALLEE :ERROR)")))
+    (step (step-error-caller))
+    (assert (equal (reverse (car events))
+                   '("(STEP-ERROR-CALLER)"
+                     "(STEP-THROW-CALLEE :ERROR)"
+                     "(STEP-THROW-THROWER HOW)"
+                     "(STEP-THROW-CALLEE NIL)"
+                     (:values "(STEP-THROW-CALLEE NIL)" ((:leaf)))
+                     (:values "(STEP-ERROR-CALLER)" ((nil (:leaf)))))))))

@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -76,7 +76,6 @@
 ;;;; Other operations:
 (define-vop (char-code)
   (:translate char-code)
-  (:policy :fast-safe)
   (:args (ch :scs (character-reg) :target res))
   (:arg-types character)
   (:results (res :scs (any-reg)))
@@ -86,7 +85,6 @@
 
 (define-vop (code-char)
   (:translate code-char)
-  (:policy :fast-safe)
   (:args (ch :scs (any-reg) :target res))
   (:arg-types positive-fixnum)
   (:results (res :scs (character-reg)))
@@ -101,20 +99,19 @@
   (:arg-types character character)
   (:conditional)
   (:info target not-p)
-  (:policy :fast-safe)
   (:note "inline comparison")
   (:variant-vars condition)
   (:generator 1
     (three-way-comparison x y condition :unsigned not-p target)))
 
-(define-vop (fast-char=/character character-compare)
+(define-vop (char=/character character-compare)
   (:translate char=)
   (:variant :eq))
 
-(define-vop (fast-char</character character-compare)
+(define-vop (char</character character-compare)
   (:translate char<)
   (:variant :lt))
 
-(define-vop (fast-char>/character character-compare)
+(define-vop (char>/character character-compare)
   (:translate char>)
   (:variant :gt))

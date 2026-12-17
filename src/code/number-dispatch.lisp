@@ -3,13 +3,27 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
 ;;;; files for more information.
 
 (in-package "SB-KERNEL")
+
+;;; Differences in sharing produce different soure locations
+#+sb-xc-host
+(defun sublis-sharing (alist tree &key (test #'eql))
+  (labels ((walk (x)
+             (let ((hit (assoc x alist :test test)))
+               (cond (hit (cdr hit))
+                     ((consp x)
+                      (let ((a (walk (car x))) (d (walk (cdr x))))
+                        (if (and (eq a (car x)) (eq d (cdr x)))
+                            x
+                            (cons a d))))
+                     (t x)))))
+    (walk tree)))
 
 ;;; Grovel an individual case to NUMBER-DISPATCH, augmenting RESULT
 ;;; with the type dispatches and bodies. Result is a tree built of
@@ -26,7 +40,9 @@
            (when (cdr result)
              (error "Duplicate case: ~S." body))
            (setf (cdr result)
-                 (sublis var-types body :test #'equal)))
+                 (#+sb-xc-host sublis-sharing
+                  #-sb-xc-host sublis
+                  var-types body :test #'equal)))
           ((null types)
            (error "More vars than types."))
           (t
@@ -249,13 +265,16 @@
        ((bignum bignum)
         (,big-op x y))))))
 
-(defmacro dispatch-ratio ((ratio numerator denominator) &body body)
+(defmacro dispatch-ratio ((ratio numerator denominator &optional integer-type) &body body)
   `(let ((,numerator (numerator ,ratio))
          (,denominator (denominator ,ratio)))
-     (if (and (fixnump ,numerator)
-              (fixnump ,denominator))
-         (progn ,@body)
-         (progn ,@body))))
+     ,(if (eq integer-type 'bignum)
+          `(progn
+             ,@body)
+          `(if (and (fixnump ,numerator)
+                    (fixnump ,denominator))
+               (progn ,@body)
+               (progn ,@body)))))
 
 (defmacro dispatch-two-ratios ((numerator1-var numerator1)
                                (denominator1-var denominator1)

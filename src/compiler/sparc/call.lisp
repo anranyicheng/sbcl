@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -69,23 +69,11 @@
   (:generator 1
     (move val cfp-tn)))
 
-;;; Used for computing the caller's NFP for use in known-values return.  Only
-;;; works assuming there is no variable size stuff on the nstack.
-;;;
-(define-vop (compute-old-nfp)
-  (:results (val :scs (any-reg)))
-  (:vop-var vop)
-  (:generator 1
-    (let ((nfp (current-nfp-tn vop)))
-      (when nfp
-        (inst add val nfp (bytes-needed-for-non-descriptor-stack-frame))))))
-
 ;;; Accessing a slot from an earlier stack frame is definite hackery.
 (define-vop (ancestor-frame-ref)
   (:args (frame-pointer :scs (descriptor-reg))
          (variable-home-tn :load-if nil))
   (:results (value :scs (descriptor-reg any-reg)))
-  (:policy :fast-safe)
   (:generator 4
     (aver (sc-is variable-home-tn control-stack))
     (loadw value frame-pointer (tn-offset variable-home-tn))))
@@ -93,7 +81,6 @@
   (:args (frame-pointer :scs (descriptor-reg))
          (value :scs (descriptor-reg any-reg)))
   (:results (variable-home-tn :load-if nil))
-  (:policy :fast-safe)
   (:generator 4
     (aver (sc-is variable-home-tn control-stack))
     (storew value frame-pointer (tn-offset variable-home-tn))))
@@ -405,7 +392,7 @@ default-value-8
         (when callee-nfp
           (maybe-load-stack-tn callee-nfp nfp)))
       (maybe-load-stack-tn cfp-tn fp)
-      (note-this-location vop :call-site)
+      (note-this-location vop :local-call-site)
       (inst call target)
       (inst nop)
       (emit-label label)
@@ -441,7 +428,7 @@ default-value-8
         (when callee-nfp
           (maybe-load-stack-tn callee-nfp nfp)))
       (maybe-load-stack-tn cfp-tn fp)
-      (note-this-location vop :call-site)
+      (note-this-location vop :local-call-site)
       (inst call target)
       (inst nop)
       (emit-label label)
@@ -479,7 +466,7 @@ default-value-8
         (when callee-nfp
           (maybe-load-stack-tn callee-nfp nfp)))
       (maybe-load-stack-tn cfp-tn fp)
-      (note-this-location vop :call-site)
+      (note-this-location vop :local-call-site)
       (inst call target)
       (inst nop)
       (emit-label label)
@@ -589,8 +576,7 @@ default-value-8
      (:info ,@(unless (or variable (eq return :tail)) '(arg-locs))
             ,@(unless variable '(nargs))
             ,@(when (eq named :direct) '(fun))
-            ,@(when (eq return :fixed) '(nvals))
-            step-instrumenting)
+            ,@(when (eq return :fixed) '(nvals)))
 
      (:ignore
       ,@(unless (or variable (eq return :tail)) '(arg-locs))
@@ -635,7 +621,6 @@ default-value-8
      ,@(when (eq return :fixed)
          '((:temporary (:scs (descriptor-reg) :from :eval) move-temp)))
 
-     (:temporary (:scs (descriptor-reg) :to :eval) stepping)
 
      ,@(unless (eq return :tail)
          '((:temporary (:scs (non-descriptor-reg)) temp)
@@ -649,7 +634,6 @@ default-value-8
        (let* ((cur-nfp (current-nfp-tn vop))
               ,@(unless (eq return :tail)
                   '((lra-label (gen-label))))
-              (step-done-label (gen-label))
               (filler
                (remove nil
                        (list :load-nargs
@@ -707,26 +691,7 @@ default-value-8
                                     '(if (> nargs register-arg-count)
                                          (move cfp-tn new-fp)
                                          (move cfp-tn csp-tn))))))
-                      ((nil)))))
-                (insert-step-instrumenting (callable-tn)
-                  ;; Conditionally insert a conditional trap:
-                  (when step-instrumenting
-                    ;; Get the symbol-value of SB-IMPL::*STEPPING*
-                    (load-symbol-value stepping sb-impl::*stepping*)
-                    (inst cmp stepping zero-tn)
-                    ;; If it's not null, trap.
-                    (inst b :eq step-done-label)
-                    (inst nop)
-                    ;; FIXME: this doesn't look right.
-                    (note-this-location vop :internal-error)
-                    ;; Construct a trap code with the low bits from
-                    ;; SINGLE-STEP-AROUND-TRAP and the high bits from
-                    ;; the register number of CALLABLE-TN.
-                    (inst unimp (logior single-step-around-trap
-                                        (ash (reg-tn-encoding callable-tn)
-                                             8)))
-                    (emit-label step-done-label))))
-           (declare (ignorable #'insert-step-instrumenting))
+                      ((nil))))))
            ,@(case named
                ((t)
                 `((sc-case name
@@ -738,7 +703,6 @@ default-value-8
                      (loadw name-pass code-tn (tn-offset name)
                          other-pointer-lowtag)
                      (do-next-filler)))
-                  (insert-step-instrumenting name-pass)
                   (loadw function name-pass fdefn-raw-addr-slot
                       other-pointer-lowtag)
                   (do-next-filler)))
@@ -754,8 +718,7 @@ default-value-8
                      (do-next-filler)))
                   (loadw function lexenv closure-fun-slot
                       fun-pointer-lowtag)
-                  (do-next-filler)
-                  (insert-step-instrumenting function)))
+                  (do-next-filler)))
                (:direct
                 `((inst ld function null-tn (static-fun-offset fun)))))
            (loop
@@ -763,7 +726,9 @@ default-value-8
                  (do-next-filler)
                  (return)))
 
-           (note-this-location vop :call-site)
+           (note-this-location vop ,(if (eq return :tail)
+                                        :tail-call-site
+                                        :call-site))
            ,@(if (eq return :tail)
                  '((inst j function
                     (- (ash simple-fun-insts-offset word-shift) fun-pointer-lowtag)))
@@ -1054,7 +1019,6 @@ default-value-8
   (:translate %more-arg))
 
 (define-vop (more-arg-or-nil)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg) :to (:result 1))
          (count :scs (any-reg)))
   (:info index)
@@ -1078,7 +1042,6 @@ default-value-8
   (:temporary (:scs (non-descriptor-reg) :from :eval) dst)
   (:results (result :scs (descriptor-reg)))
   (:translate %listify-rest-args)
-  (:policy :safe)
   (:node-var node)
   (:generator 20
     (let* ((enter (gen-label))
@@ -1135,7 +1098,6 @@ default-value-8
 ;;; supplied - fixed, and return a pointer that many words below the current
 ;;; stack top.
 (define-vop ()
-  (:policy :fast-safe)
   (:translate sb-c::%more-arg-context)
   (:args (supplied :scs (any-reg)))
   (:arg-types tagged-num (:constant fixnum))
@@ -1149,12 +1111,9 @@ default-value-8
     (inst sub context csp-tn count)))
 
 (define-vop (verify-arg-count)
-  (:policy :fast-safe)
   (:args (nargs :scs (any-reg)))
   (:arg-types positive-fixnum (:constant t) (:constant t))
   (:info min max)
-  (:vop-var vop)
-  (:save-p :compute-only)
   (:generator 3
     (macrolet ((b (cond)
                  `(progn
@@ -1164,7 +1123,7 @@ default-value-8
                          `(inst b ,cond err-lab))
                     (inst nop))))
      (let ((err-lab
-             (generate-error-code vop 'invalid-arg-count-error nargs)))
+             (generate-error-code nil 'invalid-arg-count-error nargs)))
        (cond ((not min)
               (inst cmp nargs (fixnumize max))
               (b :ne))
@@ -1177,17 +1136,3 @@ default-value-8
              ((plusp min)
               (inst cmp nargs (fixnumize min))
               (b :ltu)))))))
-
-;;; Single-stepping
-(define-vop (step-instrument-before-vop)
-  (:temporary (:scs (descriptor-reg)) stepping)
-  (:policy :fast-safe)
-  (:vop-var vop)
-  (:generator 3
-    (load-symbol-value stepping sb-impl::*stepping*)
-    (inst cmp stepping zero-tn)
-    (inst b :eq DONE)
-    (inst nop)
-    (note-this-location vop :internal-error)
-    (inst unimp single-step-before-trap)
-    DONE))

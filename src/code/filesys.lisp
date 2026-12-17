@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -605,7 +605,7 @@ per standard Unix unlink() behaviour."
      pathname)))
 
 (defun delete-directory (pathspec &key recursive)
-  "Deletes the directory designated by PATHSPEC (a pathname designator).
+  "Delete the directory designated by PATHSPEC (a pathname designator).
 Returns the truename of the directory deleted.
 
 If RECURSIVE is false \(the default), signals an error unless the directory is
@@ -618,11 +618,11 @@ directory, or if the directory could not be deleted for any reason.
 
 Both
 
-   \(DELETE-DIRECTORY \"/tmp/foo\")
-   \(DELETE-DIRECTORY \"/tmp/foo/\")
+    (DELETE-DIRECTORY \"/tmp/foo\")
+    (DELETE-DIRECTORY \"/tmp/foo/\")
 
-delete the \"foo\" subdirectory of \"/tmp\", or signal an error if it does not
-exist or if is a file or a symbolic link."
+delete the `\"foo\"` subdirectory of `\"/tmp\"`, or signal an error if
+it does not exist or if it is a file or a symbolic link."
   (declare (type pathname-designator pathspec))
   (labels ((recurse-merged (dir)
              (lambda (sub)
@@ -677,32 +677,58 @@ exist or if is a file or a symbolic link."
                                       *physical-host*
                                       *default-pathname-defaults*
                                       :as-directory directory))
+           (dir-existsp (dir)
+             ;; X_OK implies a searchable directory. Not defined on #+win32
+             #+unix (sb-unix:unix-access (native-namestring dir) (logior sb-unix:r_ok sb-unix:x_ok))
+             #-unix (probe-file dir))
+           (file-existsp (file)
+             #+unix (sb-unix:unix-access (native-namestring file) sb-unix:r_ok)
+             #-unix (probe-file file))
            (probe (path)
-             (let ((contrib (merge-pathnames "contrib/" path)))
-               ;; X_OK implies a searchable directory. Not defined on #+win32
-               (when #+unix (sb-unix:unix-access (namestring contrib)
-                                                 (logior sb-unix:r_ok sb-unix:x_ok))
-                     #-unix (probe-file contrib)
-                 path)))
+             (when (dir-existsp (merge-pathnames "contrib/" path))
+               path))
            (try-runtime-home (path)
-             (or (probe path)
-                 (probe (merge-pathnames "../lib/sbcl/" path)))))
+             (or
+              ;; For when sbcl.core is in the usual place, sharing a
+              ;; directory with contrib/
+              (probe path)
+              ;; For when sbcl.core is in the same directory as the
+              ;; sbcl binary but contrib/ is in the usual place
+              (probe (merge-pathnames "../lib/sbcl/" path)))))
+    ;; SB-MANUAL:@FINDING-PARTS-OF-SBCL
     (let* ((env (posix-getenv "SBCL_HOME"))
            (env (and env (not (string= env ""))
                      (parse env))))
-      (or (and env
-               (probe env))
+      (or (and env (probe env))
           (try-runtime-home (parse (or (extern-alien "sbcl_runtime_home" c-string)
                                        "")))
-          (probe (parse "."))
-          ;; Handle a symlink
-          (let ((runtime (extern-alien "sbcl_runtime" c-string)))
-            (and runtime
-                 (let ((truename (probe-file (parse runtime nil))))
-                   (when truename
-                    (try-runtime-home (make-pathname :name nil
-                                                     :type nil
-                                                     :defaults truename))))))))))
+          ;; Handle a runtime that's a symlink in some random
+          ;; directory. In this case, sbcl_runtime can be any of the
+          ;; (1) verbatim argv[0], (2) what search_for_executable()
+          ;; found in the file system, (3) the result of
+          ;; absolutizing() that, or the (4) result from
+          ;; os_get_runtime_executable_path() if we're a standalone
+          ;; executable or if search_for_executable() didn't find
+          ;; argv[0]. So the result from this can be (1) untidy, (2)
+          ;; sometimes relative, (3 & 4) absolute, or (sometimes 4)
+          ;; canonicalized, in case you're keeping score. (All these
+          ;; variations ought to work for the user, up till the time
+          ;; they chdir().)
+          (with-alien ((runtime (* char) (extern-alien "sbcl_runtime" (* char)))
+                       (ptr (* char)
+                            (alien-funcall
+                             (extern-alien
+                              "sb_destpath"
+                              (function (* char)  (* char) c-string))
+                             runtime nil)))
+            (let* ((destpath (unless (null-alien ptr)
+                               (prog1 (cast ptr c-string)
+                                 (free-alien ptr))))
+                   (pn (and destpath (parse destpath nil))))
+              (when pn       ;can be NIL, pathologically
+                (try-runtime-home
+                 (make-pathname :name nil :type nil :defaults pn)))))
+          (probe (parse "."))))))
 
 (defun user-homedir-namestring (&optional username)
   (flet ((not-empty (x)
@@ -724,6 +750,7 @@ exist or if is a file or a symbolic link."
                   (path (not-empty (posix-getenv "HOMEPATH"))))
               (and drive path
                    (concatenate 'string drive path)))
+            (not-empty (sb-win32::get-folder-namestring sb-win32::csidl_profile))
             (lose)))))
 
 ;;; (This is an ANSI Common Lisp function.)
@@ -735,9 +762,7 @@ system. HOST argument is ignored by SBCL."
   (declare (ignore host))
   (values
    (parse-native-namestring
-    (or (user-homedir-namestring)
-        #+win32
-        (sb-win32::get-folder-namestring sb-win32::csidl_profile))
+    (user-homedir-namestring)
     *physical-host*
     *default-pathname-defaults*
     :as-directory t)))
@@ -914,27 +939,31 @@ filenames."
   "Map over entries in DIRECTORY. Keyword arguments specify which entries to
 map over, and how:
 
- :FILES
-    If true, call FUNCTION with the pathname of each file in DIRECTORY.
-    Defaults to T.
+ - :FILES
 
- :DIRECTORIES
-   If true, call FUNCTION with a pathname for each subdirectory of DIRECTORY.
-   If :AS-FILES, the pathname used is a pathname designating the subdirectory
-   as a file in DIRECTORY. Otherwise the pathname used is a directory
-   pathname. Defaults to T.
+     If true, call FUNCTION with the pathname of each file in DIRECTORY.
 
- :CLASSIFY-SYMLINKS
-   If true, the decision to call FUNCTION with the pathname of a symbolic link
-   depends on the resolution of the link: if it points to a directory, it is
-   considered a directory entry, otherwise a file entry. If false, all
-   symbolic links are considered file entries. In both cases the pathname used
-   for the symbolic link is not fully resolved, but names it as an immediate
-   child of DIRECTORY. Defaults to T.
+ - :DIRECTORIES
 
- :ERRORP
-   If true, signal an error if DIRECTORY does not exist, cannot be read, etc.
-   Defaults to T.
+     If true, call FUNCTION with a pathname for each subdirectory of
+     DIRECTORY. If :AS-FILES, the pathname used is a pathname
+     designating the subdirectory as a file in DIRECTORY. Otherwise
+     the pathname used is a directory pathname.
+
+ - :CLASSIFY-SYMLINKS
+
+     If true, the decision to call FUNCTION with the pathname of a
+     symbolic link depends on the resolution of the link: if it points
+     to a directory, it is considered a directory entry, otherwise a
+     file entry. If false, all symbolic links are considered file
+     entries. In both cases the pathname used for the symbolic link is
+     not fully resolved, but names it as an immediate child of
+     DIRECTORY. Defaults to T.
+
+ - :ERRORP
+
+     If true, signal an error if DIRECTORY does not exist, cannot be
+     read, etc.
 
 Experimental: interface subject to change."
   (declare (pathname-designator directory))

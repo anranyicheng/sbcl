@@ -2,7 +2,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -14,7 +14,6 @@
 #include "genesis/sbcl.h"
 #include "arch.h"
 #include "globals.h"
-#include "validate.h"
 #include "os.h"
 #include "interrupt.h"
 #include "lispregs.h"
@@ -457,14 +456,6 @@ arch_handle_after_breakpoint(os_context_t *context)
                     sizeof(unsigned int));
 }
 
-void
-arch_handle_single_step_trap(os_context_t *context, int trap)
-{
-    unsigned int code = *(uint32_t *)OS_CONTEXT_PC(context);
-    int register_offset = code >> 8 & 0x1f;
-    handle_single_step_trap(context, trap, register_offset);
-    arch_skip_instruction(context);
-}
 
 #if 0
 static void dump_cpu_state(char *reason, os_context_t* context)
@@ -616,7 +607,9 @@ arch_write_linkage_table_entry(int index, void *target_addr, int datap)
   // but trick the compiler into thinking it isn't, so that it does not
   // indirect through a descriptor, but instead we get its logical address.
   if (target_addr != &call_into_c) {
-#ifdef LISP_FEATURE_LITTLE_ENDIAN
+#ifndef LISP_FEATURE_PPC64_ELFV1
+      /* ELFv2: no function descriptors, so the linkage entry is an inline
+       * jump that materializes the target address in r12 and branches to it. */
       int* inst_ptr;
       unsigned long a0,a16,a32,a48;
       unsigned int inst;
@@ -670,7 +663,7 @@ arch_write_linkage_table_entry(int index, void *target_addr, int datap)
       os_flush_icache((os_vm_address_t) reloc_addr, (char*) inst_ptr - reloc_addr);
 
 #else
-      // Could use either ABI, but we're assuming v1
+      /* ELFv1: function pointers are descriptors, as detailed below. */
       /* In the 64-bit v1 ABI, function pointers are alway passed around
        * as "function descriptors", not directly the jump target address.
        * A descriptor is 3 words:

@@ -13,7 +13,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -53,7 +53,6 @@
 #include <excpt.h>
 #include <errno.h>
 
-#include "validate.h"
 #include "thread.h"
 #include "align.h"
 
@@ -285,7 +284,7 @@ void* os_dlsym_default(char* name)
     }
     return result;
 }
-BOOL K32EnumProcessModules(HANDLE  hProcess, HMODULE *lphModule, DWORD cb, LPDWORD lpcbNeeded);
+BOOL WINAPI K32EnumProcessModules(HANDLE  hProcess, HMODULE *lphModule, DWORD cb, LPDWORD lpcbNeeded);
 
 void* sb_dlsym(char* name)
 {
@@ -699,7 +698,7 @@ void os_commit_memory(os_vm_address_t addr, os_vm_size_t len)
  */
 
 void* load_core_bytes(int fd, os_vm_offset_t offset, os_vm_address_t addr, os_vm_size_t len,
-                      int is_readonly_space)
+                      int space_id)
 {
     if (addr) {
         os_commit_memory(addr, len);
@@ -728,6 +727,7 @@ void* load_core_bytes(int fd, os_vm_offset_t offset, os_vm_address_t addr, os_vm
         gc_assert(count == (int) to_read);
     }
     DWORD old;
+    int is_readonly_space = space_id == READ_ONLY_CORE_SPACE_ID;
     if (is_readonly_space) VirtualProtect(original_addr, original_len, PAGE_READONLY, &old);
 
     return original_addr;
@@ -809,11 +809,8 @@ handle_breakpoint_trap(os_context_t *ctx, struct thread* self)
     uint32_t trap_instruction = *(uint32_t *)OS_CONTEXT_PC(ctx);
     unsigned int trap;
 
-    // Check for BRK instruction format used by SBCL. The high bits are
-    // 11010100001, which is 0x6a1.
-    if ((trap_instruction >> 21) == 0x6a1) {
-        // Extract 8-bit trap code from bits 5..12 (matching sigtrap_handler on Linux)
-        trap = (trap_instruction >> 5) & 0xFF;
+    if (ARM64_TRAP_P(trap_instruction)) {
+        trap = ARM64_TRAP_CODE(trap_instruction);
     } else {
         // Not a recognized SBCL trap, could be a debugger breakpoint
         // or a real illegal instruction. Let other handlers deal with it.
@@ -1182,10 +1179,6 @@ handle_exception(EXCEPTION_RECORD *exception_record,
 
 #if defined(LISP_FEATURE_X86_64) || defined(LISP_FEATURE_ARM64)
 
-#define RESTORING_ERRNO()                                       \
-    int sbcl__lastErrno = errno;                                \
-    RUN_BODY_ONCE(restoring_errno, errno = sbcl__lastErrno)
-
 /*
  * This vectored exception handler runs before frame-based handlers, so we only
  * want to handle exceptions triggered by Lisp code. Exceptions raised by
@@ -1201,9 +1194,14 @@ veh(EXCEPTION_POINTERS *ep)
 {
     EXCEPTION_DISPOSITION disp = ExceptionContinueSearch;
 
-    RESTORING_ERRNO() {
-        if (!get_sb_vm_thread())
-            return EXCEPTION_CONTINUE_SEARCH;
+    DWORD lastError = GetLastError();
+    DWORD lastErrno = errno;
+    struct thread* th = get_sb_vm_thread();
+    errno = lastErrno;
+    SetLastError(lastError);
+
+    if (!th) {
+        return EXCEPTION_CONTINUE_SEARCH;
     }
 
 #if defined(LISP_FEATURE_X86_64)
@@ -1235,8 +1233,7 @@ veh(EXCEPTION_POINTERS *ep)
     case ExceptionContinueSearch:
         return EXCEPTION_CONTINUE_SEARCH;
     default:
-        fprintf(stderr, "Exception handler is mad\n"); fflush(stderr);
-        ExitProcess(0);
+        lose("Exception handler is mad\n");
     }
 }
 #endif
@@ -1286,22 +1283,115 @@ char *dirname(char *path)
     return buf;
 }
 
-// 0 - not a socket or other error, 1 - has input, 2 - has no input
+void wake_socket_select (struct thread* thread) {
+    MemoryBarrier();
+    struct extra_thread_data *ed = thread_extra_data(thread);
+    if (ed->waiting_in_select) {
+        char b = 0;
+        send(ed->wake_write, &b, 1, 0);
+    }
+}
+
+static SOCKET
+ensure_wake_socket(struct thread *th)
+{
+    struct extra_thread_data *ed = thread_extra_data(th);
+    if (ed->wake_read != INVALID_SOCKET)
+        return ed->wake_read;
+
+    SOCKET r = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    SOCKET w = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (r == INVALID_SOCKET || w == INVALID_SOCKET)
+        goto fail;
+
+    struct sockaddr_in raddr, waddr;
+    int rlen = sizeof(raddr), wlen = sizeof(waddr);
+    memset(&raddr, 0, sizeof(raddr));
+    memset(&waddr, 0, sizeof(waddr));
+    raddr.sin_family = AF_INET;
+    raddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    waddr = raddr;
+
+    if (bind(r, (struct sockaddr *)&raddr, sizeof(raddr)) == SOCKET_ERROR ||
+        bind(w, (struct sockaddr *)&waddr, sizeof(waddr)) == SOCKET_ERROR ||
+        getsockname(r, (struct sockaddr *)&raddr, &rlen) == SOCKET_ERROR ||
+        getsockname(w, (struct sockaddr *)&waddr, &wlen) == SOCKET_ERROR ||
+        connect(w, (struct sockaddr *)&raddr, rlen) == SOCKET_ERROR ||
+        connect(r, (struct sockaddr *)&waddr, wlen) == SOCKET_ERROR)
+        goto fail;
+
+    u_long nb = 1;
+    ioctlsocket(r, FIONBIO, &nb);
+    ioctlsocket(w, FIONBIO, &nb);
+
+    ed->wake_read = r;
+    MemoryBarrier();
+    ed->wake_write = w;
+    return r;
+
+  fail:
+    if (r != INVALID_SOCKET) closesocket(r);
+    if (w != INVALID_SOCKET) closesocket(w);
+    lose("Couldn't create a wake socket");
+}
+
+
+static void
+drain_wake_socket(SOCKET wake_r)
+{
+    char buf[64];
+    while (recv(wake_r, buf, sizeof(buf), 0) > 0)
+        ;
+}
+
+// 0 - not a socket or other error, 1 - has input, 2 - has no input, 3 - interrupted
 int
 socket_input_available(HANDLE socket, long time, long utime)
 {
-    int count = 0;
-    int wsaErrno = GetLastError();
-    TIMEVAL timeout = {time, utime};
+    DWORD saved_error = GetLastError();
+    struct thread *th = get_sb_vm_thread();
+    SOCKET wake_r = INVALID_SOCKET;
+    TIMEVAL timeout = {0, 0};
+    TIMEVAL *timeout_ptr = NULL;
     fd_set readfds, errfds;
+    int count;
 
     FD_ZERO(&readfds);
     FD_ZERO(&errfds);
-    FD_SET((uword_t)socket, &readfds);
-    FD_SET((uword_t)socket, &errfds);
+    FD_SET((SOCKET)socket, &readfds);
+    FD_SET((SOCKET)socket, &errfds);
 
+    /* Try without a timeout first. Maybe it's not a socket, maybe it already has input. */
     count = select(0, &readfds, NULL, &errfds, &timeout);
-    SetLastError(wsaErrno);
+
+    if (count == 0 && !(time == 0 && utime <= 0)) {
+        if (time >= 0) {
+            timeout.tv_sec = time;
+            timeout.tv_usec = utime > 0 ? utime : 0;
+            timeout_ptr = &timeout;
+        }
+        wake_r = ensure_wake_socket(th);
+        thread_extra_data(th)->waiting_in_select = 1;
+        MemoryBarrier();
+        if (read_TLS(INTERRUPTS_ENABLED, th) != NIL &&
+            read_TLS(THRUPTION_PENDING, th) == LISP_T) {
+            SetLastError(saved_error);
+            thread_extra_data(th)->waiting_in_select = 0;
+            return 3;
+        }
+        FD_ZERO(&readfds);
+        FD_ZERO(&errfds);
+        FD_SET((SOCKET)socket, &readfds);
+        FD_SET((SOCKET)socket, &errfds);
+        FD_SET(wake_r, &readfds);
+
+        count = select(0, &readfds, NULL, &errfds, timeout_ptr);
+        thread_extra_data(th)->waiting_in_select = 0;
+
+        drain_wake_socket(wake_r);
+    }
+
+    SetLastError(saved_error);
 
     if (count == SOCKET_ERROR)
         /* This is an error in select() itself, not with the socket. */
@@ -1312,6 +1402,9 @@ socket_input_available(HANDLE socket, long time, long utime)
      * would retrieve an EOF error) */
     else if (FD_ISSET(socket, &readfds))
         return 1;
+    else if (wake_r != INVALID_SOCKET && FD_ISSET(wake_r, &readfds)) {
+        return 3;
+    }
     else
         /* This is an error in the socket. The count was positive, and
          * it wasn't in the read set, so it must be in the error set. */
@@ -1945,6 +2038,7 @@ futex_wake(PVOID lock_word, int n)
 }
 #endif
 
+/* Signals */
 int sb_pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset)
 {
   struct extra_thread_data* self = thread_extra_data(get_sb_vm_thread());
@@ -1966,7 +2060,16 @@ int sb_pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset)
   return 0;
 }
 
-/* Signals */
+sigset_t deferrable_sigset = 1;
+sigset_t blockable_sigset = 1;
+sigset_t thread_start_sigset = 1;
+
+bool deferrables_blocked_p(sigset_t *sigset)
+{
+    if (sigset) return *sigset != 0;
+    return thread_extra_data(get_sb_vm_thread())->blocked_signal_set != 0;
+}
+
 int sched_yield()
 {
   /* http://stackoverflow.com/questions/1383943/switchtothread-vs-sleep1
@@ -1975,35 +2078,6 @@ int sched_yield()
   if(!SwitchToThread())
       Sleep(0);
   return 0;
-}
-
-int sigemptyset(sigset_t *set)
-{
-  *set = 0;
-  return 0;
-}
-
-int sigfillset(sigset_t *set)
-{
-  *set = 0xfffffffful;
-  return 0;
-}
-
-int sigaddset(sigset_t *set, int signum)
-{
-  *set |= 1 << signum;
-  return 0;
-}
-
-int sigdelset(sigset_t *set, int signum)
-{
-  *set &= ~(1 << signum);
-  return 0;
-}
-
-int sigismember(const sigset_t *set, int signum)
-{
-  return (*set & (1 << signum)) != 0;
 }
 
 /* EOF */

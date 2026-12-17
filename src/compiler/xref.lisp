@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -81,7 +81,7 @@
   (declare (type node node))
   (etypecase node
     ((or creturn cif entry mv-combination cast exit
-         enclose cdynamic-extent jump-table))
+         enclose cdynamic-extent jump-table vop-jumper))
     (combination
      (let ((name (combination-fun-debug-name node)))
        (when (equal name '(cas symbol-value))

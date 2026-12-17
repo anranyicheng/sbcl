@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -112,6 +112,17 @@
   (defsapref sap-ref-double     double-float)
   (defsapref sap-ref-long       long-float) ; actually DOUBLE-FLOAT
 ) ; MACROLET
+
+;;; These are not settable, but could be made to be
+(macrolet ((defsaprefx (n)
+             `(progn
+                (defknown ,(symbolicate "%SAP-REF-" n "-INDEXED")
+                    (system-area-pointer fixnum) (unsigned-byte ,n) (flushable always-translatable))
+                (defknown ,(symbolicate "%SIGNED-SAP-REF-" n "-INDEXED")
+                    (system-area-pointer fixnum) (signed-byte ,n) (flushable always-translatable)))))
+  (defsaprefx 16)
+  (defsaprefx 32)
+  (defsaprefx 64))
 
 
 ;;;; transforms for converting sap relation operators

@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -122,7 +122,7 @@
   #+sb-unicode
   (acond ((base-char-p char) ; alphabetic char is stored under both char cases
           (svref (charmacro-dtable-base-chars (truly-the cons dtable)) (char-code char)))
-         ((charmacro-dtable-extended-chars dtable) (gethash (char-upcase char) it 0))
+         ((charmacro-dtable-extended-chars dtable) (values (gethash (char-upcase char) it 0)))
          (t 0)))
 
 (eval-when (:compile-toplevel) ; wire in the fallbacks via :KNOWN-FUN constants
@@ -249,12 +249,16 @@
 
 (declaim (inline readtable-normalization))
 (defun readtable-normalization (readtable)
-  "Returns T if READTABLE normalizes symbols to NFKC, and NIL otherwise.
-The READTABLE-NORMALIZATION of the standard readtable is T."
+  "Return T if READTABLE normalizes symbols to NFKC, and NIL otherwise.
+This is true by default in Unicode builds. SETFable.
+
+Symbols created by INTERN and similar functions are not affected by
+this setting. If SB-EXT:READTABLE-NORMALIZATION is T, symbols that are
+not normalized are escaped during printing."
   (%readtable-normalization readtable))
 
 (defun (setf readtable-normalization) (new-value readtable)
-  "Sets the READTABLE-NORMALIZATION of the given READTABLE to NEW-VALUE.
+  "Set the READTABLE-NORMALIZATION of the given READTABLE to NEW-VALUE.
 Pass T to make READTABLE normalize symbols to NFKC (the default behavior),
 and NIL to suppress normalization."
   ;; This function does not accept a readtable designator, only a readtable.
@@ -262,7 +266,7 @@ and NIL to suppress normalization."
   (setf (%readtable-normalization readtable) new-value))
 
 (defun readtable-base-char-preference (readtable)
-  "Returns :SYMBOLS, :STRINGS, :BOTH, or NIL, depending on whether the
+  "Return :SYMBOLS, :STRINGS, :BOTH, or NIL, depending on whether the
 reader should try to intern a base-string when reading a symbol name,
 respectively produce a base-string when reading a quoted string, or in both
 cases, or neither. The preference applies when a symbol-name or string
@@ -277,7 +281,7 @@ be interned (returned, respectively) as required. The default is :SYMBOLS."
 
 (defun (setf readtable-base-char-preference) (new-value readtable)
   (declare (type (member :symbols :strings :both nil) new-value))
-  "Sets the READTABLE-BASE-CHAR-PREFERENCE of the given READTABLE."
+  "Set the READTABLE-BASE-CHAR-PREFERENCE of the given READTABLE."
   (assert-not-standard-readtable readtable '(setf readtable-base-char-preference))
   (setf (%readtable-symbol-preference readtable)
         (if (member new-value '(:symbols :both)) 'base-char 'character)
@@ -314,10 +318,10 @@ be interned (returned, respectively) as required. The default is :SYMBOLS."
         entry)))
 
 (defun copy-readtable (&optional (from-readtable *readtable*) to-readtable)
-  "Copies FROM-READTABLE and returns the result. Uses TO-READTABLE as a target
-for the copy when provided, otherwise a new readtable is created. The
-FROM-READTABLE defaults to the standard readtable when NIL and to the current
-readtable when not provided."
+  "Copy FROM-READTABLE and return the result. Uses TO-READTABLE as a
+target for the copy when provided, otherwise a new readtable is
+created. The FROM-READTABLE defaults to the standard readtable when
+NIL and to the current readtable when not provided."
   (assert-not-standard-readtable to-readtable 'copy-readtable)
   (let ((really-from-readtable (or from-readtable *standard-readtable*))
         (really-to-readtable (or to-readtable (make-readtable))))
@@ -351,9 +355,9 @@ readtable when not provided."
 
 (defun set-syntax-from-char (to-char from-char &optional
                              (to-readtable *readtable*) (from-readtable nil))
-  "Causes the syntax of TO-CHAR to be the same as FROM-CHAR in the optional
-readtable (defaults to the current readtable). The FROM-TABLE defaults to the
-standard Lisp readtable when NIL."
+  "Set the syntax of TO-CHAR in TO-READTABLE to be the same as
+FROM-CHAR in FROM-READTABLE. TO-READTABLE defaults to *READTABLE*, and
+FROM-READTABLE defaults to the standard Lisp readtable when NIL."
   ;; TO-READTABLE is a readtable, not a readtable-designator
   (assert-not-standard-readtable to-readtable 'set-syntax-from-char)
   (let* ((from-readtable (or from-readtable *standard-readtable*))
@@ -366,16 +370,16 @@ standard Lisp readtable when NIL."
 (defun set-macro-character (char function &optional
                                  (non-terminatingp nil)
                                  (rt-designator *readtable*))
-  "Causes CHAR to be a macro character which invokes FUNCTION when seen
-   by the reader. The NON-TERMINATINGP flag can be used to make the macro
-   character non-terminating, i.e. embeddable in a symbol name."
+  "Set CHAR to be a macro character that invokes FUNCTION when seen
+  by the reader. The NON-TERMINATINGP flag can be used to make the
+  macro character non-terminating, i.e. embeddable in a symbol name."
   (let ((designated-readtable (or rt-designator *standard-readtable*)))
     (assert-not-standard-readtable designated-readtable 'set-macro-character)
     (assign-char-syntax
      designated-readtable
      char
      (if non-terminatingp +char-attr-constituent+ +char-attr-terminating-macro+)
-     function)))
+     (or function 0))))
 
 (defun get-macro-character (char &optional (rt-designator *readtable*))
   "Return the function associated with the specified CHAR which is a macro
@@ -412,9 +416,9 @@ standard Lisp readtable when NIL."
                                       (non-terminating-p nil)
                                       (rt *readtable*)
                                       &aux (function (get-cmt-entry char rt)))
-  "Cause CHAR to become a dispatching macro character in readtable (which
-   defaults to the current readtable). If NON-TERMINATING-P, the char will
-   be non-terminating."
+  "Make CHAR a dispatching macro character in readtable (which
+  defaults to the current readtable). If NON-TERMINATING-P, the char
+  will be non-terminating."
   ;; Punting to SET-MACRO-CHARACTER is the best way to set the syntax whether changed or not
   (set-macro-character
      char
@@ -429,7 +433,7 @@ standard Lisp readtable when NIL."
 (defun set-dispatch-macro-character (disp-char sub-char function
                                      &optional (rt-designator *readtable*))
   "Cause FUNCTION to be called whenever the reader reads DISP-CHAR
-   followed by SUB-CHAR."
+  followed by SUB-CHAR."
   (when (digit-char-p sub-char)
     (error "SUB-CHAR must not be a decimal digit: ~S" sub-char))
   (let* ((sub-char (char-upcase sub-char))
@@ -441,6 +445,8 @@ standard Lisp readtable when NIL."
       ;; the dispatch table. Perhaps it should be copy-on-write?
       (if (typep sub-char 'base-char)
           (let ((array (charmacro-dtable-base-chars dtable)))
+            (unless function
+              (setf function 0))
             #+sb-unicode (setf (svref array (char-code (char-downcase sub-char))) function)
             (setf (svref array (char-code sub-char)) function))
           (let ((hashtable (charmacro-dtable-extended-chars dtable)))
@@ -924,14 +930,15 @@ standard Lisp readtable when NIL."
                stream "More than one object follows . in list.")))))))
 
 (defun read-string (stream closech)
-  ;; This accumulates chars until it sees same char that invoked it.
-  ;; We avoid copying any given input character more than twice-
-  ;; once to a temp buffer and then to the result. In the worst case,
-  ;; we can waste space equal the unwasted space, if the final character
-  ;; causes allocation of a new buffer for just that character,
-  ;; because the buffer size is doubled each time it overflows.
-  ;; (Would be better to peek at the frc-buffer if the stream has one.)
-  ;; Scratch vectors are GC-able as soon as this function returns though.
+  ;; Accumulate chars until an unescaped CLOSECH. We avoid copying any
+  ;; given input character more than twice: once into a temp buffer
+  ;; and then to the result. In the worst case, the total size of the
+  ;; chained buffers is 3 times the length of the result string (if
+  ;; the final character causes allocation of a new buffer for just
+  ;; that character) because the buffer size is doubled each time it
+  ;; overflows. (Would be better to peek at the frc-buffer if the
+  ;; stream has one.) Scratch vectors are GC-able as soon as this
+  ;; function returns though.
   (declare (character closech))
   (macrolet ((scan (read-a-char eofp &optional finish)
                `(loop (let ((char ,read-a-char))
@@ -946,6 +953,7 @@ standard Lisp readtable when NIL."
                         (when (>= ptr lim)
                           (unless suppress
                             (push buf chain)
+                            (incf total-chain-length lim)
                             (setq lim (the index (ash lim 1))
                                   buf (make-array lim :element-type 'character)))
                           (setq ptr 0))
@@ -960,8 +968,10 @@ standard Lisp readtable when NIL."
            (lim (length buf))
            (ptr 0)
            (only-base-chars t)
+           (total-chain-length 0)
            (chain))
-      (declare (type (simple-array character (*)) buf))
+      (declare (type (simple-array character (*)) buf)
+               (type index ptr total-chain-length))
       (reset-read-buffer token-buf)
       (if (ansi-stream-p stream)
           (prepare-for-fast-read-char stream
@@ -970,20 +980,18 @@ standard Lisp readtable when NIL."
           (scan (read-char stream nil +EOF+) (eq char +EOF+)))
       (if suppress
           ""
-          (let* ((sum (loop for buf in chain sum (length buf)))
-                 (result
-                  (make-array (+ sum ptr)
-                              :element-type (if only-base-chars
-                                                (%readtable-string-preference rt)
-                                                'character))))
-            (setq ptr sum)
+          (let* ((element-type (if only-base-chars
+                                   (%readtable-string-preference rt)
+                                   'character))
+                 (result (make-array (+ total-chain-length ptr)
+                                     :element-type element-type)))
+            (setq ptr total-chain-length)
             ;; Now work backwards from the end
             (replace result buf :start1 ptr)
             (dolist (buf chain result)
               (declare (type (simple-array character (*)) buf))
-              (let ((len (length buf)))
-                (decf ptr len)
-                (replace result buf :start1 ptr))))))))
+              (decf ptr (length buf))
+              (replace result buf :start1 ptr)))))))
 
 (defun read-right-paren (stream ignore)
   (declare (ignore ignore))
@@ -1386,6 +1394,7 @@ extended <package-name>::<form-in-package> syntax."
         (#.+char-attr-delimiter+ (unread-char char stream) (go RETURN-SYMBOL))
         (#.+char-attr-single-escape+ (go SINGLE-ESCAPE))
         (#.+char-attr-multiple-escape+ (go MULT-ESCAPE))
+        (#.+char-attr-package-delimiter+ (go COLON))
         (t (go SYMBOL)))
      FRONTDOT ; saw "dot"
       (ouch-read-buffer char buf)
@@ -1572,37 +1581,41 @@ extended <package-name>::<form-in-package> syntax."
             (if package-designator
                 (reader-find-package package-designator stream t)
                 (or *reader-package* (sane-package)))
-          (if (eq restart-kind :uninterned)
-              (return (make-symbol (copy-token-buf-string buf)))
-              (let* ((intern-p (or (/= colons 1)
-                                   (eq pkg *keyword-package*)
-                                   (eq restart-kind :current))))
-                (unless intern-p        ; Try %FIND-SYMBOL
-                  (multiple-value-bind (symbol accessibility)
-                      (%find-symbol (token-buf-string buf) (token-buf-fill-ptr buf) pkg)
-                    (when (eq accessibility :external) (return symbol))
-                    (when (and accessibility
-                               (check-deprecated-export pkg symbol))
-                      (return symbol))
-                    (with-simple-restart (continue "Use symbol anyway.")
-                      (error 'simple-reader-package-error
-                             :package pkg
-                             :stream stream
-                             :format-arguments
-                             (list (copy-token-buf-string buf) (package-name pkg))
-                             :format-control
-                             (if accessibility
-                                 "The symbol ~S is not external in the ~A package."
-                                 "Symbol ~S not found in the ~A package.")))))
-                (return (%intern (token-buf-string buf)
-                                 (token-buf-fill-ptr buf)
-                                 pkg
-                                 (if (token-buf-only-base-chars buf)
-                                     (%readtable-symbol-preference rt)
-                                     'character)
-                                 ;; reader-package behaves as if *package* were that package.
-                                 ;; Hence it should be allowed to create new symbols.
-                                 (eq pkg *reader-package*))))))))))
+          (case restart-kind
+            (:uninterned
+             (return (make-symbol (copy-token-buf-string buf))))
+            (:symbol
+             (return pkg))
+            (t
+             (let ((intern-p (or (/= colons 1)
+                                 (eq pkg *keyword-package*)
+                                 (eq restart-kind :current))))
+               (unless intern-p         ; Try %FIND-SYMBOL
+                 (multiple-value-bind (symbol accessibility)
+                     (%find-symbol (token-buf-string buf) (token-buf-fill-ptr buf) pkg)
+                   (when (eq accessibility :external) (return symbol))
+                   (when (and accessibility
+                              (check-deprecated-export pkg symbol))
+                     (return symbol))
+                   (with-simple-restart (continue "Use symbol anyway.")
+                     (error 'simple-reader-package-error
+                            :package pkg
+                            :stream stream
+                            :format-arguments
+                            (list (copy-token-buf-string buf) (package-name pkg))
+                            :format-control
+                            (if accessibility
+                                "The symbol ~S is not external in the ~A package."
+                                "Symbol ~S not found in the ~A package.")))))
+               (return (%intern (token-buf-string buf)
+                                (token-buf-fill-ptr buf)
+                                pkg
+                                (if (token-buf-only-base-chars buf)
+                                    (%readtable-symbol-preference rt)
+                                    'character)
+                                ;; reader-package behaves as if *package* were that package.
+                                ;; Hence it should be allowed to create new symbols.
+                                (eq pkg *reader-package*)))))))))))
 
 ;;; For semi-external use: Return 3 values: the token-buf,
 ;;; a flag for whether there was an escape char, and the position of
@@ -1714,11 +1727,15 @@ extended <package-name>::<form-in-package> syntax."
          (number-magnitude (integer-length number))
          (divisor-magnitude (1- (integer-length divisor)))
          (magnitude (- number-magnitude divisor-magnitude)))
+    ;; The bound must not cross zero: if the digits alone are already
+    ;; too large (or too small) for any float, keep the exponent at zero,
+    ;; so that the result still overflows (or underflows) instead of being
+    ;; scaled back into range.
     (if (minusp exponent)
-        (max exponent (ceiling (- (+ max-exponent magnitude))
-                               #.(cl:floor (cl:log 10 2))))
-        (min exponent (floor (- max-exponent magnitude)
-                             #.(cl:floor (cl:log 10 2)))))))
+        (max exponent (min 0 (ceiling (- (+ max-exponent magnitude))
+                                      #.(cl:floor (cl:log 10 2)))))
+        (min exponent (max 0 (floor (- max-exponent magnitude)
+                                    #.(cl:floor (cl:log 10 2))))))))
 
 (defun make-float (stream)
   ;; Assume that the contents of *read-buffer* are a legal float, with nothing
@@ -1768,7 +1785,12 @@ extended <package-name>::<form-in-package> syntax."
                                   (#\D 'double-float)
                                   (#\L 'long-float)
                                   (#\R 'rational)))
-                  (exponent (truncate-exponent exponent number divisor))
+                  ;; Limiting the exponent only avoids building huge
+                  ;; powers of ten for a result that cannot be a float
+                  ;; anyway; an exact rational needs the exponent as is.
+                  (exponent (if (eq float-format 'rational)
+                                exponent
+                                (truncate-exponent exponent number divisor)))
                   (result (make-float-aux (* (expt 10 exponent) number)
                                           divisor float-format stream)))
              (return-from make-float
@@ -1897,7 +1919,7 @@ extended <package-name>::<form-in-package> syntax."
                                     (if junk-allowed
                                         (return-from ,(symbolicate 'parse-integer
                                                                    (if radix (princ-to-string radix) ""))
-                                          (values nil end))
+                                          (values nil (- end offset)))
                                         (parse-error "no non-whitespace characters in string ~S.")))
                                  (declare (fixnum i))
                                  (unless (whitespace[1]p (char string i)) (return i))))

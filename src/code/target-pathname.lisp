@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -884,8 +884,8 @@ the operating system native pathname conventions."
                            (version nil versionp)
                            defaults
                            (case :local))
-  "Makes a new pathname from the component arguments. Note that host is
-a host-structure or string."
+  "Make a new pathname from the component arguments. Note that HOST is
+a HOST structure or string."
   (let* ((defaults (when defaults
                      (with-pathname (defaults defaults) defaults)))
          (default-host (if defaults
@@ -1079,8 +1079,8 @@ a host-structure or string."
 
 (defun parse-namestring (thing
                          &optional
-                         host
-                         (defaults *default-pathname-defaults*)
+                           host
+                           (defaults *default-pathname-defaults*)
                          &key (start 0) end junk-allowed)
   (declare (ftype (function * (values (or null pathname) (or null index)))
                   %parse-namestring))
@@ -1095,23 +1095,25 @@ a host-structure or string."
                       (stream
                        (truename defaults)))))
       (declare (type pathname defaults))
-      (etypecase thing
-        (string
-         (with-array-data ((thing thing) (start start) (end end)
-                           :check-fill-pointer t)
-           (multiple-value-bind (pathname position)
-               (%parse-namestring thing found-host defaults start end junk-allowed)
-             (values pathname (- position start)))))
-        (pathname
-         (let ((defaulted-host (or found-host (%pathname-host defaults))))
-           (declare (type host defaulted-host))
-           (unless (eq defaulted-host (%pathname-host thing))
-             (error "The HOST argument doesn't match the pathname host:~%  ~
+      (flet ((parse-pathname (pathname)
+               (let ((defaulted-host (or found-host (%pathname-host defaults))))
+                 (declare (type host defaulted-host))
+                 (unless (eq defaulted-host (%pathname-host pathname))
+                   (error "The HOST argument doesn't match the pathname host:~%  ~
                     ~S and ~S."
-                    defaulted-host (%pathname-host thing))))
-         (values thing start))
-        ((or file-stream synonym-stream)
-         (values (stream-file-name-or-lose thing) nil))))))
+                          defaulted-host (%pathname-host pathname))))
+               (values pathname start)))
+        (etypecase thing
+          (string
+           (with-array-data ((thing thing :offset-var offset) (start start) (end end)
+                             :check-fill-pointer t)
+             (multiple-value-bind (pathname position)
+                 (%parse-namestring thing found-host defaults start end junk-allowed)
+               (values pathname (- position offset)))))
+          (pathname
+           (parse-pathname thing))
+          ((or file-stream synonym-stream)
+           (parse-pathname (stream-file-name-or-lose thing))))))))
 
 (defun %parse-native-namestring (namestr host defaults start end junk-allowed
                                  as-directory)
@@ -1186,26 +1188,27 @@ directory."
                        (parse-native-namestring defaults))
                       (stream
                        (truename defaults)))))
-      (declare (type pathname defaults))
-      (etypecase thing
-        (string
-         (with-array-data ((thing thing) (start start) (end end)
-                           :check-fill-pointer t)
-           (multiple-value-bind (pathname position)
-               (%parse-native-namestring thing
-                                         found-host defaults start end junk-allowed
-                                         as-directory)
-             (values pathname (- position start)))))
-        (pathname
-         (let ((defaulted-host (or found-host (%pathname-host defaults))))
-           (declare (type host defaulted-host))
-           (unless (eq defaulted-host (%pathname-host thing))
-             (error "The HOST argument doesn't match the pathname host:~%  ~
+      (flet ((parse-pathname (pathname)
+               (let ((defaulted-host (or found-host (%pathname-host defaults))))
+                 (declare (type host defaulted-host))
+                 (unless (eq defaulted-host (%pathname-host pathname))
+                   (error "The HOST argument doesn't match the pathname host:~%  ~
                      ~S and ~S."
-                    defaulted-host (%pathname-host thing))))
-         (values thing start))
-        ((or file-stream synonym-stream)
-         (values (stream-file-name-or-lose thing) nil))))))
+                          defaulted-host (%pathname-host pathname))))
+               (values pathname start)))
+       (etypecase thing
+         (string
+          (with-array-data ((thing thing :offset-var offset) (start start) (end end)
+                            :check-fill-pointer t)
+            (multiple-value-bind (pathname position)
+                (%parse-native-namestring thing
+                                          found-host defaults start end junk-allowed
+                                          as-directory)
+              (values pathname (- position offset)))))
+         (pathname
+          (parse-pathname thing))
+         ((or file-stream synonym-stream)
+          (parse-pathname (stream-file-name-or-lose thing))))))))
 
 (defun native-namestring (pathname &key as-file)
   "Construct the full native (name)string form of PATHNAME.  For
@@ -1591,9 +1594,7 @@ unspecified elements into a completed to-pathname based on the to-wildname."
            :args (list word)
            :namestring word :offset 0))
   (dotimes (i (length word) (string-upcase word))
-    ;; um, how do we know it's SIMPLE-STRING when the decl at the top
-    ;; only says STRING?
-    (let ((ch (schar word i)))
+    (let ((ch (char word i)))
       (unless (lpn-word-char-p ch)
           (error 'namestring-parse-error
                  :complaint "logical namestring character which ~
@@ -1804,7 +1805,7 @@ unspecified elements into a completed to-pathname based on the to-wildname."
   `(satisfies logical-namestring-p))
 
 (defun logical-pathname (pathspec)
-  "Converts the pathspec argument to a logical-pathname and returns it."
+  "Convert the pathspec argument to a logical-pathname and return it."
   (declare (type (or logical-pathname string stream) pathspec)
            (values logical-pathname))
   (if (typep pathspec 'logical-pathname)
@@ -1996,8 +1997,8 @@ unspecified elements into a completed to-pathname based on the to-wildname."
       possibly-logical-pathname))
 
 (defun load-logical-pathname-translations (host)
-  "Reads logical pathname translations from SYS:SITE;HOST.TRANSLATIONS.NEWEST,
-with HOST replaced by the supplied parameter. Returns T on success.
+  "Read logical pathname translations from SYS:SITE;HOST.TRANSLATIONS.NEWEST,
+with HOST replaced by the supplied parameter. Return T on success.
 
 If HOST is already defined as logical pathname host, no file is loaded and NIL
 is returned.
@@ -2047,10 +2048,10 @@ experimental and subject to change."
             ("SYS:OUTPUT;**;*.*.*" ,output)))))
 
 (defun set-sbcl-source-location (pathname)
-  "Initialize the SYS logical host based on PATHNAME, which should be
-the top-level directory of the SBCL sources. This will replace any
-existing translations for \"SYS:SRC;\", \"SYS:CONTRIB;\", and
-\"SYS:OUTPUT;\". Other \"SYS:\" translations are preserved."
+  "Initialize the `\\\\SYS` logical host based on PATHNAME, which should
+be the top-level directory of the SBCL sources. This will replace any
+existing translations for `\"SYS:SRC;\"`, `\"SYS:CONTRIB;\"`, and
+`\"SYS:OUTPUT;\"`. Other `\"SYS:\"` translations are preserved."
   (let ((truename (truename pathname))
         (current-translations
          (remove-if (lambda (translation)

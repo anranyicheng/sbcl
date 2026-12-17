@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -43,7 +43,6 @@
 (define-vop (checked-cell-ref)
   (:args (object :scs (descriptor-reg) :target obj-temp))
   (:results (value :scs (descriptor-reg any-reg)))
-  (:policy :fast-safe)
   (:vop-var vop)
   (:save-p :compute-only)
   (:temporary (:scs (descriptor-reg) :from (:argument 0)) obj-temp))
@@ -64,7 +63,6 @@
   (:args (object :scs (descriptor-reg)))
   (:conditional)
   (:info target not-p)
-  (:policy :fast-safe)
   (:temporary (:scs (descriptor-reg)) value)
   (:translate boundp)
   (:generator 9
@@ -85,7 +83,6 @@
   (:translate symbol-global-value))
 
 (define-vop (symbol-hash)
-  (:policy :fast-safe)
   (:translate symbol-hash)
   (:args (symbol :scs (descriptor-reg)))
   (:results (res :scs (unsigned-reg)))
@@ -105,7 +102,6 @@
 
 (define-vop (safe-fdefn-fun)
   (:translate safe-fdefn-fun)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg) :target obj-temp))
   (:results (value :scs (descriptor-reg any-reg)))
   (:vop-var vop)
@@ -119,7 +115,6 @@
       (inst b :eq err-lab))))
 
 (define-vop (set-fdefn-fun)
-  (:policy :fast-safe)
   (:args (function :scs (descriptor-reg))
          (fdefn :scs (descriptor-reg)))
   (:temporary (:scs (non-descriptor-reg)) lip type)
@@ -136,7 +131,6 @@
       (storew function fdefn fdefn-fun-slot other-pointer-lowtag))))
 
 (define-vop (fdefn-makunbound)
-  (:policy :fast-safe)
   (:translate fdefn-makunbound)
   (:args (fdefn :scs (descriptor-reg)))
   (:temporary (:scs (non-descriptor-reg)) lip temp)
@@ -185,15 +179,10 @@
     (inst sub bsp-temp bsp-temp (* 2 n-word-bytes))
     (store-symbol-value bsp-temp *binding-stack-pointer*)))
 
-(define-vop (unbind-to-here)
-  (:args (arg :scs (descriptor-reg any-reg) :target where))
-  (:temporary (:scs (any-reg) :from (:argument 0)) where)
-  (:temporary (:scs (descriptor-reg)) symbol value)
-  (:temporary (:scs (any-reg)) bsp-temp zero-temp)
-  (:generator 0
+(defun unbind-to-here (where symbol value bsp-temp zero-temp)
+  (assemble ()
     (load-symbol-value bsp-temp *binding-stack-pointer*)
     (inst mov zero-temp 0)
-    (move where arg)
     (inst cmp where bsp-temp)
     (inst b :eq DONE)
 
@@ -211,6 +200,13 @@
 
     DONE
     (store-symbol-value bsp-temp *binding-stack-pointer*)))
+
+(define-vop (unbind-to-here)
+  (:args (where :scs (descriptor-reg any-reg)))
+  (:temporary (:scs (descriptor-reg)) symbol value)
+  (:temporary (:scs (any-reg)) bsp-temp zero-temp)
+  (:generator 0
+    (unbind-to-here where symbol value bsp-temp zero-temp)))
 
 ;;;; Closure indexing.
 
@@ -255,7 +251,6 @@
 ;;;; Instance hackery:
 
 (define-vop ()
-  (:policy :fast-safe)
   (:translate %instance-length)
   (:args (struct :scs (descriptor-reg)))
   (:results (res :scs (unsigned-reg)))
@@ -277,7 +272,6 @@
 
 (define-vop (code-header-set)
   (:translate code-header-set)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg))
          (value :scs (any-reg descriptor-reg)))
@@ -337,7 +331,6 @@
            `(progn
               (define-vop ()
                 (:translate ,(symbolicate "%RAW-INSTANCE-REF/" name))
-                (:policy :fast-safe)
                 (:args (object :scs (descriptor-reg))
                        (index :scs (any-reg)))
                 (:arg-types * positive-fixnum)
@@ -348,7 +341,6 @@
                 (:generator 5 ,@(emit-generator ref-inst nil)))
               (define-vop ()
                 (:translate ,(symbolicate "%RAW-INSTANCE-SET/" name))
-                (:policy :fast-safe)
                 (:args (object :scs (descriptor-reg))
                        (index :scs (any-reg))
                        (value :scs (,value-sc)))

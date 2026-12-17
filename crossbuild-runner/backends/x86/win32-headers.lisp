@@ -173,20 +173,11 @@
 (defconstant s-ifmt 61440) ; #xf000
 (defconstant s-ifdir 16384) ; #x4000
 (defconstant s-ifreg 32768) ; #x8000
-(define-alien-type ino-t (unsigned 16))
 (define-alien-type time-t (signed 32))
 (define-alien-type off-t (signed 32))
 (define-alien-type size-t (unsigned 32))
 (define-alien-type ssize-t (unsigned 32))
 (define-alien-type mode-t (unsigned 16))
-(define-alien-type wst-dev-t (unsigned 32))
-(define-alien-type wst-ino-t (unsigned 16))
-(define-alien-type wst-off-t (unsigned 32))
-(define-alien-type wst-blksize-t (unsigned 32))
-(define-alien-type wst-blkcnt-t (unsigned 32))
-(define-alien-type wst-nlink-t (signed 16))
-(define-alien-type wst-uid-t (signed 16))
-(define-alien-type wst-gid-t (signed 16))
 (defconstant fd-setsize 1024) ; #x400
 
 (defconstant sizeof-sigset_t 4) ; #x4
@@ -206,12 +197,3 @@
 
 (defconstant sizeof-timespec 8) ; #x8
 (defconstant sizeof-timeval 8) ; #x8
-
-(in-package "SB-KERNEL")
-
-;;; GENCGC related
-(define-alien-type page-index-t (signed 32))
-(define-alien-type generation-index-t (signed 8))
-
-;;; Our runtime types
-(define-alien-type os-vm-size-t (unsigned 32))

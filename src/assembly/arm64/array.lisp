@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -14,7 +14,6 @@
 
 (macrolet ((def (name sys)
              `(define-assembly-routine (,name
-                                        (:policy :fast-safe)
                                         (:arg-types positive-fixnum
                                                     positive-fixnum
                                                     positive-fixnum))
@@ -48,7 +47,6 @@
   (def sys-allocate-vector-on-heap t))
 
 (define-assembly-routine (allocate-vector-on-stack
-                          (:policy :fast-safe)
                           (:arg-types positive-fixnum
                                       positive-fixnum
                                       positive-fixnum))
@@ -77,37 +75,8 @@
   (inst cmp temp bytes)
   (inst b :lt LOOP))
 
-(define-assembly-routine (allocate-vector-on-number-stack
-                          (:policy :fast-safe)
-                          (:arg-types positive-fixnum
-                                      positive-fixnum
-                                      positive-fixnum))
-    ((:arg type any-reg r0-offset)
-     (:arg length any-reg r1-offset)
-     (:arg words any-reg r2-offset)
-     (:res result descriptor-reg r0-offset)
-
-     (:temp temp non-descriptor-reg nl0-offset))
-  (inst lsr temp type n-fixnum-tag-bits)
-  (inst lsl words words (- word-shift n-fixnum-tag-bits))
-  (inst add words words (* (1+ vector-data-offset) n-word-bytes))
-  (inst and words words (bic-mask lowtag-mask)) ; double-word align
-
-  (inst sub nsp-tn nsp-tn (extend words :lsl 0)) ;; to make go to SP instead of ZR.
-  (inst mov-sp tmp-tn nsp-tn)
-  (inst add result tmp-tn other-pointer-lowtag)
-
-  ;; Zero fill
-  (inst add words tmp-tn words)
-  LOOP
-  (inst stp zr-tn zr-tn (@ words (- (* n-word-bytes 2)) :pre-index))
-  (inst cmp words tmp-tn)
-  (inst b :gt LOOP)
-  (inst stp temp length (@ tmp-tn)))
-
 (define-assembly-routine (%data-vector-and-index
                           (:translate %data-vector-and-index)
-                          (:policy :fast-safe)
                           (:arg-types t positive-fixnum)
                           (:result-types t positive-fixnum))
     ((:arg array descriptor-reg r0-offset)
@@ -132,7 +101,6 @@
 
 (define-assembly-routine (%data-vector-and-index/check-bound
                           (:translate %data-vector-and-index/check-bound)
-                          (:policy :fast-safe)
                           (:arg-types t positive-fixnum)
                           (:result-types t positive-fixnum)
                           (:save-p :compute-only))
@@ -177,7 +145,6 @@
 
 (define-assembly-routine (%data-vector-pop
                           (:translate %data-vector-pop)
-                          (:policy :fast-safe)
                           (:arg-types t)
                           (:result-types t positive-fixnum)
                           (:save-p :compute-only)
@@ -213,43 +180,41 @@
 
 (define-assembly-routine (%data-vector-push
                           (:translate %data-vector-push)
-                          (:policy :fast-safe)
                           (:arg-types t)
-                          (:result-types t t)
+                          (:result-types t t positive-fixnum)
                           (:save-p :compute-only)
                           (:check-type t))
     ((:arg array descriptor-reg r0-offset)
      (:res result descriptor-reg r0-offset)
-     (:res offset descriptor-reg r1-offset))
+     (:res offset descriptor-reg r1-offset)
+     (:res old-fp any-reg r2-offset))
   (declare (ignore result))
-  (let ((error (generate-error-code nil 'fill-pointer-error array)))
-    (assemble ()
+  (inst ldr tmp-tn (@ array (- other-pointer-lowtag)))
+  (inst tbz tmp-tn (1- (integer-length (ash +array-fill-pointer-p+ array-flags-position)))
+        (generate-error-code nil 'fill-pointer-error array))
 
-      (inst ldr tmp-tn (@ array (- other-pointer-lowtag)))
-      (inst tbz tmp-tn (1- (integer-length (ash +array-fill-pointer-p+ array-flags-position)))
-            error)
+  (loadw offset array array-fill-pointer-slot other-pointer-lowtag)
+  (move old-fp offset)
+  (loadw tmp-tn array array-elements-slot other-pointer-lowtag)
+  (inst cmp tmp-tn offset)
+  (inst b :ne SKIP)
+  (inst mov offset null-tn)
+  (inst ret)
 
-      (loadw offset array array-fill-pointer-slot other-pointer-lowtag)
-      (loadw tmp-tn array array-elements-slot other-pointer-lowtag)
-      (inst cmp tmp-tn offset)
-      (inst b :ne SKIP)
-      (inst mov offset null-tn)
-      (inst ret)
+  SKIP
+  (inst add tmp-tn offset (fixnumize 1))
+  (storew tmp-tn array array-fill-pointer-slot other-pointer-lowtag)
 
-      SKIP
-      (inst add tmp-tn offset (fixnumize 1))
-      (storew tmp-tn array array-fill-pointer-slot other-pointer-lowtag)
-
-      LOOP
-      (loadw tmp-tn array array-displacement-slot other-pointer-lowtag)
-      (inst add offset offset tmp-tn)
-      (loadw array array array-data-slot other-pointer-lowtag)
+  LOOP
+  (loadw tmp-tn array array-displacement-slot other-pointer-lowtag)
+  (inst add offset offset tmp-tn)
+  (loadw array array array-data-slot other-pointer-lowtag)
 
 
-      (inst ldrb tmp-tn (@ array (- other-pointer-lowtag)))
-      (inst cmp tmp-tn simple-array-widetag)
-      (inst b :eq LOOP)
-      (inst cmp tmp-tn complex-base-string-widetag)
-      (inst b :ge LOOP)
+  (inst ldrb tmp-tn (@ array (- other-pointer-lowtag)))
+  (inst cmp tmp-tn simple-array-widetag)
+  (inst b :eq LOOP)
+  (inst cmp tmp-tn complex-base-string-widetag)
+  (inst b :ge LOOP)
 
-      DONE)))
+  DONE)

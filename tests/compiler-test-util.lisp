@@ -28,6 +28,7 @@
            #:inspect-ir
            #:ir1-named-calls
            #:ir1-funargs
+           #:ir2-vops
            #:disassembly-lines
            #:do-blocks
            #:do-nodes
@@ -35,11 +36,16 @@
 
 (cl:in-package :ctu)
 
+;;; Report the type the compiler ended up with for X.
 (unless (fboundp 'compiler-derived-type)
   (defknown compiler-derived-type (t) (values t t) (flushable))
-  (deftransform compiler-derived-type ((x) * * :node node)
-    (sb-c::delay-ir1-transform node :ir1-phases)
-    `(values ',(type-specifier (sb-c::lvar-type x)) t))
+  (sb-c::defoptimizer (compiler-derived-type sb-c::ir2-convert) ((x) node block)
+    (let ((lvar (sb-c::node-lvar node)))
+      (sb-c::move-lvar-result
+       node block
+       (list (sb-c::emit-constant (type-specifier (sb-c::lvar-type x)))
+             (sb-c::emit-constant t))
+       lvar)))
   (defun compiler-derived-type (x)
     (declare (ignore x))
     (values t nil)))
@@ -105,6 +111,20 @@
                     (sb-c::ir2-block-next ,block-var)))
        ((null ,block-var) ,result)
      ,@forms))
+
+(defun ir2-vops (form &optional (name t))
+  (let (vops)
+    (inspect-ir
+     form
+     (lambda (component)
+       (ctu:do-ir2-blocks (block component)
+         (do ((vop (sb-c::ir2-block-start-vop block)
+                   (sb-c:vop-next vop)))
+             ((null vop))
+           (push (if name
+                     (sb-c:vop-name vop)
+                     vop) vops)))))
+    vops))
 
 (defun ir1-named-calls (lambda-expression &optional (full t))
   (declare (ignorable lambda-expression full))
@@ -176,8 +196,9 @@
     #+linkage-space
     (loop for index in (sb-c:unpack-code-fixup-locs (sb-vm::%code-fixups code))
           for this = (sb-vm::linkage-addr->name index :index)
-          when (or (not namep) (equal this name))
-          collect this)
+          for fdefn-name = (if (sb-kernel:fdefn-p this) (sb-kernel:fdefn-name this) this)
+          when (or (not namep) (equal name fdefn-name))
+          collect fdefn-name)
     #-linkage-space
     (sb-int:binding* (((start count) (code-header-fdefn-range code)))
       (loop for i from start repeat count
@@ -213,7 +234,7 @@
        (progn #+sb-thread
               (sb-int:with-system-mutex (sb-thread::*make-thread-lock*)
                 (sb-impl::finalizer-thread-stop)
-                (sb-thread:%dispose-thread-structs))
+                (sb-thread::%dispose-thread-structs))
               #+(and sb-thread gencgc) (sb-vm::close-thread-alloc-region)
               (setf sb-int:*n-bytes-freed-or-purified* 0)
 
@@ -303,7 +324,7 @@
              (incf n))))))
     n))
 
-(defun disassembly-lines (fun)
+(defun disassembly-lines (fun &optional component)
   ;; FIXME: I don't remember what this override of the hook is for.
   (sb-int:encapsulate 'sb-disassem::add-debugging-hooks 'test
                       (lambda (f &rest args) (declare (ignore f args))))
@@ -314,6 +335,8 @@
                 (with-output-to-string (s)
                   (let ((sb-disassem:*disassem-location-column-width* 0)
                         (*print-pretty* nil))
-                    (disassemble fun :stream s)))
+                    (if component
+                        (sb-disassem:disassemble-code-component fun :stream s)
+                        (disassemble fun :stream s))))
                 #\newline)))
     (sb-int:unencapsulate 'sb-disassem::add-debugging-hooks 'test)))

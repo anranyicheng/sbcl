@@ -1,6 +1,21 @@
 #if !defined(_INCLUDE_THREAD_H_)
 #define _INCLUDE_THREAD_H_
 
+#define DEFAULT_BINDING_STACK_SIZE (1024*1024)   /* chosen at random */
+#define DEFAULT_ALIEN_STACK_SIZE (1024*1024)     /* chosen at random */
+#ifndef BINDING_STACK_SIZE
+#define BINDING_STACK_SIZE DEFAULT_BINDING_STACK_SIZE
+#endif
+#ifndef ALIEN_STACK_SIZE
+#define ALIEN_STACK_SIZE   DEFAULT_ALIEN_STACK_SIZE
+#endif
+
+/* eventually choosable per-thread: */
+#ifndef DEFAULT_CONTROL_STACK_SIZE // CFLAGS=-D... can set this
+#define DEFAULT_CONTROL_STACK_SIZE (2*1024*1024)
+#endif
+
+#if !defined(__ASSEMBLER__)
 #include <sys/types.h>
 #include <stdbool.h>
 #include <unistd.h>
@@ -14,7 +29,6 @@
 #include "genesis/thread.h"
 #include "genesis/vector.h"
 #include "interrupt.h"
-#include "validate.h"           /* for BINDING_STACK_SIZE etc */
 #include "gc-typedefs.h" // for page_index_t
 
 enum threadstate {STATE_RUNNING=1, STATE_STOPPED, STATE_DEAD};
@@ -91,6 +105,9 @@ struct extra_thread_data
     os_context_register_t carried_base_pointer;
     HANDLE synchronous_io_handle_and_flag;
     void* waiting_on_address; // used only if #+sb-futex
+    SOCKET wake_read;
+    SOCKET wake_write;
+    BOOL waiting_in_select;
 #endif
     int arena_count; // number of structures in arena_saveareas
     arena_state* arena_savearea;
@@ -109,8 +126,9 @@ struct extra_thread_data
 
 extern int dynamic_values_bytes;
 
-#define THREAD_ALIGNMENT_BYTES BACKEND_PAGE_BYTES
-#define CONTROL_STACK_ALIGNMENT_BYTES BACKEND_PAGE_BYTES
+#define CONTROL_STACK_ALIGNMENT_BYTES os_reported_page_size
+#define THREAD_CONTROL_STACK_SIZE(th) \
+  ((unsigned int)((char*)(th)->binding_stack_start - (char*)(th)->os_address))
 
 #ifdef LISP_FEATURE_SB_THREAD
 #define for_each_thread(th) for(th=all_threads;th;th=th->next)
@@ -146,9 +164,9 @@ extern int dynamic_values_bytes;
 #else
 #  if defined(BINDING_STACK_POINTER)
 #define get_binding_stack_pointer(thread)       \
-    SymbolValue(BINDING_STACK_POINTER, thread)
-#define set_binding_stack_pointer(thread,value) \
-    SetSymbolValue(BINDING_STACK_POINTER, (lispobj)(value), thread)
+    ((lispobj*)SYMBOL(BINDING_STACK_POINTER)->value)
+#define set_binding_stack_pointer(thread,newval) \
+    SYMBOL(BINDING_STACK_POINTER)->value = (lispobj)(newval)
 #  else
 #define get_binding_stack_pointer(thread)       \
     (current_binding_stack_pointer)
@@ -186,13 +204,6 @@ static inline void* calc_altstack_base(struct thread* thread) {
         + ALIGN_UP(sizeof (struct extra_thread_data), N_WORD_BYTES);
 }
 extern void* calc_altstack_end(struct thread* thread);
-static inline int calc_altstack_size(struct thread* thread) {
-    // 'end' is calculated as exactly the end address we got from the OS.
-    // The usually ends up making the stack slightly larger than ALT_STACK_SIZE
-    // bytes due to the addition of THREAD_ALIGNMENT_BYTES of padding.
-    // If the memory was as aligned as we'd like, the padding is ours to keep.
-    return (char*)calc_altstack_end(thread) - (char*)calc_altstack_base(thread);
-}
 
 /* This is clearly per-arch and possibly even per-OS code, but we can't
  * put it somewhere sensible like x86-linux-os.c because it needs too
@@ -352,6 +363,8 @@ extern int sb_GetTID();
 #define THREAD_JIT_WP(x)
 #endif
 
+extern struct thread *alloc_thread_struct(void*, unsigned int);
+extern void free_thread_struct(struct thread *);
 extern bool is_in_stack_space(lispobj);
 extern void scrub_control_stack(void);
 extern void scrub_control_stacks(void);
@@ -365,5 +378,68 @@ extern int handle_tls_deref_trap(os_context_t*, os_vm_address_t);
 #else
 # define bytes_per_tls_symbol N_WORD_BYTES
 #endif
+
+// Return N in-use words of thread's multiple-value return area
+extern int thread_mv_cell_count(struct thread*);
+
+#if defined LISP_FEATURE_WIN32 && defined LISP_FEATURE_C_STACK_IS_CONTROL_STACK
+#define STACK_GUARD_SIZE (win32_page_size + win32_stack_guarantee)
+#else
+#define STACK_GUARD_SIZE os_vm_page_size
+#endif
+
+#ifdef LISP_FEATURE_STACK_GROWS_DOWNWARD_NOT_UPWARD
+
+#define CONTROL_STACK_HARD_GUARD_PAGE(th) \
+    ((os_vm_address_t)(th->control_stack_start))
+#define CONTROL_STACK_GUARD_PAGE(th) \
+    (CONTROL_STACK_HARD_GUARD_PAGE(th) + os_reported_page_size)
+#define CONTROL_STACK_RETURN_GUARD_PAGE(th) \
+    (CONTROL_STACK_GUARD_PAGE(th) + STACK_GUARD_SIZE)
+#else
+
+#define CONTROL_STACK_HARD_GUARD_PAGE(th) \
+    (((os_vm_address_t)(th->control_stack_end)) - os_reported_page_size)
+#define CONTROL_STACK_GUARD_PAGE(th) \
+    (CONTROL_STACK_HARD_GUARD_PAGE(th) - STACK_GUARD_SIZE)
+#define CONTROL_STACK_RETURN_GUARD_PAGE(th) \
+    (CONTROL_STACK_GUARD_PAGE(th) - STACK_GUARD_SIZE)
+
+#endif
+
+#define ALIEN_STACK_HARD_GUARD_PAGE(th)         \
+    ((os_vm_address_t)(th->alien_stack_start))
+#define ALIEN_STACK_GUARD_PAGE(th) \
+    (ALIEN_STACK_HARD_GUARD_PAGE(th) + os_reported_page_size)
+#define ALIEN_STACK_RETURN_GUARD_PAGE(th) \
+    (ALIEN_STACK_GUARD_PAGE(th) + os_reported_page_size)
+
+#define BINDING_STACK_HARD_GUARD_PAGE(th)                              \
+    (((os_vm_address_t)th->binding_stack_start) + BINDING_STACK_SIZE - \
+     os_reported_page_size)
+#define BINDING_STACK_GUARD_PAGE(th) \
+    (BINDING_STACK_HARD_GUARD_PAGE(th) - os_reported_page_size)
+#define BINDING_STACK_RETURN_GUARD_PAGE(th) \
+    (BINDING_STACK_GUARD_PAGE(th) - os_reported_page_size)
+
+extern void
+protect_control_stack_hard_guard_page(int protect_p, struct thread *thread);
+extern void
+protect_control_stack_guard_page(int protect_p, struct thread *thread);
+extern void
+protect_control_stack_return_guard_page(int protect_p, struct thread *thread);
+extern void
+protect_binding_stack_hard_guard_page(int protect_p, struct thread *thread);
+extern void
+protect_binding_stack_guard_page(int protect_p, struct thread *thread);
+extern void
+protect_binding_stack_return_guard_page(int protect_p, struct thread *thread);
+extern void
+protect_alien_stack_hard_guard_page(int protect_p, struct thread *thread);
+extern void
+protect_alien_stack_guard_page(int protect_p, struct thread *thread);
+extern void
+protect_alien_stack_return_guard_page(int protect_p, struct thread *thread);
+#endif /* !__ASSEMBLER__ */
 
 #endif /* _INCLUDE_THREAD_H_ */

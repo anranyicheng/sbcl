@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -138,18 +138,22 @@
 ;;; The ``new-value'' for array setters must fit in the array, and the
 ;;; return type is going to be the same as the new-value for SETF
 ;;; functions.
+(defun new-value-type (new-value array)
+  (let ((type (type-array-element-type (lvar-type array))))
+    (if (eq type *wild-type*)
+        (lvar-type new-value)
+        (type-intersection (lvar-type new-value) type))))
+
+;;; Return true if the call is deleted, as it can't store NEW-VALUE.
 (defun assert-new-value-type (new-value array)
   (let ((type (type-array-element-type (lvar-type array)))
-        (value-type (lvar-type new-value)))
-    (cond ((eq type *wild-type*)
-           value-type)
-          (t
-           (assert-lvar-type
-            new-value
-            type
-            (lexenv-policy (node-lexenv (lvar-dest new-value)))
-            'aref-context)
-           (type-intersection value-type type)))))
+        (call (lvar-dest new-value)))
+    (unless (eq type *wild-type*)
+      (assert-lvar-type new-value
+                        type
+                        (lexenv-policy (node-lexenv call))
+                        'aref-context))
+    (node-deleted call)))
 
 (defoptimizers externally-checkable-type
     (hairy-data-vector-set/check-bounds
@@ -171,79 +175,6 @@
 
 ;;;; DERIVE-TYPE optimizers
 
-(defun sequence-elements-type (sequence &optional key)
-  (let ((constant (lvar-constant sequence))
-        min
-        max
-        union)
-    (or (when constant
-          (if (and (arrayp (constant-value constant))
-                   (not key))
-              (derive-aref-type sequence)
-              (or (getf (leaf-info constant) key)
-                  (setf (getf (leaf-info constant) key)
-                        (let ((sequence (constant-value constant)))
-                          (if (null sequence)
-                              *universal-type*
-                              (flet ((process (elt)
-                                       (let* ((elt (if key
-                                                       (handler-case (funcall key elt)
-                                                         (error ()
-                                                           (return-from sequence-elements-type *universal-type*)))
-                                                       elt))
-                                              (type (typecase elt ;; ctype-of gives too much detail
-                                                      (integer
-                                                       (if min
-                                                           (setf min (min min elt)
-                                                                 max (max max elt))
-                                                           (setf min elt
-                                                                 max elt))
-                                                       nil)
-                                                      (cons
-                                                       (specifier-type 'cons))
-                                                      (simple-string
-                                                       (specifier-type 'simple-string))
-                                                      (string
-                                                       (specifier-type 'string))
-                                                      (simple-vector
-                                                       (specifier-type 'simple-vector))
-                                                      ((simple-array * (*))
-                                                       (specifier-type '(simple-array * (*))))
-                                                      (vector
-                                                       (specifier-type 'vector))
-                                                      (array
-                                                       (specifier-type 'array))
-                                                      (character
-                                                       (specifier-type 'character))
-                                                      (symbol
-                                                       (specifier-type 'symbol))
-                                                      (double-float
-                                                       (specifier-type 'double-float))
-                                                      (single-float
-                                                       (specifier-type 'single-float))
-                                                      (t (return-from sequence-elements-type *universal-type*)))))
-                                         (when type
-                                           (setf union
-                                                 (if union
-                                                     (type-union union type)
-                                                     type))))))
-                                (when (cond ((vectorp sequence)
-                                             (loop for x across sequence
-                                                   do (process x))
-                                             t)
-                                            ((proper-or-dotted-list-p sequence)
-                                             (loop for car = (pop sequence)
-                                                   do (process car)
-                                                   while (consp sequence))
-                                             t))
-                                  (if min
-                                      (let ((int (make-numeric-type 'integer min max)))
-                                        (if union
-                                            (type-union union int)
-                                            int))
-                                      union)))))))))
-        (type-array-element-type (lvar-type sequence)))))
-
 (defmacro xc-typecase (arg &rest clauses)
   #+sb-xc-host
   `(cond ,@(mapcar (lambda (clause)
@@ -251,183 +182,263 @@
                    clauses))
   #-sb-xc-host `(typecase ,arg . ,clauses))
 
-(defun derive-aref-type (array)
-  (or (let ((constant (lvar-constant array))
-            min
-            max
-            symbols
-            union
-            (conses t)
-            any-conses
-            (car-type *empty-type*)
-            car-min car-max car-symbols
-            (cdr-type *empty-type*)
-            cdr-min cdr-max cdr-symbols)
-        (block nil
-          (when constant
-            (or (getf (leaf-info constant) nil)
-                (setf (getf (leaf-info constant) nil)
-                      (let ((array (constant-value constant)))
-                        (or
-                         (and (zerop (array-total-size array))
-                              *empty-type*)
-                         #-sb-xc-host
-                         (flet ((int-min-max (array min max)
-                                  (declare (optimize (insert-array-bounds-checks 0)))
-                                  (with-array-data ((array array) (start) (end))
-                                    (let ((min min)
-                                          (max max))
-                                      (loop for i from start below end
-                                            do
-                                            (let ((elt (aref array i)))
-                                              (when (> elt max)
-                                                (setf max elt))
-                                              (when (< elt min)
-                                                (setf min elt))))
-                                      (make-numeric-type 'integer min max)))))
-                           (declare (inline int-min-max))
-                           (macrolet ((test (type)
-                                        (let ((ctype (specifier-type type)))
-                                          `(and (typep array '(array ,type))
-                                                (int-min-max (the (array ,type) array)
-                                                             ,(numeric-type-high ctype)
-                                                             ,(numeric-type-low ctype))))))
-                             (cond
-                               ((test word))
-                               ((test sb-vm:signed-word))
-                               ((test (unsigned-byte 8)))
-                               ((test (signed-byte 8)))
-                               ((test (unsigned-byte 16)))
-                               ((test (signed-byte 16)))
-                               #+64-bit
-                               ((test (unsigned-byte 32)))
-                               #+64-bit
-                               ((test (signed-byte 32)))
-                               ((test fixnum))
-                               ((test bit))
-                               ((csubtypep (array-type-specialized-element-type (leaf-type constant))
-                                           (specifier-type '(or float complex base-char)))
-                                (return)))))
-                         (flet ((lower-type (elt min max set-min set-max symbols set-symbols
-                                             give-up)
-                                  (declare (ignorable symbols set-symbols))
-                                  ;; ctype-of gives too much detail
-                                  (xc-typecase elt
-                                    (integer
-                                     (funcall set-min
-                                              (if min
-                                                  (min min elt)
-                                                  elt))
-                                     (funcall set-max
-                                              (if max
-                                                  (max max elt)
-                                                  elt))
-                                     nil)
-                                    #+sb-xc-host
-                                    (symbol
-                                     (specifier-type 'symbol))
-                                    #-sb-xc-host
-                                    (symbol
-                                     (unless symbols
-                                       (setf symbols (alloc-xset)))
-                                     (add-to-xset elt symbols)
-                                     (funcall set-symbols symbols)
-                                     nil)
-                                    (cons
-                                     (specifier-type 'cons))
-                                    (simple-string
-                                     (specifier-type 'simple-string))
-                                    (string
-                                     (specifier-type 'string))
-                                    (simple-vector
-                                     (specifier-type 'simple-vector))
-                                    ((simple-array * (*))
-                                     (specifier-type '(simple-array * (*))))
-                                    (vector
-                                     (specifier-type 'vector))
-                                    (array
-                                     (specifier-type 'array))
-                                    #+sb-unicode
-                                    (base-char
-                                     (specifier-type 'base-char))
-                                    (character
-                                     (specifier-type 'character))
-                                    (double-float
-                                     (specifier-type 'double-float))
-                                    (single-float
-                                     (specifier-type 'single-float))
-                                    (t (funcall give-up)))))
-                           (loop for i below (array-total-size array)
-                                 for elt = (row-major-aref array i)
-                                 for type = (cond ((and conses
-                                                        (consp elt))
-                                                   (block nil
-                                                     (let ((type (lower-type (car elt) car-min car-max
-                                                                             (lambda (new)
-                                                                               (setf car-min new))
-                                                                             (lambda (new)
-                                                                               (setf car-max new))
-                                                                             car-symbols
-                                                                             (lambda (new)
-                                                                               (setf car-symbols new))
-                                                                             (lambda ()
-                                                                               (setf conses nil)
-                                                                               (return (specifier-type 'cons))))))
-                                                       (when type
-                                                         (setf car-type (type-union type car-type))))
-                                                     (let ((type (lower-type (cdr elt) cdr-min cdr-max
-                                                                             (lambda (new)
-                                                                               (setf cdr-min new))
-                                                                             (lambda (new)
-                                                                               (setf cdr-max new))
-                                                                             cdr-symbols
-                                                                             (lambda (new)
-                                                                               (setf cdr-symbols new))
-                                                                             (lambda ()
-                                                                               (setf conses nil)
-                                                                               (return (specifier-type 'cons))))))
-                                                       (when type
-                                                         (setf cdr-type (type-union type cdr-type))))
-                                                     (setf any-conses t)
-                                                     nil))
-                                                  (t
-                                                   (lower-type elt min max
-                                                               (lambda (new)
-                                                                 (setf min new))
-                                                               (lambda (new)
-                                                                 (setf max new))
-                                                               symbols
-                                                               (lambda (new)
-                                                                 (setf symbols new))
-                                                               (lambda ()
-                                                                 (return)))))
-                                 do (when type
-                                      (setf union
-                                            (if union
-                                                (type-union union type)
-                                                type)))
-                                 finally
-                                 (flet ((result (union symbols min max)
-                                          (when symbols
-                                            (let ((symbols (make-member-type symbols)))
-                                              (setf union (if union
-                                                              (type-union union symbols)
-                                                              symbols))))
-                                          (if min
-                                              (let ((int (make-numeric-type 'integer min max)))
-                                                (if union
-                                                    (type-union union int)
-                                                    int))
-                                              union)))
-                                   (let ((union (result union symbols min max)))
-                                     (return
-                                       (if (and conses
-                                                any-conses)
-                                           (type-union (or union *empty-type*)
-                                                       (sb-c::make-cons-type (result car-type car-symbols car-min car-max)
-                                                                             (result cdr-type cdr-symbols cdr-min cdr-max)))
-                                           union)))))))))))))
-      (type-array-element-type (lvar-type array))))
+(defun dotted-list-length (list)
+  (let ((length 0))
+    (declare (fixnum length))
+    (loop until (atom list)
+          do (pop list)
+             (incf length))
+    (values length list)))
+
+(defun constant-sequence-element-type (sequence &optional key index)
+  (let (min
+        max
+        symbols
+        union
+        (conses t)
+        any-conses
+        (car-type *empty-type*)
+        car-min car-max car-symbols
+        (cdr-type *empty-type*)
+        cdr-min cdr-max cdr-symbols)
+    (if (if (listp sequence)
+            (or (null sequence)
+                (not (proper-or-dotted-list-p sequence)))
+            (= (array-total-size sequence) 0))
+        nil
+        (let ()
+          #-sb-xc-host
+          (unless key
+            (flet ((int-min-max (array min max)
+                     (declare (optimize (insert-array-bounds-checks 0)))
+                     (with-array-data ((array array) (start) (end))
+                       (let ((min min)
+                             (max max))
+                         (loop for i from start below end
+                               do
+                               (let ((elt (aref array i)))
+                                 (when (> elt max)
+                                   (setf max elt))
+                                 (when (< elt min)
+                                   (setf min elt))))
+                         (make-numeric-type 'integer min max)))))
+              (declare (inline int-min-max))
+              (when (arrayp sequence)
+                (macrolet ((test (type)
+                             (let ((ctype (specifier-type type)))
+                               `(and (typep sequence '(array ,type))
+                                     (int-min-max (the (array ,type) sequence)
+                                                  ,(numeric-type-high ctype)
+                                                  ,(numeric-type-low ctype))))))
+                  (cond
+                    ((test word))
+                    ((test sb-vm:signed-word))
+                    ((test (unsigned-byte 8)))
+                    ((test (signed-byte 8)))
+                    ((test (unsigned-byte 16)))
+                    ((test (signed-byte 16)))
+                    #+64-bit
+                    ((test (unsigned-byte 32)))
+                    #+64-bit
+                    ((test (signed-byte 32)))
+                    ((test fixnum))
+                    ((test bit))
+                    ((typep sequence '(or (array base-char) (array double-float) (array single-float)
+                                       (array (complex double-float)) (array (complex single-float))))
+                     (return-from constant-sequence-element-type)))))))
+          (labels ((lower-type (elt min max set-min set-max symbols set-symbols
+                                give-up)
+                     (declare (ignorable symbols set-symbols))
+                     ;; ctype-of gives too much detail
+                     (xc-typecase elt
+                                  (integer
+                                   (funcall set-min
+                                            (if min
+                                                (min min elt)
+                                                elt))
+                                   (funcall set-max
+                                            (if max
+                                                (max max elt)
+                                                elt))
+                                   nil)
+                                  #+sb-xc-host
+                                  (symbol
+                                   (specifier-type 'symbol))
+                                  #-sb-xc-host
+                                  (symbol
+                                   (unless symbols
+                                     (setf symbols (alloc-xset)))
+                                   (add-to-xset elt symbols)
+                                   (funcall set-symbols symbols)
+                                   nil)
+                                  (cons
+                                   (specifier-type 'cons))
+                                  (simple-string
+                                   (specifier-type 'simple-string))
+                                  (string
+                                   (specifier-type 'string))
+                                  (simple-vector
+                                   (specifier-type 'simple-vector))
+                                  ((simple-array * (*))
+                                   (specifier-type '(simple-array * (*))))
+                                  (vector
+                                   (specifier-type 'vector))
+                                  (array
+                                   (specifier-type 'array))
+                                  #+sb-unicode
+                                  (base-char
+                                   (specifier-type 'base-char))
+                                  (character
+                                   (specifier-type 'character))
+                                  (double-float
+                                   (specifier-type 'double-float))
+                                  (single-float
+                                   (specifier-type 'single-float))
+                                  (t (funcall give-up))))
+                   (process-elt (elt)
+                     (let* ((elt (if key
+                                     (handler-case (funcall key elt)
+                                       (error ()
+                                         (return-from constant-sequence-element-type *universal-type*)))
+                                     elt))
+                            (type (cond ((and conses
+                                              (consp elt))
+                                         (block nil
+                                           (let ((type (lower-type (car elt) car-min car-max
+                                                                   (lambda (new)
+                                                                     (setf car-min new))
+                                                                   (lambda (new)
+                                                                     (setf car-max new))
+                                                                   car-symbols
+                                                                   (lambda (new)
+                                                                     (setf car-symbols new))
+                                                                   (lambda ()
+                                                                     (setf conses nil)
+                                                                     (return (specifier-type 'cons))))))
+                                             (when type
+                                               (setf car-type (type-union type car-type))))
+                                           (let ((type (lower-type (cdr elt) cdr-min cdr-max
+                                                                   (lambda (new)
+                                                                     (setf cdr-min new))
+                                                                   (lambda (new)
+                                                                     (setf cdr-max new))
+                                                                   cdr-symbols
+                                                                   (lambda (new)
+                                                                     (setf cdr-symbols new))
+                                                                   (lambda ()
+                                                                     (setf conses nil)
+                                                                     (return (specifier-type 'cons))))))
+                                             (when type
+                                               (setf cdr-type (type-union type cdr-type))))
+                                           (setf any-conses t)
+                                           nil))
+                                        (t
+                                         (lower-type elt min max
+                                                     (lambda (new)
+                                                       (setf min new))
+                                                     (lambda (new)
+                                                       (setf max new))
+                                                     symbols
+                                                     (lambda (new)
+                                                       (setf symbols new))
+                                                     (lambda ()
+                                                       (return-from constant-sequence-element-type)))))))
+                       (when type
+                         (setf union
+                               (if union
+                                   (type-union union type)
+                                   type))))))
+            (multiple-value-bind (start end)
+                (if index
+                    (values (car index) (cdr index))
+                    (values 0 (and (arrayp sequence)
+                                   (1- (array-total-size sequence)))))
+              (if (listp sequence)
+                  (let ((list (nthcdr start sequence)))
+                   (if end
+                       (loop for i from start to end
+                             while (consp list)
+                             do (process-elt (pop list)))
+                       (loop while (consp list)
+                             do (process-elt (pop list)))))
+                  (loop for i from start to end
+                        do (process-elt (row-major-aref sequence i))))
+              (flet ((result (union symbols min max)
+                       (when symbols
+                         (let ((symbols (make-member-type symbols)))
+                           (setf union (if union
+                                           (type-union union symbols)
+                                           symbols))))
+                       (if min
+                           (let ((int (make-numeric-type 'integer min max)))
+                             (if union
+                                 (type-union union int)
+                                 int))
+                           union)))
+                (let ((union (result union symbols min max)))
+                  (if (and conses
+                           any-conses)
+                      (type-union (or union *empty-type*)
+                                  (sb-c::make-cons-type (result car-type car-symbols car-min car-max)
+                                                        (result cdr-type cdr-symbols cdr-min cdr-max)))
+                      union)))))))))
+(defun unwild (type)
+  (if (eq type *wild-type*)
+      *universal-type*
+      type))
+
+(defun constant-array-element-type (constant key index)
+  (when constant
+    (let* ((index-key (and index
+                           (multiple-value-bind (low high) (integer-type-numeric-bounds index)
+                             (when (and low high)
+                               (let* ((seq (constant-value constant))
+                                      (seq-high (and (proper-sequence-p seq)
+                                                     (1- (if (arrayp seq)
+                                                             (array-total-size seq)
+                                                             (length seq))))))
+                                 (when (and seq-high
+                                            (or (plusp low)
+                                                (< high seq-high)))
+                                   (cons (max low 0)
+                                         (min high seq-high))))))))
+           (cache-key (cond (index-key
+                             (if key
+                                 (cons index-key key)
+                                 index-key))
+                            (key))))
+      (declare (dynamic-extent cache-key index-key))
+      (or (cdr (find cache-key (leaf-info constant) :test #'equal :key #'car))
+          (let ((value (constant-value constant)))
+            (when (typep value '(or array list))
+              (let ((type (constant-sequence-element-type (constant-value constant) key index-key)))
+                (push (cons (copy-tree cache-key) type)
+                      (leaf-info constant))
+                type)))))))
+
+(defun sequence-elements-type (sequence index &optional key (constants t))
+  (or (and constants
+           (let ((uses (lvar-uses sequence)))
+             (if (consp uses)
+                 (let (other-types
+                       constant-types)
+                   (loop for use in uses
+                         do
+                         (let ((type (constant-array-element-type (node-constant use) key index)))
+                           (if type
+                               (push type constant-types)
+                               (push (node-single-value-type use) other-types))))
+                   (when constant-types
+                     (let ((union (sb-kernel::%type-union constant-types)))
+                       (if other-types
+                           (let ((element-type (type-array-element-type (sb-kernel::%type-union other-types))))
+                             (unless (eq element-type *wild-type*)
+                               (type-union union element-type)))
+                           union))))
+                 (constant-array-element-type (node-constant uses) key index))))
+      (if key
+          *universal-type*
+          (unwild (type-array-element-type (lvar-type sequence))))))
 
 (deftransform array-in-bounds-p ((array &rest subscripts))
   (block nil
@@ -513,24 +524,41 @@
                 t
                 (give-up))))))))
 
-(defoptimizer (aref derive-type) ((array &rest subscripts))
-  (derive-aref-type array))
+(defoptimizer (aref derive-type) ((array &optional index &rest subscripts))
+  (sequence-elements-type array (when (and index
+                                           (not subscripts))
+                                  (lvar-type index))))
+
+(defoptimizer (elt derive-type) ((sequence index))
+  (sequence-elements-type sequence (lvar-type index)))
 
 (defoptimizer ((setf aref) derive-type) ((new-value array &rest subscripts))
+  (new-value-type new-value array))
+
+(defoptimizer ((setf aref) optimizer) ((new-value array &rest subscripts))
   (assert-new-value-type new-value array))
 
 (defoptimizers derive-type
     (hairy-data-vector-ref hairy-data-vector-ref/check-bounds
      data-vector-ref)
     ((array index))
-  (derive-aref-type array))
+  (sequence-elements-type array (lvar-type index)))
 
 #+(or x86 x86-64)
 (defoptimizer (data-vector-ref-with-offset derive-type) ((array index offset))
-  (derive-aref-type array))
+  (sequence-elements-type array
+                          (when (constant-lvar-p array)
+                            (if (eq (lvar-type offset) (specifier-type '(eql 0)))
+                                (lvar-type index)
+                                (let* ((int1 (type-approximate-interval (lvar-type index)))
+                                       (int2 (type-approximate-interval (lvar-type offset)))
+                                       (sum (when (and int1 int2)
+                                              (interval-add int1 int2))))
+                                  (when sum
+                                    (interval-to-type sum 'integer)))))))
 
 (defoptimizer (vector-pop derive-type) ((array))
-  (derive-aref-type array))
+  (sequence-elements-type array nil))
 
 (deftransform vector-push-extend ((element vector) * * :node node)
   (let* ((type (lvar-type vector))
@@ -602,7 +630,7 @@
          ,@(when vector-t
              `((unless (typep vector '(vector t))
                  (%type-check-error/c vector 'sb-kernel::object-not-vector-t-error nil))))
-         (multiple-value-bind (data index)
+         (multiple-value-bind (data index old-fp)
              (%data-vector-push vector)
            (when index
              (locally (declare (optimize (insert-array-bounds-checks 0)))
@@ -612,12 +640,18 @@
                                       data)
                            index)
                      element))
-             index))))))
+             old-fp))))))
 
 (defoptimizers derive-type
     (hairy-data-vector-set
      hairy-data-vector-set/check-bounds)
     ;; DATA-VECTOR-SET is never used for value, so it doesn't need a type deriver.
+    ((array index new-value))
+  (new-value-type new-value array))
+
+(defoptimizers optimizer
+    (hairy-data-vector-set
+     hairy-data-vector-set/check-bounds)
     ((array index new-value))
   (assert-new-value-type new-value array))
 
@@ -638,20 +672,47 @@
   (derive-%with-array-data/mumble-type array))
 
 (defoptimizer (row-major-aref derive-type) ((array index))
-  (derive-aref-type array))
+  (sequence-elements-type array (lvar-type index)))
 
 (defoptimizer (%set-row-major-aref derive-type) ((array index new-value))
+  (new-value-type new-value array))
+
+(defoptimizer (%set-row-major-aref optimizer) ((array index new-value))
   (assert-new-value-type new-value array))
 
 (defun check-array-dimensions (dims node)
-  (or (typep dims 'index)
-      (and (proper-list-p dims)
-           (every (lambda (x)
-                    (typep x 'index))
-                  dims))
-      (let ((*compiler-error-context* node))
-        (setf (basic-combination-kind node) :error)
-        (compiler-warn "Bad array dimensions: ~s" dims))))
+  (flet ((fail (message dims)
+           (let ((*compiler-error-context* node))
+             (setf (basic-combination-kind node) :error)
+             (compiler-warn message dims)
+             (return-from check-array-dimensions))))
+    (if (constant-lvar-p dims)
+        (let ((dims (lvar-value dims)))
+          (unless (or (typep dims 'index)
+                      (and (proper-list-p dims)
+                           (every (lambda (x)
+                                    (typep x 'index))
+                                  dims)))
+            (fail "Bad array dimensions: ~s" dims)))
+        (cmatch ((lvar-uses dims) :transform nil)
+          ((list &rest args)
+           (loop for arg in args
+                 unless (lvar-intersectp arg index)
+                 do (fail "Bad array dimension in a call to LIST: ~s"
+                          (if (constant-lvar-p arg)
+                              (lvar-value arg)
+                              (type-specifier (lvar-type arg))))))
+          ((list* (:+ args) last)
+           (unless (lvar-intersectp last list)
+             (fail "Bad array dimensions,~%LIST* with the last argument of type ~s"
+                   (type-specifier (lvar-type last))))
+           (loop for arg in args
+                 unless (lvar-intersectp arg index)
+                 do (fail "Bad array dimension in a call to LIST*: ~s"
+                          (if (constant-lvar-p arg)
+                              (lvar-value arg)
+                              (type-specifier (lvar-type arg))))))))
+    t))
 
 (defun derive-make-array-type (dims element-type adjustable
                                fill-pointer displaced-to
@@ -668,8 +729,6 @@
                       (cond ((constant-lvar-p dims)
                              (let* ((val (lvar-value dims))
                                     (cdims (ensure-list val)))
-                               (unless (check-array-dimensions val node)
-                                 (return-from derive-make-array-type))
                                (if simple
                                    cdims
                                    (length cdims))))
@@ -677,13 +736,11 @@
                                             (specifier-type 'integer))
                                  (supplied-and-true fill-pointer))
                              '(*))
-                            ((combination-case dims
-                               (list *
+                            ((cmatch (dims :transform nil)
+                               ((list &rest args)
                                 (make-list (length args) :initial-element '*))
-                               (list* *
-                                (when (eq (lvar-type (car (last args)))
-                                          (specifier-type 'null))
-                                  (make-list (1- (length args)) :initial-element '*)))))
+                               ((list* (:+ args) (:type null))
+                                (make-list (length args) :initial-element '*))))
                             (t
                              '*)))
                     (spec
@@ -702,7 +759,9 @@
                 (cond
                   ((or (null ctype) (contains-unknown-type-p ctype)) '*)
                   (t (upgraded-array-element-type element-type)))))))
-    (cond ((not element-type)
+    (cond ((not (check-array-dimensions dims node))
+           nil)
+          ((not element-type)
            (if (typep node 'mv-combination)
                (derive '*)
                (derive t)))
@@ -746,25 +805,28 @@
       (make-array-type '* :element-type (array-type-element-type type)
                           :specialized-element-type (array-type-specialized-element-type type)))))
 
+
+(defun widetag-element-type (widetag)
+  (or (cond ((constant-lvar-p widetag)
+             (let ((saetp
+                     (find (lvar-value widetag)
+                           sb-vm:*specialized-array-element-type-properties*
+                           :key #'sb-vm:saetp-typecode)))
+               (when saetp
+                 (sb-vm:saetp-ctype saetp))))
+            ((typep (lvar-type widetag) 'numeric-union-type)
+             (loop for type in (sb-kernel::flatten-numeric-union-types (lvar-type widetag))
+                   for tag = (nth-value 1 (type-singleton-p type))
+                   collect (or (find tag
+                                     sb-vm:*specialized-array-element-type-properties*
+                                     :key #'sb-vm:saetp-typecode)
+                               (return))
+                   into saetps
+                   finally (mapcar #'sb-vm:saetp-specifier saetps))))
+      *wild-type*))
+
 (defun %make-array-derive-type (widetag dims adjustable fill-pointer displaced-to node)
-  (let ((element-type *wild-type*))
-    (cond ((constant-lvar-p widetag)
-           (let ((saetp
-                   (find (lvar-value widetag)
-                         sb-vm:*specialized-array-element-type-properties*
-                         :key #'sb-vm:saetp-typecode)))
-             (when saetp
-               (setf element-type (sb-vm:saetp-ctype saetp)))))
-          ((typep (lvar-type widetag) 'numeric-union-type)
-           (loop for type in (sb-kernel::flatten-numeric-union-types (lvar-type widetag))
-                 for tag = (nth-value 1 (type-singleton-p type))
-                 collect (or (find tag
-                                   sb-vm:*specialized-array-element-type-properties*
-                                   :key #'sb-vm:saetp-typecode)
-                             (return))
-                 into saetps
-                 finally (setf element-type
-                               (mapcar #'sb-vm:saetp-specifier saetps)))))
+  (let ((element-type (widetag-element-type widetag)))
     (derive-make-array-type dims element-type
                             adjustable fill-pointer displaced-to
                             node)))
@@ -774,6 +836,27 @@
            &allow-other-keys)
      node)
   (%make-array-derive-type widetag dims adjustable fill-pointer displaced-to node))
+
+(defoptimizer (%make-array optimizer)
+    ((dims widetag n-bits &key displaced-to &allow-other-keys) node)
+  (unless (unsupplied-or-nil displaced-to)
+    (let ((et (array-type-upgraded-element-type (single-value-type (node-derived-type node)))))
+      (unless (eq et *wild-type*)
+        (assert-lvar-type displaced-to
+                          (type-union (make-array-type '* :element-type et
+                                                          :specialized-element-type et)
+                                      (specifier-type 'null))
+                          (%coerce-to-policy node))))))
+
+(defoptimizer (%make-array externally-checkable-type) ((dims widetag n-bits &key displaced-to &allow-other-keys)
+                                                       node lvar)
+  (when (eq displaced-to lvar)
+    (let ((element-type (widetag-element-type widetag)))
+      (when (and (not (eq element-type *wild-type*))
+                 (not (listp element-type)))
+        (type-union (make-array-type '* :element-type element-type
+                                        :specialized-element-type element-type)
+                    (specifier-type 'null))))))
 
 (defoptimizer (sb-vm::%make-simple-array derive-type)
     ((dims widetag n-bits) node)
@@ -1291,14 +1374,11 @@
              ;; Also pick off (at least 2) other common cases for SPLAT: NIL and
              ;; unbound-marker. The latter helps PCL ctors not to call FILL.
              (let ((splat (splat-value-p elt-ctype initial-element
-                                         default-initial-element))
-                   (init (if (constant-lvar-p initial-element)
-                             (list 'quote (lvar-value initial-element))
-                             'initial-element)))
+                                         default-initial-element)))
                (wrap (cond ((not splat)
                             `(quickfill ,data-alloc-form
-                                        ,(if (eq elt-spec t) init
-                                             `(the ,elt-spec ,init))))
+                                        ,(wrap-if (neq elt-spec t) `(the ,elt-spec)
+                                                  'initial-element)))
                            ((or (eq splat :unbound)
                                 (and (constant-lvar-p initial-element)
                                      (testable-type-p elt-ctype)
@@ -1307,7 +1387,7 @@
                             `(sb-vm::splat ,data-alloc-form nwords ,splat))
                            (t
                             ;; uncertain if initial-element is type-correct
-                            `(progn (the ,elt-spec ,init) ; check en passant
+                            `(progn (the ,elt-spec initial-element) ; check en passant
                                     (sb-vm::splat ,data-alloc-form nwords
                                                   ,splat)))))))
 
@@ -1414,11 +1494,7 @@
             ;; Case (5) - :INITIAL-CONTENTS and indeterminate length
             (t
              (let* ((listp (csubtypep (lvar-type initial-contents) (specifier-type 'list)))
-                    (inline-fill (cond ((and (lvar-matches initial-contents :fun-names '(reverse nreverse
-                                                                                         sb-impl::list-reverse
-                                                                                         sb-impl::vector-reverse
-                                                                                         sb-impl::list-nreverse
-                                                                                         sb-impl::vector-nreverse))
+                    (inline-fill (cond ((and (lvar-matches initial-contents :fun-names '(reverse nreverse))
                                              ;; Nothing should be modifying the original sequence
                                              (almost-immediately-used-p initial-contents (lvar-use initial-contents)
                                                                         :flushable t))
@@ -1554,16 +1630,11 @@
       (abort-ir1-transform "Can't specify :DISPLACED-INDEX-OFFSET without :DISPLACED-TO"))
     (when (and displaced-to
                (or initial-element initial-contents))
-      (if (types-equal-or-intersect (lvar-type displaced-to)
-                                    (specifier-type 'null))
-          (give-up-ir1-transform ":DISPLACED-TO potentially used with ~S"
-                                 (if initial-element
-                                     :initial-element
-                                     :initial-contents))
-          (abort-ir1-transform "Can't specify :DISPLACED-TO and ~S"
-                               (if initial-element
-                                   :initial-element
-                                   :initial-contents))))
+      (unless (lvar-intersectp displaced-to null)
+        (abort-ir1-transform "Can't specify :DISPLACED-TO and ~S"
+                             (if initial-element
+                                 :initial-element
+                                 :initial-contents))))
     (let ((fp-type (and fill-pointer
                         (lvar-type fill-pointer))))
       (when (and fp-type
@@ -1633,12 +1704,16 @@
                                      (sb-vm:saetp-typecode saetp)
                                      (give-up-ir1-transform))
                                 ,(sb-vm:saetp-n-bits-shift saetp)
+                                ,@(when displaced-to
+                                    (maybe-arg initial-element))
                                 ,@(maybe-arg initial-contents)
                                 ,@(maybe-arg adjustable)
                                 ,@(maybe-arg fill-pointer)
                                 ,@(maybe-arg displaced-to)
                                 ,@(maybe-arg displaced-index-offset))))
-          (cond ((not initial-element) creation-form)
+          (cond ((or (not initial-element)
+                     displaced-to)
+                 creation-form)
                 ;; with ubsan the call to %MAKE-ARRAY needs to see the :INITIAL-ELEMENT
                 ;; even if it looks like the default, otherwise %MAKE-ARRAY reserves the right
                 ;; to scribble on the array. Same for allocators that don't prezero
@@ -1731,8 +1806,6 @@
       (when (or (contains-unknown-type-p element-type-ctype)
                 (not (proper-list-p dims)))
         (give-up-ir1-transform))
-      (unless (check-array-dimensions dims call)
-        (give-up-ir1-transform))
       (cond ((singleton-p dims)
              (transform-make-array-vector (car dims) element-type
                                           initial-element initial-contents call
@@ -1818,13 +1891,11 @@
                                         n-bits))
 
 (deftransform sb-vm::%make-simple-array ((dims widetag n-bits) * * :node node)
-  (or (combination-match (:node node)
-          (sb-vm::%make-simple-array (array-dimensions array) * *)
-        (when (or (almost-immediately-used-p dims nil :flushable t)
-                  (csubtypep (lvar-type array) (specifier-type 'simple-array)))
-          (extract-lvar-n array 1 node)
-          `(sb-vm::%make-simple-array-array-dimensions dims widetag n-bits)))
-      (give-up-ir1-transform)))
+  (cmatch (node)
+    ((sb-vm::%make-simple-array (array-dimensions array) widetag n-bits)
+     (when (or (lvar-subtypep array simple-array)
+               (almost-immediately-used-p dims nil :flushable t))
+       `(sb-vm::%make-simple-array-array-dimensions array widetag n-bits)))))
 
 (deftransform sb-vm::%make-simple-array-array-dimensions ((array widetag n-bits) (vector t t) * :node node)
   `(sb-vm::%make-simple-array (array-total-size array) widetag n-bits))
@@ -1838,6 +1909,11 @@
         (give-up-ir1-transform))))
 
 
+
+(defun adjust-array-et-error (array1 array2)
+  (error "Can't displace an array of type ~S to another of type ~S"
+         (array-element-type array1) (array-element-type array2)))
+
 ;;;; ADJUST-ARRAY
 (deftransform adjust-array ((array dims &key displaced-to displaced-index-offset)
                             (array integer &key
@@ -1850,9 +1926,9 @@
        (invalid-array-error array))
      (unless (= 1 (array-rank array))
        (error "The number of dimensions is not equal to the rank of the array"))
-     (unless (eql (array-element-type array) (array-element-type displaced-to))
-       (error "Can't displace an array of type ~S to another of type ~S"
-              (array-element-type array) (array-element-type displaced-to)))
+     (unless (eql (array-underlying-widetag array)
+                  (array-underlying-widetag displaced-to))
+       (adjust-array-et-error array displaced-to))
      (let ((displacement (or displaced-index-offset 0)))
        (when (< (array-total-size displaced-to) (+ displacement dims))
          (error "The :DISPLACED-TO array is too small"))
@@ -1874,21 +1950,20 @@
                                                  displaced-index-offset
                                                  &allow-other-keys)
                                           node)
+  (unless (check-array-dimensions dims node)
+    (return-from adjust-array-derive-type-optimizer))
   (let* ((array-type (lvar-type array))
          (complex (conservative-array-type-complexp array-type))
          (simple (null complex))
          (complex (eq complex t))
          (dims (if (constant-lvar-p dims)
-                   (let ((value (lvar-value dims)))
-                     (if (check-array-dimensions value node)
-                         value
-                         (return-from adjust-array-derive-type-optimizer)))
+                   (lvar-value dims)
                    '*)))
     (unless complex
       (let ((null (specifier-type 'null)))
         (flet ((simple (lvar)
                  (when lvar
-                   (cond ((not (type= (lvar-type lvar) null))
+                   (cond ((not (lvar-type= lvar null))
                           (setf simple nil))
                          ((not (types-equal-or-intersect (lvar-type lvar) null))
                           (setf simple nil
@@ -2031,7 +2106,6 @@
                         (t
                          (list (length dims))))))
                (t '()))))
-      (declare (dynamic-extent #'over #'under))
       (multiple-value-bind (not-p ranks)
           (list-abstract-type-function ctype #'over :under #'under)
         (cond ((eql ranks '*)
@@ -2083,16 +2157,85 @@
             (when (eq dim '*)
               (return-from array-dimension-derive-type-optimizer))
             (push dim results))
-      (sb-kernel::member-rational results))))
+      (when results
+        (sb-kernel::member-rational results)))))
 
-(deftransform array-dimensions ((array))
+(deftransform array-dimensions ((array) * * :node node)
   (let* ((type (lvar-conservative-type array))
          (dims (array-type-dimensions-or-give-up type)))
-    (if (listp dims)
-       (if (find '* dims)
-           (give-up-ir1-transform)
-           `',dims)
-       (give-up-ir1-transform))))
+    (if (and (listp dims)
+             (not (find '* dims)))
+        `',dims
+        (cmatch (node)
+          (((:or equal equalp) (:lvar la (:this a)) (:lvar lb (array-dimensions b)))
+           (when (and (or (lvar-subtypep a simple-array)
+                          (lvar-almost-immediately-used-p la :flushable t))
+                      (or (lvar-subtypep b simple-array)
+                          (lvar-almost-immediately-used-p lb :flushable t)))
+             `(array-dimensions-equal a b)))
+          ((equalp (:lvar la (:this a)) (:constant b))
+           (when (and (proper-list-p b)
+                      (every #'integerp b)
+                      (or (lvar-subtypep a simple-array)
+                          (lvar-almost-immediately-used-p la :flushable t)))
+             `(array-dimensions-equal-list a ',b)))
+          ((equal (:lvar la (:this a)) b)
+           (when (or (lvar-subtypep a simple-array)
+                     (lvar-almost-immediately-used-p la :flushable t))
+             `(array-dimensions-equal-list a b)))))))
+
+(deftransform array-dimensions-equal ((array1 array2) (vector vector))
+  `(= (array-total-size array1) (array-total-size array2)))
+
+(deftransform array-dimensions-equal-list ((array list) * * :node node)
+  (cmatch (node)
+    ((array-dimensions-equal-list a (:lvar lb (array-dimensions b)))
+     (when (or (lvar-subtypep b simple-array)
+               (lvar-almost-immediately-used-p lb :flushable t))
+       `(array-dimensions-equal a b)))
+    ((array-dimensions-equal-list array (:constant c (cons integer null)))
+     `(and (vectorp array)
+           (= (array-total-size array) ,(car c))))
+    ((array-dimensions-equal-list array (list &rest dims))
+     (let ((rank (length dims)))
+       `(and (eql (array-rank array) ,rank)
+             ,@(loop for i from 0
+                     for dim in dims
+                     collect `(eql (array-dimension array ,i) ,dim)))))))
+
+(defun array-dimensions-equal-deriver (dims1 dims2)
+  (when (and (listp dims1)
+             (listp dims2))
+    (if (= (length dims1)
+           (length dims2))
+        (let ((no* t))
+          (or (loop for dim1 in dims1
+                    for dim2 in dims2
+                    do
+                    (cond ((or (eq dim1 '*)
+                               (eq dim2 '*))
+                           (setf no* nil))
+                          ((/= dim1 dim2)
+                           (return (specifier-type 'null)))))
+              (and no*
+                   (specifier-type 't))))
+        (specifier-type 'null))))
+
+(defoptimizer (array-dimensions-equal derive-type) ((array1 array2) node)
+  (let* ((array1-type (lvar-conservative-type array1))
+         (array2-type (lvar-conservative-type array2))
+         (dims1 (array-type-dimensions-or-give-up array1-type nil))
+         (dims2 (array-type-dimensions-or-give-up array2-type nil)))
+    (array-dimensions-equal-deriver dims1 dims2)))
+
+(defoptimizer (array-dimensions-equal-list derive-type) ((array list) node)
+  (when (constant-lvar-p list)
+    (let ((dims2 (lvar-value list)))
+      (when (and (proper-list-p dims2)
+                 (every #'integerp dims2))
+        (let* ((array-type (lvar-conservative-type array))
+               (dims1 (array-type-dimensions-or-give-up array-type nil)))
+          (array-dimensions-equal-deriver dims1 dims2))))))
 
 ;;; All vectors can get their length by using VECTOR-LENGTH. If it's
 ;;; simple, it will extract the length slot from the vector. It it's
@@ -2243,7 +2386,8 @@
                                   (start-var &optional (svalue 0))
                                   (end-var &optional (evalue nil))
                                   &key force-inline check-fill-pointer
-                                       array-header-p)
+                                       array-header-p
+                                       (vector-type 'vector))
                                  &body forms
                                  &environment env)
   (once-only ((n-array array)
@@ -2258,7 +2402,7 @@
              (cond ,@(and (not array-header-p)
                           `(((not (array-header-p ,n-array))
                              (let ((,n-array ,n-array))
-                               (declare (type vector ,n-array))
+                               (declare (type ,vector-type ,n-array))
                                ,(once-only ((n-len `(length ,n-array))
                                             (n-end `(or ,n-evalue ,n-len)))
                                   (if check-bounds
@@ -2275,7 +2419,8 @@
                             `(%with-array-data-macro ,n-array ,n-svalue ,n-evalue
                                                      :check-bounds ,check-bounds
                                                      :check-fill-pointer ,check-fill-pointer
-                                                     :array-header-p t))
+                                                     :array-header-p t
+                                                     :vector-type ,vector-type))
                            (check-fill-pointer
                             `(%with-array-data/fp ,n-array ,n-svalue ,n-evalue))
                            (t
@@ -2295,10 +2440,11 @@
 ;;; DEFTRANSFORMs and DEFUNs.
 (sb-xc:defmacro %with-array-data-macro
     (array start end &key (element-type '*) check-bounds check-fill-pointer
-                          array-header-p)
+                          array-header-p
+                          (vector-type 'vector))
   (with-unique-names (size defaulted-end data cumulative-offset)
     `(let* ((,size ,(cond (check-fill-pointer
-                           `(length (the vector ,array)))
+                           `(length (the ,vector-type ,array)))
                           (array-header-p
                            `(%array-available-elements ,array))
                           (t
@@ -2347,10 +2493,10 @@
                     (real-end (or end len)))
                (unless (<= 0 start real-end len)
                  (array-bounding-indices-bad-error array start end))
-               (values data 0 real-end 0))
+               (values data start real-end 0))
             `(let ((data (truly-the (simple-array ,element-type (*))
                                     (%array-data array))))
-               (values data 0 (or end (length data)) 0)))
+               (values data start (or end (length data)) 0)))
         `(%with-array-data-macro array start end
                                  :check-fill-pointer ,check-fill-pointer
                                  :check-bounds ,check-bounds
@@ -2405,9 +2551,17 @@
   (define-frob svref %svset simple-vector))
 
 (defun the-unwild (type expr)
-  (if (or (null type) (eq type *wild-type*)) expr `(the ,type ,expr)))
+  (if (or (null type)
+          (eq type *wild-type*)
+          (eq type *universal-type*))
+      expr
+      `(the ,type ,expr)))
 (defun truly-the-unwild (type expr)
-  (if (or (null type) (eq type *wild-type*)) expr `(truly-the ,type ,expr)))
+  (if (or (null type)
+          (eq type *wild-type*)
+          (eq type *universal-type*))
+      expr
+      `(truly-the ,type ,expr)))
 
 (macrolet (;; This is a handy macro for computing the row-major index
            ;; given a set of indices. We wrap each index with a call
@@ -2479,7 +2633,8 @@
 ;; lets us do a significantly more efficient check for simple-arrays
 ;; without bloating the code. If we already know the type of the array
 ;; with sufficient precision, skip directly to DATA-VECTOR-REF.
-(deftransform aref ((array index) (t t) * :node node)
+
+(defun aref-transform (array index node)
   (let* ((type (lvar-type array))
          (element-ctype (array-type-upgraded-element-type type))
          (declared-element-ctype (declared-array-element-type type)))
@@ -2496,10 +2651,10 @@
               (bare-form
                 `(data-vector-ref array ,index))
               (cast (node-dest node)))
-         (if (or (type= declared-element-ctype element-ctype)
+         (if (or (eq declared-element-ctype element-ctype)
                  ;; Don't check if there's a TRULY-THE around the aref.
-                 (and (cast-p cast)
-                      (type= (cast-asserted-type cast) declared-element-ctype)))
+                   (and (cast-p cast)
+                        (eq (cast-asserted-type cast) declared-element-ctype)))
              bare-form
              `(the ,declared-element-ctype ,bare-form))))
       ((policy node (zerop insert-array-bounds-checks))
@@ -2507,7 +2662,7 @@
       (t
        (the-unwild declared-element-ctype `(hairy-data-vector-ref/check-bounds array index))))))
 
-(deftransform (setf aref) ((new-value array index) (t t t) * :node node)
+(defun setf-aref-transform (array index node)
   (let* ((type (lvar-type array))
          (declared-element-ctype (declared-array-element-type type))
          (element-ctype (array-type-upgraded-element-type type))
@@ -2523,18 +2678,24 @@
               (index (if no-check
                          `index
                          (check-bound-code 'array '(vector-length array) 'index index))))
-          `(locally
-               (declare (type ,element-type-specifier new-value))
-             ,(if (type= element-ctype declared-element-ctype)
-                  `(progn (data-vector-set array ,index new-value)
-                          new-value)
-                  `(progn (data-vector-set array ,index
-                                           ,(the-unwild declared-element-ctype 'new-value))
-                          ,(truly-the-unwild declared-element-ctype 'new-value))))))
+          (wrap-if (not (eq element-type-specifier t))
+                   `(locally (declare (type ,element-type-specifier new-value)))
+                   (if (eq element-ctype declared-element-ctype)
+                       `(progn (data-vector-set array ,index new-value)
+                               new-value)
+                       `(progn (data-vector-set array ,index
+                                                ,(the-unwild declared-element-ctype 'new-value))
+                               ,(truly-the-unwild declared-element-ctype 'new-value))))))
        (no-check
         `(hairy-data-vector-set array index ,(the-unwild declared-element-ctype 'new-value)))
        (t
         `(hairy-data-vector-set/check-bounds array index ,(the-unwild declared-element-ctype 'new-value)))))))
+
+(deftransform aref ((array index) (t t) * :node node)
+  (aref-transform array index node))
+
+(deftransform (setf aref) ((new-value array index) (t t t) * :node node)
+  (setf-aref-transform array index node))
 
 (deftransform (cas aref) ((old new array index)
                           (t t (or (simple-array (unsigned-byte 8) (*))
@@ -2779,24 +2940,34 @@
 (defoptimizer (allocate-vector derive-type) ((widetag length words) node)
   (%make-array-derive-type widetag length nil nil nil node))
 
-(defoptimizer (sb-vm::array-underlying-widetag-and-shift derive-type) ((array))
-  (block nil
-    (let ((saetps))
-      (flet ((try (type)
-               (unless (array-type-p type)
-                 (return))
-               (let ((spec (array-type-specialized-element-type type)))
-                 (when (eq spec *wild-type*)
-                   (return))
-                 (push (find-saetp-by-ctype spec) saetps))))
-        (if (union-type-p (lvar-type array))
-            (mapc #'try (union-type-types (lvar-type array)))
-            (try (lvar-type array))))
-      (loop for saetp in saetps
-            collect (sb-vm:saetp-typecode saetp) into tags
-            collect (sb-vm:saetp-n-bits-shift saetp) into shifts
-            finally (return (values-specifier-type `(values (member ,@tags)
-                                                            (member ,@shifts))))))))
+(flet ((derive (array)
+         (block nil
+           (let ((saetps))
+             (flet ((try (type)
+                      (unless (array-type-p type)
+                        (return))
+                      (let ((spec (array-type-specialized-element-type type)))
+                        (when (eq spec *wild-type*)
+                          (return))
+                        (push (find-saetp-by-ctype spec) saetps))))
+               (if (union-type-p (lvar-type array))
+                   (mapc #'try (union-type-types (lvar-type array)))
+                   (try (lvar-type array))))
+             (loop for saetp in saetps
+                   collect (sb-vm:saetp-typecode saetp) into tags
+                   collect (sb-vm:saetp-n-bits-shift saetp) into shifts
+                   finally (return (values tags shifts)))))))
+
+  (defoptimizer (sb-vm::array-underlying-widetag-and-shift derive-type) ((array))
+    (multiple-value-bind (tags shifts) (derive array)
+      (when tags
+        (make-values-type (list (sb-kernel::member-rational tags)
+                                (sb-kernel::member-rational shifts))))))
+
+  (defoptimizer (array-underlying-widetag derive-type) ((array))
+    (let ((tags (derive array)))
+      (when tags
+        (sb-kernel::member-rational tags)))))
 
 (deftransform sb-vm::array-underlying-widetag-and-shift ((array) (simple-array))
   `(let ((widetag (if (vectorp array)
@@ -2824,9 +2995,8 @@
        (delay-ir1-transform node :ir1-phases)
        ;; Handle (make-array n :element-type `(signed-byte ,x))
        ;; without consing
-       (let ((args (splice-fun-args type 'list nil nil)))
-         (when args
-           (make-transform-lambda 'sb-vm::%vector-widetag-and-n-bits-shift-list args)))))
+       (make-transform-lambda 'sb-vm::%vector-widetag-and-n-bits-shift-list
+                              (splice-fun-args type 'list nil nil))))
     (t
      (give-up-ir1-transform "ELEMENT-TYPE is not constant."))))
 
@@ -2848,7 +3018,8 @@
                                             (specifier-type `(not (eql ,sb-vm:simple-base-string-widetag)))))))))
     result))
 
-(defoptimizer (sb-vm::%vector-widetag-and-n-bits-shift fold-p) ((type))
+(defoptimizers fold-p (sb-vm::%vector-widetag-and-n-bits-shift
+                       sb-vm::%string-widetag-and-n-bits-shift) ((type))
   (let ((type (careful-specifier-type type)))
     (and type
          (not (contains-unknown-type-p type)))))

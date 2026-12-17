@@ -2,13 +2,13 @@
 ;;;; host (and which are useful in the host, because they're used by
 ;;;; GENESIS)
 ;;;;
-;;;; based on the CMU CL load.lisp code, written by Skef Wholey and
+;;;; based on the CMUCL load.lisp code, written by Skef Wholey and
 ;;;; Rob Maclachlan
 
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -26,9 +26,9 @@
 ;;; for declaring values which are constant under EQUAL but not EQL),
 ;;; obviously you shouldn't mess with it lightly. If you do set a new
 ;;; value for some reason, keep these things in mind:
-;;; * To avoid confusion with the similar but incompatible CMU CL
+;;; * To avoid confusion with the similar but incompatible CMUCL
 ;;;   fasl file format, the value should not be "FASL FILE", which
-;;;   is what CMU CL used for the same purpose.
+;;;   is what CMUCL used for the same purpose.
 ;;; * Since its presence at the head of a file is used by LOAD to
 ;;;   decide whether a file is to be fasloaded or just loaded
 ;;;   ordinarily (as source), the value should be something which
@@ -182,19 +182,6 @@
                                         `(fast-read-byte)
                                         `(ash (fast-read-byte) ,(* i 8))))))
        (logior ,@bytes))))
-
-;;; like FAST-READ-U-INTEGER, but the size may be determined at run time
-(defmacro fast-read-var-u-integer (n)
-  (let ((n-pos (gensym))
-        (n-res (gensym))
-        (n-cnt (gensym)))
-    `(do ((,n-pos 8 (+ ,n-pos 8))
-          (,n-cnt (1- ,n) (1- ,n-cnt))
-          (,n-res
-           (fast-read-byte)
-           (dpb (fast-read-byte) (byte 8 ,n-pos) ,n-res)))
-         ((zerop ,n-cnt) ,n-res)
-       (declare (type index ,n-pos ,n-cnt)))))
 
 ;;; FIXME: why do all of these reading functions and macros declare
 ;;; (SPEED 0)?  was there some bug in the compiler which has since
@@ -453,7 +440,7 @@
           (cerror "Define it anyway"
                   "fop ~S with opcode ~D conflicts with fop ~S."
                  name opcode oname))))
-    (let ((existing-opcode (get name 'opcode)))
+    (let ((existing-opcode (gethash name *fop-name-to-opcode*)))
       (when (and existing-opcode (/= existing-opcode opcode))
         (error "multiple codes for fop name ~S: ~D and ~D"
                name opcode existing-opcode)))
@@ -885,19 +872,31 @@
 
 #+sb-simd-pack
 (define-fop 88 :not-host (fop-simd-pack)
-  (with-fast-read-byte ((unsigned-byte 8) (fasl-input-stream))
-    (let ((tag (fast-read-s-integer 8)))
-      (cond #+sb-simd-pack-256
-            ((logbitp 6 tag)
-             (%make-simd-pack-256 (logand tag #b00111111)
-                                  (fast-read-u-integer 8)
-                                  (fast-read-u-integer 8)
-                                  (fast-read-u-integer 8)
-                                  (fast-read-u-integer 8)))
-            (t
-             (%make-simd-pack tag
-                              (fast-read-u-integer 8)
-                              (fast-read-u-integer 8)))))))
+  (let ((tag (read-byte-arg (fasl-input-stream)))
+        (a (read-word-arg (fasl-input-stream)))
+        (b (read-word-arg (fasl-input-stream))))
+    (cond #+sb-simd-pack-256
+          ((ldb-test (byte 2 6) tag)
+           (let ((c (read-word-arg (fasl-input-stream)))
+                 (d (read-word-arg (fasl-input-stream))))
+             (cond
+               ((logbitp 6 tag)
+                (%make-simd-pack-256 (logand tag #b00111111)
+                                     a b c d))
+               #+sb-simd-pack-512
+               (t
+                (%make-simd-pack-512 (logand tag #b00111111)
+                                     a b c d
+                                     (read-word-arg (fasl-input-stream))
+                                     (read-word-arg (fasl-input-stream))
+                                     (read-word-arg (fasl-input-stream))
+                                     (read-word-arg (fasl-input-stream)))))))
+          (t
+           (%make-simd-pack tag a b)))))
+
+#+sb-simd-pack-512
+(define-fop 90 :not-host (fop-simd-pack-512-mask)
+  (%make-simd-pack-512-mask (read-word-arg (fasl-input-stream))))
 
 ;;;; loading lists
 
@@ -1003,9 +1002,9 @@
 
 ;;;; fops for loading functions
 
-;;; (In CMU CL there was a FOP-CODE-FORMAT (47) which was
+;;; (In CMUCL there was a FOP-CODE-FORMAT (47) which was
 ;;; conventionally placed at the beginning of each fasl file to test
-;;; for compatibility between the fasl file and the CMU CL which
+;;; for compatibility between the fasl file and the CMUCL which
 ;;; loaded it. In SBCL, this functionality has been replaced by
 ;;; putting the implementation and version in required fields in the
 ;;; fasl file header.)

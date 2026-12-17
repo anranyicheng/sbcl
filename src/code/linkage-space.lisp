@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -43,6 +43,14 @@
          (#+big-endian sap-ref-word #+little-endian sap-ref-32
              (int-sap (get-lisp-obj-address fname))
              (- (ash symbol-hash-slot word-shift) other-pointer-lowtag)))))
+
+;;; Copy the defparameter that contained cpu-features into a constant
+(defconstant-eqx cpu-variant-routines
+  '#.(coerce (loop for (keyword) on *cpu-features* by #'cddr
+                   collect (package-symbolicate "SB-VM" '+ keyword '-routines+))
+             'vector)
+  #'equalp)
+(export 'cpu-variant-routines) ; for elftool
 
 (macrolet ((entry-addr (index f)
              `(values #+ppc64 (truly-the word
@@ -128,8 +136,17 @@
                   (initial-count (extern-alien "initial_linkage_table_count" int)))
               (when (plusp initial-count)
                 (when (null bits)
-                  (setf bits (make-array initial-count :element-type 'bit :initial-element 0)
-                        *linkage-cell-modified* bits))
+                  (flet ((prefill (bits)
+                           ;; This repeats logic from elftool. The right solution is that elftool
+                           ;; should write the bit array in the first place.
+                           (dovector (variant cpu-variant-routines)
+                             (loop for (symbol function) on (symbol-value variant) by #'cddr
+                                   do (setf (bit bits (fname-linkage-index symbol)) 1)))
+                           (setf (bit bits (fname-linkage-index 'find-packagel)) 1)
+                           bits))
+                    (setf bits (prefill (make-array initial-count
+                                                    :element-type 'bit :initial-element 0))
+                          *linkage-cell-modified* bits)))
                 (when (and (< index (length bits)) (= (sbit bits index) 0))
                   ;; Undo direct linkage in any code object that calls the entrypoint
                   ;; currently in this linkage cell.
@@ -147,6 +164,11 @@
   function)
 ) ; end MACROLET
 
+;;; Retun either s SYMBOL or FDEFN from the address-to-name linkage table map.
+;;; Perhaps somewhat confusingly, the "name" of an entry holding an FDEFN is the FDEFN
+;;; itself, not FDEFN-NAME. This is generally the right thing: it's quick to deref the
+;;; name, and the debugger wants the FDEFN for single-step. The reverse operation -
+;;; name to FDEFN - is more involved.
 (defun linkage-addr->name (value mode)
   (declare (type (member :index :abs :rel) mode))
   (flet ((in-range-p (low count &aux (high (sap+ low (ash count word-shift))))

@@ -7,7 +7,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -100,7 +100,7 @@ distinct from the global value. Can also be SETF."
               (and (char= (schar string 0) #\N)
                    (char= (schar string 1) #\I)
                    (char= (schar string 2) #\L)))))
-     #.(symbol-hash 'nil)) ; utilize the host's function
+     #.(symbol-name-hash 'nil)) ; utilize the host's function
     (t
      ;; Flip the bits so that a symbol hashes differently from its print name,
      ;; and extract the lesser of 32 or N-POSITIVE-FIXNUM-BITS significant bits.
@@ -119,7 +119,8 @@ distinct from the global value. Can also be SETF."
 (defun (setf %symbol-function) (newval symbol) (fset symbol newval))
 
 (defun symbol-function (symbol)
-  "Return SYMBOL's current function definition. Settable with SETF."
+  "Return SYMBOL's current function definition. SETFable. Behaves
+  identically to FDEFINITION for symbol arguments."
   (truly-the function (or (%symbol-function symbol) ; fast way
                           (%coerce-name-to-fun symbol)))) ; fallback w/restart
 
@@ -133,22 +134,11 @@ distinct from the global value. Can also be SETF."
 ;; 2. (SETF (SYMBOL-FUNCTION 'I-ONCE-WAS-A-MACRO) #'CONS)
 ;;    should _probably_ make I-ONCE-WAS-A-MACRO not a macro
 (defun (setf symbol-function) (new-value symbol)
-  (declare (type symbol symbol) (type function new-value))
   ;; (SYMBOL-FUNCTION symbol) == (FDEFINITION symbol) according to the writeup
   ;; on SYMBOL-FUNCTION. It doesn't say that SETF behaves the same, but let's
   ;; assume it does, and that we can't assign our macro/special guard funs.
   (err-if-unacceptable-function new-value '(setf symbol-function))
-  (setq new-value (strip-encapsulation new-value))
-  (with-single-package-locked-error
-      (:symbol symbol "setting the symbol-function of ~A")
-    ;; This code is a little "surprising" in that it is not just a limited
-    ;; case of (SETF FDEFINITION), but instead a different thing.
-    ;; I really think the code paths should be reconciled.
-    ;; e.g. what's up with *USER-HASH-TABLE-TESTS* being checked
-    ;; in %SET-FDEFINITION but not here?
-    (remove-specialized-xep symbol)
-    (maybe-clobber-ftype symbol new-value)
-    (fset symbol new-value)))
+  (setf-fdefinition new-value symbol t))
 
 ;;; Incredibly bogus kludge: the :CAS-TRANS option in objdef makes no indication
 ;;; that you can not use it on certain platforms, so then you do try to use it,
@@ -173,8 +163,8 @@ distinct from the global value. Can also be SETF."
 
 ;; A symbol's INFO slot is always in one of three states:
 ;;   1. NIL                                    ; the initial state
-;;   2. #(data ....)                           ; globaldb used the slot
-;;   3. (PLIST . NIL) or (PLIST . #(data ...)) ; plist was touched,
+;;   2. #<data ....>                           ; globaldb used the slot
+;;   3. (PLIST . NIL) or (PLIST . #<data ...>) ; plist was touched,
 ;;      and also possibly globaldb used the slot
 ;;
 ;; State 1 transitions to state 2 by assigning globaldb data,
@@ -183,8 +173,8 @@ distinct from the global value. Can also be SETF."
 ;; State 2 transitions to state 3 via ({SETF|CAS} SYMBOL-PLIST).
 ;; There are *no* other permissible state transitions.
 
-;; Atomically update SYMBOL's info/plist slot to contain a new info vector.
-;; The vector is computed by calling UPDATE-FN on the old vector,
+;; Atomically update SYMBOL's info/plist slot to contain a new PACKED-INFO.
+;; The new packed-info is computed by calling UPDATE-FN on the old instance,
 ;; repeatedly as necessary, until no conflict happens with other updaters.
 ;; The function may choose to abort the update by returning NIL.
 (defun update-symbol-info (symbol update-fn)
@@ -505,16 +495,17 @@ distinct from the global value. Can also be SETF."
            (setf (cadr plist) new-value)
            (return place)))))
 
-(defun get-properties (place indicator-list)
+(defun get-properties (plist indicator-list)
   "Like GETF, except that INDICATOR-LIST is a list of indicators which will
-  be looked for in the property list stored in PLACE. Three values are
+  be looked for in the property list stored in PLIST. Three values are
   returned, see manual for details."
-  (do ((plist place (cddr plist)))
+  (do ((original plist)
+       (plist plist (cddr plist)))
       ((null plist) (values nil nil nil))
     (cond ((atom (cdr plist))
            (error 'simple-type-error
                   :format-control "malformed property list: ~S."
-                  :format-arguments (list place)
+                  :format-arguments (list original)
                   :datum (cdr plist)
                   :expected-type 'cons))
           ((memq (car plist) indicator-list)
@@ -526,15 +517,12 @@ distinct from the global value. Can also be SETF."
   nor fbound and has no properties, else it has a copy of SYMBOL's
   function, value and property list."
   (declare (type symbol symbol))
-  (declare (sb-c::tlab :system)) ; heap-cons the property list if copying it
   (let ((new-symbol (make-symbol (symbol-name symbol))))
     (when copy-props
       ;; Just like for %INTERN, we set the global value. However, should we really _copy_
       ;; a thread-local value if one existed? I don't know but I don't think so.
       (%set-symbol-global-value new-symbol (%primitive sb-c:fast-symbol-value symbol))
-      (locally (declare (optimize speed)) ; will inline COPY-LIST
-        (setf (symbol-plist new-symbol)
-              (copy-list (symbol-plist symbol))))
+      (setf (symbol-plist new-symbol) (sys-tlab-copy-list (symbol-plist symbol)))
       (when (fboundp symbol)
         (setf (symbol-function new-symbol) (symbol-function symbol))))
     new-symbol))
@@ -573,12 +561,12 @@ distinct from the global value. Can also be SETF."
   "counter for generating unique GENSYM symbols")
 
 (defun gensym (&optional (thing "G"))
-  "Creates a new uninterned symbol whose name is a prefix string (defaults
-   to \"G\"), followed by a decimal number. Thing, when supplied, will
-   alter the prefix if it is a string, or be used for the decimal number
-   if it is a number, of this symbol. The default value of the number is
-   the current value of *gensym-counter* which is incremented each time
-   it is used."
+  "Create a new uninterned symbol whose name is a prefix string (defaults
+  to \"G\"), followed by a decimal number. THING, when supplied, will
+  alter the prefix if it is a string, or be used for the decimal
+  number if it is a number, of this symbol. The default value of the
+  number is the current value of *GENSYM-COUNTER*, which is
+  incremented each time it is used."
   (multiple-value-bind (prefix int)
       (if (integerp thing)
           (values "G" thing)
@@ -588,7 +576,7 @@ distinct from the global value. Can also be SETF."
     (make-symbol (%symbol-nameify prefix int))))
 
 (defun gentemp (&optional (prefix "T") (package (sane-package)))
-  "Creates a new symbol interned in package PACKAGE with the given PREFIX."
+  "Create a new symbol interned in package PACKAGE with the given PREFIX."
   (loop (multiple-value-bind (sym accessibility)
             (intern (%symbol-nameify prefix (incf *gentemp-counter*)) package)
           (unless accessibility (return sym))))))

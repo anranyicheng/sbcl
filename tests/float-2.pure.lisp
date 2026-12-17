@@ -130,7 +130,7 @@
       floating-point-overflow))
 
 (with-test (:name :bignum-double-float-overflow
-            :fails-on (or :no-float-traps :loongarch64))
+            :fails-on (or :no-float-traps))
   (loop for n from 1024 to 1030
         do (assert-error (coerce (opaque-identity (expt 2 n)) 'double-float) floating-point-overflow)
            (assert-error (coerce (opaque-identity (- (expt 2 n))) 'double-float) floating-point-overflow)))
@@ -743,8 +743,7 @@ fractional bits."
                           (opaque-identity 0))
              least-positive-single-float)))
 
-(with-test (:name :truncate-by-zero-error
-            :fails-on :loongarch64)
+(with-test (:name :truncate-by-zero-error)
   (assert-error (truncate 1 (opaque-identity 0d0)) division-by-zero)
   (assert-error (truncate 1f0 (opaque-identity 0f0)) division-by-zero)
   (sb-int:with-float-traps-masked (:divide-by-zero)
@@ -768,21 +767,37 @@ fractional bits."
          (- a (- b)))
     ((-0.0 0) -0.0)))
 
-(with-test (:name :expt-to-sqrt)
+(with-test (:name :expt-float-transforms)
   (checked-compile-and-assert
-      ()
+      (:optimize :default)
       `(lambda (a)
          (expt a 1/2))
     ((-6) (expt (opaque-identity -6) (opaque-identity 1/2))))
   (checked-compile-and-assert
-      ()
+      (:optimize :default)
       `(lambda (a)
          (expt a -3))
     ((-392.42026693446144d0) (expt (opaque-identity -392.42026693446144d0)
                                    (opaque-identity -3))))
   (assert (= (expt (opaque-identity -0.0)
                    (opaque-identity 0.5))
-             0.0)))
+             0.0))
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (a)
+         (expt a 2))
+    ((7.896295695968d13)
+     (expt (opaque-identity 7.896295695968d13)
+           (opaque-identity 2))))
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (a)
+         (declare (real a))
+         (expt a -1))
+    ((1.0218048889578903d10)
+     (expt (opaque-identity 1.0218048889578903d10) (opaque-identity -1)))
+    ((4.748036172961692d0)
+     (expt (opaque-identity 4.748036172961692d0) (opaque-identity -1)))))
 
 (with-test (:name :truncate-bignum-remainder)
   (assert (equal (multiple-value-list (truncate (opaque-identity 4503599627370495.5d0)
@@ -868,10 +883,6 @@ fractional bits."
   (assert (= (integer-decode-float (scale-float (opaque-identity 0.7836354097202904d0) -1032))
              (opaque-identity 3446464979698))))
 
-(with-test (:name :rationalize-denormals)
-  (assert (= (rationalize (opaque-identity 1.4012985e-45))
-             (opaque-identity 1/713623803817686610712884392543280002697789472))))
-
 (with-test (:name :bignum-float-overflow)
   (assert (= (sb-int:with-float-traps-masked (:overflow)
                (coerce (opaque-identity (expt 10 1000)) 'double-float))
@@ -919,3 +930,177 @@ fractional bits."
                  (declare ((single-float 5.0) x))
                  (imagpart (complex x)))
                single-float))
+
+(with-test (:name :constant-complex)
+  (checked-compile-and-assert
+   ()
+   `(lambda (d)
+      (- #c(1d0 3d0) (the double-float d)))
+   ((4d0) #C(-3d0 3d0)))
+  (checked-compile-and-assert
+   ()
+   `(lambda (c)
+      (- 5 (the (complex double-float) c)))
+   ((#c(1d0 3)) #C(4d0 -3))))
+
+(with-test (:name :fnmul)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (a)
+         (declare (double-float a))
+         (let ((a (- a)))
+           (* a a)))
+    ((2d0) 4d0)))
+
+(with-test (:name :log-derive-type-contagion)
+  (assert-type
+   (lambda (x)
+     (log (truly-the (single-float 5.0 6.0) x) 10.0d0))
+   (double-float #.(log 5d0 10d0) #.(log 6d0 10d0)))
+  (assert-type
+   (lambda (x)
+     (log (truly-the (double-float 5d0 6d0) x) 10.0))
+   (double-float #.(log 5d0 10d0) #.(log 6d0 10d0))))
+
+(with-test (:name :floor-constraints)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (x)
+         (< (mod x 0.544) 999/976))
+    ((58149737003040059690390169) nil))
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (x)
+        (< (mod x 68/125) 999/976))
+    ((5.8149736e25) nil)))
+
+(with-test (:name :log-bignum-rational-monotonic)
+  (dotimes (i 500)
+    (let* ((p (random (ash 1 (+ 60 (random 60)))))
+           (q (+ 2 (random 1000)))
+           (ratio (/ p q)))
+      (when (typep ratio 'ratio)
+        (dolist (int (list (floor ratio) (1- (floor ratio))))
+          (when (and (> int 0) (< int ratio))
+            (let ((l-int (log int 2d0))
+                  (l-rat (log ratio 2d0)))
+              (when (> l-int l-rat)
+                (error "(log ~a 2d0) = ~a > (log ~a 2d0) = ~a" int l-int ratio l-rat))))))))
+  (let* ((d (/ (- (* 5 (expt 2 1021)) 1) 3))
+         (c (expt 2 1022))
+         (s (expt 2 969)))
+    (loop for (a b) on (loop for i from -64 to 64
+                             collect (/ (+ c (* i s)) d))
+          while b
+          when (< a b)
+          do
+          (let ((la (log a 2d0))
+                (lb (log b 2d0)))
+            (when (> la lb)
+              (error "(log ~a 2d0) = ~a > (log ~a 2d0) = ~a" a la b lb))))))
+
+(with-test (:name :log-small)
+  (assert (= (log (opaque-identity (+ 1 (expt 2 -100))) 2d0)
+             (opaque-identity 1.1380857159135323d-30))))
+
+(with-test (:name :large-complex-tanh)
+  (let ((+inf sb-ext:double-float-positive-infinity)
+        (-inf sb-ext:double-float-negative-infinity)
+        (nan (sb-kernel:make-double-float #x7ff80000 0)))
+    (flet ((same-float-p (actual expected)
+             (if (sb-ext:float-nan-p expected)
+                 (sb-ext:float-nan-p actual)
+                 (and (not (sb-ext:float-nan-p actual))
+                      (eql actual expected)))))
+      (sb-int:with-float-traps-masked (:invalid)
+        (macrolet ((test (input expected-real expected-imag)
+                     `(let ((res (tanh (opaque-identity ,input))))
+                        (assert (same-float-p (realpart res) ,expected-real))
+                        (assert (same-float-p (imagpart res) ,expected-imag)))))
+
+          (test #c(0.0d0 0.0d0) 0.0d0 0.0d0)
+          (test #c(0.0d0 -0.0d0) 0.0d0 -0.0d0)
+          (test #c(-0.0d0 0.0d0) -0.0d0 0.0d0)
+          (test #c(-0.0d0 -0.0d0) -0.0d0 -0.0d0)
+
+          (test (complex 0.0d0 +inf) 0.0d0 nan)
+          (test (complex -0.0d0 +inf) -0.0d0 nan)
+          (test (complex 0.0d0 -inf) 0.0d0 nan)
+
+          (test (complex 1.0d0 +inf) nan nan)
+          (test (complex -1.0d0 +inf) nan nan)
+          (test (complex 1.0d0 -inf) nan nan)
+
+          (test (complex 0.0d0 nan) 0.0d0 nan)
+          (test (complex -0.0d0 nan) -0.0d0 nan)
+
+          (test (complex 1.0d0 nan) nan nan)
+          (test (complex -5.0d0 nan) nan nan)
+
+          (test (complex +inf 0.5d0) 1.0d0 0.0d0)
+          (test (complex -inf 0.5d0) -1.0d0 0.0d0)
+          (test (complex +inf 2.0d0) 1.0d0 -0.0d0)
+          (test (complex -inf 2.0d0) -1.0d0 -0.0d0)
+          (test (complex +inf 0.0d0) 1.0d0 0.0d0)
+          (test (complex +inf -0.0d0) 1.0d0 -0.0d0)
+
+          (test (complex +inf +inf) 1.0d0 0d0)
+          (test (complex -inf +inf) -1.0d0 0d0)
+          (test (complex +inf nan) 1.0d0 0d0)
+
+          (test (complex nan 0.0d0) nan 0.0d0)
+          (test (complex nan -0.0d0) nan -0.0d0)
+
+          (test (complex nan 1.0d0) nan nan)
+          (test (complex nan -2.5d0) nan nan)
+
+          (test (complex nan nan) nan nan)
+
+          (test #c(800.0d0 0.1d0) 1.0d0 0.0d0)
+          (test #c(800.0d0 2.0d0) 1.0d0 -0.0d0)
+          (test #c(-800.0d0 0.1d0) -1.0d0 0.0d0)
+          (test #c(-800.0d0 2.0d0) -1.0d0 -0.0d0))))))
+
+(with-test (:name :tan-complex-to-rational-tanh)
+  (assert (= (opaque-identity (tan (opaque-identity (complex 0 1/2))))
+             (complex 0 (tanh (opaque-identity 1/2))))))
+
+(with-test (:name :bignum-to-double-sticky-bits)
+  (assert (= (float (opaque-identity (+ (expt 2 118) (expt 2 65) (expt 2 32))) 1d0)
+             (opaque-identity 3.3230699894622904d35))))
+
+(with-test (:name :rationalize)
+  (let ((*random-state* (make-random-state t)))
+    (labels ((mod-inverse (a m)
+               (let ((old-r a) (r m) (old-s 1) (s 0))
+                 (loop until (zerop r)
+                       do (multiple-value-bind (q rem) (floor old-r r)
+                            (psetf old-r r r rem
+                                   old-s s s (- old-s (* q s)))))
+                 (mod old-s m)))
+             (check (f)
+               (let* ((r (rationalize f))
+                      (p (numerator r))
+                      (q (denominator r)))
+                 (assert (= f (float r f)))
+                 (when (and (plusp f)
+                            (not (integerp r)))
+                   (if (= q 1)
+                       (assert (/= f (float (1- p) f)))
+                       (let* ((q-l (mod-inverse p q))
+                              (p-l (/ (1- (* p q-l)) q))
+                              (q-r (- q q-l))
+                              (p-r (- p p-l)))
+                         (assert (/= f (float (/ p-l q-l) f)) ()
+                                 "~D/~D also rounds to ~S (got ~S)"
+                                 p-l q-l f r)
+                         (assert (/= f (float (/ p-r q-r) f)) ()
+                                 "~D/~D also rounds to ~S (got ~S)"
+                                 p-r q-r f r))))
+                 r)))
+      (loop repeat 500
+            for exp = (- (random (+ 100 149)) 149)
+            for r = (scale-float 1.0 exp)
+            do
+            (loop repeat 200
+                  do (check (random r)))))))

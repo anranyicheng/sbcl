@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -23,14 +23,6 @@
     (vop move node block x y))
   (values))
 
-;;; Determine whether we should emit a single-stepper breakpoint
-;;; around a call / before a vop.
-(defun emit-step-p (node)
-  (if (and (policy node (= insert-step-conditions 3))
-           (typep node 'combination))
-      (combination-step-info node)
-      nil))
-
 ;;; Allocate an indirect value cell.
 (defevent make-value-cell-event "Allocate heap value cell for lexical var.")
 (defun emit-make-value-cell (node block value res)
@@ -42,7 +34,7 @@
 ;;; Return the TN that holds the value of THING in the environment ENV.
 (defun find-in-environment (thing env)
   (declare (type (or nlx-info lambda-var clambda) thing) (type environment env)
-           #-sb-xc-host (values tn))
+           (values tn))
   (or (cdr (assoc thing (ir2-environment-closure (environment-info env))))
       (etypecase thing
         (lambda-var
@@ -292,10 +284,11 @@
   (declare (type enclose node)
            (type ir2-block ir2-block))
   (collect ((delayed))
-    (dolist (fun (enclose-funs node))
-      (let ((xep (functional-entry-fun fun)))
-        ;; If there is no XEP then no closure needs to be created.
-        (when (and xep (not (functional-kind-eq xep deleted)))
+    (loop for (fun . remaining-funs) on (enclose-funs node)
+          for xep = (functional-entry-fun fun)
+          when (and xep (not (functional-kind-eq xep deleted)))
+          do
+          ;; If there is no XEP then no closure needs to be created.
           (aver (xep-p xep))
           (let ((closure (environment-closure (get-lambda-environment xep))))
             (when closure
@@ -309,23 +302,33 @@
                 (vop make-closure node ir2-block #-(or x86-64 arm64) entry
                      (entry-info-offset entry-info) (length closure)
                      stack-allocate-p tn)
-                (loop for what in closure and n from 0 do
-                  (if (lambda-p what)
-                      (unless (functional-kind-eq what deleted)
-                        (delayed (list tn (find-in-environment what env) n
-                                       stack-allocate-p)))
-                      (unless (and (lambda-var-p what)
-                                   (null (leaf-refs what)))
-                        (let ((initial-value (closure-initial-value what env nil)))
-                          (if initial-value
-                              (vop closure-init node ir2-block tn initial-value n
-                                   stack-allocate-p)
-                              ;; An initial-value of NIL means to
-                              ;; stash the frame pointer... which
-                              ;; requires a different VOP.
-                              (vop closure-init-from-fp node ir2-block tn n))))))))))))
+                (loop for what in closure
+                      for n from 0
+                      do
+                      (cond ((lambda-p what)
+                             (unless (functional-kind-eq what deleted)
+                               ;; Delay if it hasn't been allocated yet
+                               ;; TODO: sort the functions to reduce delays?
+                               (if (find what remaining-funs :key #'functional-entry-fun)
+                                   (delayed (list tn (find-in-environment what env) n
+                                                  stack-allocate-p))
+                                   (vop closure-init node ir2-block tn
+                                        (find-in-environment what env) n stack-allocate-p
+                                        #+(or arm64 x86-64) nil))))
+                            ((not (and (lambda-var-p what)
+                                       (null (leaf-refs what))))
+                             (let ((initial-value (closure-initial-value what env nil)))
+                               (if initial-value
+                                   (vop closure-init node ir2-block tn initial-value n
+                                        stack-allocate-p #+(or arm64 x86-64) nil)
+                                   ;; An initial-value of NIL means to
+                                   ;; stash the frame pointer... which
+                                   ;; requires a different VOP.
+                                   (vop closure-init-from-fp node ir2-block tn n))))))))))
     (loop for (tn what n stack-allocate-p) in (delayed)
-          do (vop closure-init node ir2-block tn what n stack-allocate-p)))
+          do (vop closure-init node ir2-block tn what n stack-allocate-p
+                  ;; emit a barrier, which might be a result of another make-closure, issued after this one
+                  #+(or arm64 x86-64) (not stack-allocate-p))))
   (values))
 
 ;;; Convert a SET node. If the NODE's LVAR is annotated, then we also
@@ -357,7 +360,10 @@
              (if setter
                  (funcall setter node block tn val (leaf-info leaf))
                  (vop ancestor-frame-set node block tn val (leaf-info leaf)))))
-            (t (emit-move node block val tn))))))
+            (t
+             (when (eq (tn-kind tn) :debug-environment)
+               (vop keep-live node block tn))
+             (emit-move node block val tn))))))
       (global-var
        (aver (symbolp (leaf-source-name leaf)))
        (ecase (global-var-kind leaf)
@@ -414,20 +420,29 @@
 ;;; move the extra values with no check.
 (defun lvar-tns (node block lvar ptypes)
   (declare (type node node) (type ir2-block block)
-           (type lvar lvar) (list ptypes))
+           (type lvar lvar))
   (let* ((locs (ir2-lvar-locs (lvar-info lvar)))
          (nlocs (length locs)))
-    (aver (= nlocs (length ptypes)))
-
-    (mapcar (lambda (from to-type)
-              (if (or (eq (tn-kind from) :unused)
-                      (eq (tn-primitive-type from) to-type))
-                  from
-                  (let ((temp (make-normal-tn to-type)))
-                    (emit-move node block from temp)
-                    temp)))
-            locs
-            ptypes)))
+    (cond ((atom ptypes)
+           (mapcar (lambda (from)
+                     (if (or (eq (tn-kind from) :unused)
+                             (eq (tn-primitive-type from) ptypes))
+                         from
+                         (let ((temp (make-normal-tn ptypes)))
+                           (emit-move node block from temp)
+                           temp)))
+                   locs))
+          (t
+           (aver (= nlocs (length ptypes)))
+           (mapcar (lambda (from to-type)
+                     (if (or (eq (tn-kind from) :unused)
+                             (eq (tn-primitive-type from) to-type))
+                         from
+                         (let ((temp (make-normal-tn to-type)))
+                           (emit-move node block from temp)
+                           temp)))
+                   locs
+                   ptypes)))))
 
 ;;;; utilities for delivering values to lvars
 
@@ -446,46 +461,44 @@
 ;;; IR2-LVAR-LOCS. Otherwise we make a new list padded as necessary by
 ;;; discarded TNs. We always return a TN of the specified type, using
 ;;; the lvar locs only when they are of the correct type.
-(defun lvar-result-tns (lvar types &optional primitive-types
-                                             call)
-  (declare (type (or lvar null) lvar)
-           (type list primitive-types types))
-  (let ((primitive-types (or primitive-types
-                             (mapcar #'primitive-type types))))
-    (flet ((make-tns (locs)
-             (loop with optional = (and call
-                                        (vop-info-p (combination-info call))
-                                        (vop-info-optional-results (combination-info call)))
-                   for prim-type in primitive-types
-                   for type in types
-                   for i from 0
-                   for loc = (pop locs)
-                   collect (cond ((and loc
-                                       (if (eq (tn-kind loc) :unused)
-                                           (member i optional)
-                                           (eq (tn-primitive-type loc) prim-type)))
-                                  loc)
-                                 ((and (not loc)
-                                       (member i optional))
-                                  (make-unused-tn))
-                                 (t
-                                  (make-normal-tn prim-type type))))))
-      (if lvar
-          (let ((2lvar (lvar-info lvar)))
-            (ecase (ir2-lvar-kind 2lvar)
-              (:fixed
-               (let* ((locs (ir2-lvar-locs 2lvar))
-                      (nlocs (length locs))
-                      (ntypes (length primitive-types)))
-                 (if (and (= nlocs ntypes)
-                          (loop for loc in locs
-                                for prim-type in primitive-types
-                                always (eq (tn-primitive-type loc) prim-type)))
-                     locs
-                     (make-tns locs))))
-              (:unknown
-               (mapcar #'make-normal-tn primitive-types types))))
-          (make-tns nil)))))
+(defun lvar-result-tns (lvar types &optional call)
+  (declare (type (or lvar null) lvar))
+  (flet ((make-tns (locs)
+           (loop with optional = (and call
+                                      (vop-info-p (combination-info call))
+                                      (vop-info-optional-results (combination-info call)))
+                 for type in types
+                 for prim-type = (primitive-type type)
+                 for i from 0
+                 for loc = (pop locs)
+                 collect (cond ((and loc
+                                     (if (eq (tn-kind loc) :unused)
+                                         (member i optional)
+                                         (eq (tn-primitive-type loc) prim-type)))
+                                loc)
+                               ((and (not loc)
+                                     (member i optional))
+                                (make-unused-tn))
+                               (t
+                                (make-normal-tn prim-type type))))))
+    (if lvar
+        (let ((2lvar (lvar-info lvar)))
+          (ecase (ir2-lvar-kind 2lvar)
+            (:fixed
+             (let* ((locs (ir2-lvar-locs 2lvar))
+                    (nlocs (length locs))
+                    (ntypes (length types)))
+               (if (and (= nlocs ntypes)
+                        (loop for loc in locs
+                              for type in types
+                              for prim-type = (primitive-type type)
+                              always (eq (tn-primitive-type loc) prim-type)))
+                   locs
+                   (make-tns locs))))
+            (:unknown
+             (loop for type in types
+                   collect (make-normal-tn (primitive-type type) type)))))
+        (make-tns nil))))
 
 ;;; Make the first N standard value TNs, returning them in a list.
 (defun make-standard-value-tns (n)
@@ -519,18 +532,16 @@
 ;;; doing the appropriate coercions.
 (defun move-results-coerced (node block src dest)
   (declare (type node node) (type ir2-block block) (list src dest))
-  (let ((nsrc (length src))
-        (ndest (length dest)))
-    (mapc (lambda (from to)
-            (unless (or (eq from to)
-                        (eq (tn-kind from) :unused)
-                        (eq (tn-kind to) :unused))
-              (emit-move node block from to)))
-          (if (> ndest nsrc)
-              (append src (make-list (- ndest nsrc)
-                                     :initial-element (emit-constant nil)))
-              src)
-          dest))
+  (loop with null
+        for to in dest
+        for from = (if src
+                       (pop src)
+                       (or null
+                           (setf null (emit-constant nil))))
+        do (unless (or (eq from to)
+                       (eq (tn-kind from) :unused)
+                       (eq (tn-kind to) :unused))
+             (emit-move node block from to)))
   (values))
 
 ;;; If necessary, emit coercion code needed to deliver the RESULTS to
@@ -552,7 +563,7 @@
       ;; deleted and won't be annotated
       (when 2lvar
         (ecase (ir2-lvar-kind 2lvar)
-          (:fixed
+          ((:fixed :direct)
            (let ((locs (ir2-lvar-locs 2lvar)))
              (unless (eq locs results)
                (move-results-coerced node block results locs))))
@@ -669,9 +680,7 @@
     (declare (type node node) (type ir2-block block)
              (type template template) (type (or tn-ref null) args)
              (list info-args))
-    (let* ((res (lvar-result-tns lvar
-                                 (list *universal-type*)
-                                 (list *backend-t-primitive-type*)))
+    (let* ((res (lvar-result-tns lvar (load-time-value (list *universal-type*))))
            (res-refs (reference-tn-list res t))
            (flags (and (consp (template-result-types template))
                        (rest (template-result-types template)))))
@@ -709,7 +718,7 @@
   (let* ((int (type-approximate-interval (lvar-type index)))
          (targets (jump-table-targets node))
          (otherwise (assoc 'otherwise targets))
-         (targets (sort (remove otherwise targets) #'< :key #'car))
+         (targets (sort (remove otherwise (copy-list targets)) #'< :key #'car))
          (min (caar targets))
          (max (caar (last targets)))
          (sparse (and (policy node (= jump-table 3))
@@ -798,7 +807,6 @@
         locs
         (lvar-result-tns lvar
                          (find-template-result-types call rtypes)
-                         nil
                          call))))
 
 ;;; Get the operands into TNs, make TN-REFs for them, and then call
@@ -815,6 +823,7 @@
           (let ((dest (lvar-dest lvar)))
             (cond ((when-vop-existsp (:named sb-vm::move-conditional-result)
                      (unless (and (if-p dest)
+                                  (atom (lvar-uses (if-test dest)))
                                   (immediately-used-p (if-test dest) call))
                        (ir2-convert-conditional-result call block template args info-args lvar)
                        t)))
@@ -825,8 +834,6 @@
                  (r-refs (reference-tn-list results t)))
             (aver (= (length info-args)
                      (template-info-arg-count template)))
-            (when (emit-step-p call)
-              (vop sb-vm::step-instrument-before-vop call block))
             (if info-args
                 (emit-template call block template args r-refs info-args)
                 (emit-template call block template args r-refs))
@@ -910,29 +917,31 @@
 (defun emit-psetq-moves (node block fun old-fp &optional (closure-fp old-fp))
   (declare (type combination node) (type ir2-block block) (type clambda fun)
            (type (or tn null) old-fp closure-fp))
-  (let ((actuals (mapcar (lambda (x)
-                           (when x
-                             (lvar-tn node block x)))
-                         (combination-args node))))
+  (let ((args (combination-args node)))
     (collect ((temps)
               (locs))
       (dolist (var (lambda-vars fun))
-        (let ((actual (pop actuals))
-              (loc (leaf-info var)))
-          (when actual
+        (let* ((arg (pop args))
+               (arg (and arg
+                         (neq (leaf-ever-used var) 'initial-unused)
+                         (lvar-tn node block arg)))
+               (loc (leaf-info var)))
+          (when arg
             (cond
-             ((and (lambda-var-indirect var)
-                   (lambda-var-explicit-value-cell var))
-              (let ((temp
-                     (make-normal-tn *backend-t-primitive-type*)))
-                (emit-make-value-cell node block actual temp)
-                (temps temp)))
-             ((member actual (locs))
-              (let ((temp (make-normal-tn (tn-primitive-type loc))))
-                (emit-move node block actual temp)
-                (temps temp)))
-             (t
-              (temps actual)))
+              ((and (lambda-var-indirect var)
+                    (lambda-var-explicit-value-cell var))
+               (let ((temp
+                       (make-normal-tn *backend-t-primitive-type*)))
+                 (emit-make-value-cell node block arg temp)
+                 (temps temp)))
+              ((or (member arg (locs))
+                   (not (eq (tn-primitive-type arg)
+                            (tn-primitive-type loc))))
+               (let ((temp (make-normal-tn (tn-primitive-type loc))))
+                 (emit-move node block arg temp)
+                 (temps temp)))
+              (t
+               (temps arg)))
             (locs loc))))
 
       (when old-fp
@@ -1161,7 +1170,7 @@
                              fun-info
                              (ir1-attributep (fun-info-attributes fun-info) no-verify-arg-count))
                         (and (typep name
-                                    '(cons (eql sb-impl::specialized-xep)))
+                                    '(cons (eql specialized-xep)))
                              (setf name (second name))))
                     (let ((type (info :function :type name)))
                       (and (not (fun-type-keyp type))
@@ -1189,24 +1198,24 @@
                  (vop* tail-call node block
                        (fun-tn old-fp return-pc pass-refs)
                        (nil)
-                       nargs (emit-step-p node)))
+                       nargs))
                 #-linkage-space
                 ((eq fun-tn named)
                  (vop* static-tail-call-named node block
                        (old-fp return-pc pass-refs) ; args
                        (nil)                        ; results
-                       nargs named (emit-step-p node)))
+                       nargs named))
                 (fixed-args-p
                  (when-vop-existsp (:named sb-vm::fixed-tail-call-named)
                   (vop* sb-vm::fixed-tail-call-named node block
                         (#-linkage-space fun-tn old-fp return-pc pass-refs) ; args
                         (nil)           ; results
-                        nargs #+linkage-space named (emit-step-p node))))
+                        nargs #+linkage-space named)))
                 (t
                  (vop* tail-call-named node block
                        (#-linkage-space fun-tn old-fp return-pc pass-refs) ; args
                        (nil)            ; results
-                       nargs #+linkage-space named (emit-step-p node))))))) ; info
+                       nargs #+linkage-space named)))))) ; info
   (values))
 
 (defun fixed-args-state (node)
@@ -1216,7 +1225,7 @@
                 (ir1-attributep (fun-info-attributes info) fixed-args))
            (values (sb-vm::make-fixed-call-args-state)
                    (fun-type-required (info :function :type name))))
-          ((typep name '(cons (eql sb-impl::specialized-xep)))
+          ((typep name '(cons (eql specialized-xep)))
            (values (sb-vm::make-fixed-call-args-state)
                    (fun-type-required (info :function :type (second name))))))))
 
@@ -1248,6 +1257,45 @@
               (setq last ref)))
           (values fp first (locs) nargs fixed-args-state))))))
 
+#+tls-based-mv-return
+(defun ir2-convert-direct-call-args (node block extra-tns)
+  (declare (type mv-combination node) (type ir2-block block))
+  (let* ((args (basic-combination-args node))
+         (nargs (count-values node nil t))
+         (all-nargs (+ nargs sb-vm::register-arg-count))
+         (fp (make-stack-pointer-tn)))
+    (vop sb-vm::allocate-direct-mv-call-frame node block all-nargs fp)
+    (collect ((locs))
+      (let ((last nil)
+            (first nil)
+            (num 0))
+        (loop for arg in args
+              while (< num nargs)
+              do
+
+              (loop for tn in (lvar-tns node block arg *backend-t-primitive-type*)
+                    do
+                    (let ((ref (reference-tn tn nil)))
+                      (locs (sb-vm::standard-call-arg-location num))
+
+                      (if last
+                          (setf (tn-ref-across last) ref)
+                          (setf first ref))
+                      (setq last ref)
+                      (incf num))))
+        (loop for i from nargs
+              for extra-tn in extra-tns
+              do
+              (let* ((ref (reference-tn extra-tn nil))
+                     (loc (sb-vm::standard-call-arg-location i)))
+                (locs loc)
+                ;(emit-move node block extra-tn loc)
+                (if last
+                    (setf (tn-ref-across last) ref)
+                    (setf first ref))
+                (setq last ref)))
+        (values fp first (locs) nargs)))))
+
 ;;; Do full call when a fixed number of values are desired. We make
 ;;; STANDARD-RESULT-TNS for our lvar, then deliver the result using
 ;;; MOVE-LVAR-RESULT. We do named or normal call, as appropriate.
@@ -1255,107 +1303,155 @@
   (declare (type combination node) (type ir2-block block))
   (multiple-value-bind (fp args arg-locs nargs fixed-args-p)
       (ir2-convert-full-call-args node block)
-    (let* ((lvar (node-lvar node))
-           (unboxed-return (unboxed-return-p node))
-           (locs (and lvar
-                      (if unboxed-return
-                          (let ((state (sb-vm::make-fixed-call-args-state)))
-                            (loop for type in (values-type-required unboxed-return)
-                                  collect (sb-vm::fixed-call-arg-location type state)))
-                          (loop for loc in (ir2-lvar-locs (lvar-info lvar))
-                                for i from 0
-                                collect (cond ((eql (tn-kind loc) :unused)
-                                               loc)
-                                              #+(or x86-64 arm64) ;; needs default-unknown-values support
-                                              ((>= i sb-vm::register-arg-count)
-                                               (make-normal-tn *backend-t-primitive-type*))
-                                              (t
-                                               (standard-arg-location i)))))))
-           (loc-refs (reference-tn-list locs t))
-           (nvals (length locs))
-           (fun-lvar (basic-combination-fun node))
-           (nargs (if (pass-nargs-p node)
-                      nargs
-                      (list nargs))))
-      (multiple-value-bind (fun-tn named)
-          (fun-lvar-tn node block fun-lvar)
-        (cond (unboxed-return
-               (when-vop-existsp (:named sb-vm::unboxed-call-named)
-                 (if fixed-args-p
-                     (vop* sb-vm::fixed-unboxed-call-named node block
-                           (fp #-linkage-space fun-tn args) ; args
-                           (loc-refs)
-                           arg-locs nargs #+linkage-space named ; info
-                           (emit-step-p node))
-                     (vop* sb-vm::unboxed-call-named node block
-                           (fp #-linkage-space fun-tn args) ; args
-                           (loc-refs)
-                           arg-locs nargs #+linkage-space named ; info
-                           (emit-step-p node)))))
-              ((not named)
-               (vop* call node block (fp fun-tn args) (loc-refs)
-                     arg-locs nargs nvals (emit-step-p node)))
-              #-linkage-space
-              ((eq fun-tn named)
-               (vop* static-call-named node block
-                     (fp args)
-                     (loc-refs)
-                     arg-locs nargs named nvals
-                     (emit-step-p node)))
-              (fixed-args-p
-               (when-vop-existsp (:named sb-vm::fixed-call-named)
-                 (vop* sb-vm::fixed-call-named node block
+    (let ((fun-lvar (basic-combination-fun node)))
+      (multiple-value-bind (fun-tn named) (fun-lvar-tn node block fun-lvar)
+        (let* ((lvar (node-lvar node))
+               (unboxed-return (unboxed-return-p node))
+               (locs (and lvar
+                          (if unboxed-return
+                              (let ((state (sb-vm::make-fixed-call-args-state)))
+                                (loop for type in (values-type-required unboxed-return)
+                                      collect (sb-vm::fixed-call-arg-location type state)))
+                              (loop for loc in (ir2-lvar-locs (lvar-info lvar))
+                                    for i from 0
+                                    collect (cond ((eql (tn-kind loc) :unused)
+                                                   loc)
+                                                  #+(or x86-64 arm64) ;; needs default-unknown-values support
+                                                  ((>= i sb-vm::register-arg-count)
+                                                   (make-normal-tn *backend-t-primitive-type*))
+                                                  (t
+                                                   (standard-arg-location i)))))))
+               (loc-refs (reference-tn-list locs t))
+               (nvals (length locs))
+               (nargs (if (pass-nargs-p node)
+                          nargs
+                          (list nargs))))
+          (cond (unboxed-return
+                 (when-vop-existsp (:named sb-vm::unboxed-call-named)
+                   (if fixed-args-p
+                       (vop* sb-vm::fixed-unboxed-call-named node block
+                             (fp #-linkage-space fun-tn args) ; args
+                             (loc-refs)
+                             arg-locs nargs #+linkage-space named ; info
+                                           )
+                       (vop* sb-vm::unboxed-call-named node block
+                             (fp #-linkage-space fun-tn args) ; args
+                             (loc-refs)
+                             arg-locs nargs #+linkage-space named ; info
+                                           ))))
+                ((not named)
+                 (vop* call node block (fp fun-tn args) (loc-refs)
+                       arg-locs nargs nvals))
+                #-linkage-space
+                ((eq fun-tn named)
+                 (vop* static-call-named node block
+                       (fp args)
+                       (loc-refs)
+                       arg-locs nargs named nvals
+                      ))
+                (fixed-args-p
+                 (when-vop-existsp (:named sb-vm::fixed-call-named)
+                   (vop* sb-vm::fixed-call-named node block
+                         (fp #-linkage-space fun-tn args) ; args
+                         (loc-refs)                       ; results
+                         arg-locs nargs #+linkage-space named nvals ; info
+                        )))
+                (t
+                 (vop* call-named node block
                        (fp #-linkage-space fun-tn args) ; args
                        (loc-refs)                       ; results
                        arg-locs nargs #+linkage-space named nvals ; info
-                       (emit-step-p node))))
-              (t
-               (vop* call-named node block
-                     (fp #-linkage-space fun-tn args) ; args
-                     (loc-refs)                       ; results
-                     arg-locs nargs #+linkage-space named nvals ; info
-                     (emit-step-p node))))
-        (move-lvar-result node block locs lvar))))
+                      )))
+
+          (move-lvar-result node block locs lvar)))))
   (values))
 
 ;;; Do full call when unknown values are desired.
 (defun ir2-convert-multiple-full-call (node block)
   (declare (type combination node) (type ir2-block block))
-  (let ((unboxed-return (unboxed-return-p node)))
-    (if unboxed-return
-        (ir2-convert-fixed-full-call node block)
-        (multiple-value-bind (fp args arg-locs nargs fixed-args-p)
-            (ir2-convert-full-call-args node block)
-          (let* ((lvar (node-lvar node))
-                 (locs (ir2-lvar-locs (lvar-info lvar)))
-                 (loc-refs (reference-tn-list locs t))
-                 (fun-lvar (basic-combination-fun node)))
-            (multiple-value-bind (fun-tn named)
-                (fun-lvar-tn node block fun-lvar)
+  (if (unboxed-return-p node)
+      (ir2-convert-fixed-full-call node block)
+      (multiple-value-bind (fp args arg-locs nargs fixed-args-p)
+          (ir2-convert-full-call-args node block)
+        (let* ((lvar (node-lvar node))
+               (fun-lvar (basic-combination-fun node))
+               (locs (ir2-lvar-locs (lvar-info lvar))))
+          (multiple-value-bind (fun-tn named) (fun-lvar-tn node block fun-lvar)
+            (let ((loc-refs (reference-tn-list locs t)))
               (cond ((not named)
                      (vop* multiple-call node block (fp fun-tn args) (loc-refs)
-                           arg-locs nargs (emit-step-p node)))
+                           arg-locs nargs))
                     #-linkage-space
                     ((eq fun-tn named)
                      (vop* static-multiple-call-named node block
                            (fp args)
                            (loc-refs)
                            arg-locs nargs named
-                           (emit-step-p node)))
+                          ))
                     (fixed-args-p
                      (when-vop-existsp (:named sb-vm::fixed-multiple-call-named)
                        (vop* sb-vm::fixed-multiple-call-named node block
                              (fp #-linkage-space fun-tn args) ; args
                              (loc-refs) ; results
                              arg-locs nargs #+linkage-space named ; info
-                             (emit-step-p node))))
+                            )))
                     (t
                      (vop* multiple-call-named node block
                            (fp #-linkage-space fun-tn args) ; args
                            (loc-refs)                       ; results
                            arg-locs nargs #+linkage-space named ; info
-                                          (emit-step-p node)))))))))
+                                         ))))))))
   (values))
+
+#+tls-based-mv-return
+(defun ir2-convert-direct-full-call (node block)
+  (declare (type combination node) (type ir2-block block))
+  (multiple-value-bind (fp args arg-locs nargs)
+      (ir2-convert-full-call-args node block)
+    (let* ((lvar (node-lvar node))
+           (fun-lvar (basic-combination-fun node))
+           (locs (ir2-lvar-locs (lvar-info lvar))))
+      (multiple-value-bind (fun-tn named) (fun-lvar-tn node block fun-lvar)
+        (let ((register-locs
+                (list*
+                 (make-arg-count-location)
+                 (loop for i below sb-vm::register-arg-count
+                       collect (standard-arg-location i)))))
+          (if named
+              (vop* call-direct-named node block (fp #-linkage-space fun-tn args)
+                    ((reference-tn-list register-locs t))
+                    arg-locs nargs #+linkage-space named)
+              (vop* call-direct node block (fp fun-tn args)
+                    ((reference-tn-list register-locs t))
+                    arg-locs nargs))
+          (loop for result in register-locs
+                for arg in locs
+                do (emit-move node block result arg)))))))
+
+#+(and x86-64 tls-based-mv-return)
+(defun ir2-convert-pass-through-full-call (node block)
+  (declare (type combination node) (type ir2-block block))
+  (multiple-value-bind (fp args arg-locs nargs fixed-args-p)
+      (ir2-convert-full-call-args node block)
+    (let ((fun-lvar (basic-combination-fun node)))
+      (multiple-value-bind (fun-tn named)
+          (fun-lvar-tn node block fun-lvar)
+        (cond ((not named)
+               (vop* sb-vm::pass-through-call node block (fp fun-tn args) (nil)
+                     arg-locs nargs))
+              (fixed-args-p
+               (when-vop-existsp (:named sb-vm::fixed-pass-through-call-named)
+                 (vop* sb-vm::fixed-pass-through-call-named node block
+                       (fp #-linkage-space fun-tn args)
+                       (nil)
+                       arg-locs nargs #+linkage-space named
+                      )))
+              (t
+               (vop* sb-vm::pass-through-call-named node block
+                     (fp #-linkage-space fun-tn args)
+                     (nil)
+                     arg-locs nargs #+linkage-space named
+                    )))))))
 
 ;;; stuff to check in PONDER-FULL-CALL
 ;;;
@@ -1459,8 +1555,18 @@
          (ir2-convert-tail-full-call node block))
         ((let ((lvar (node-lvar node)))
            (and lvar
-                (eq (ir2-lvar-kind (lvar-info lvar)) :unknown)))
-         (ir2-convert-multiple-full-call node block))
+                (case (ir2-lvar-kind (lvar-info lvar))
+                  (:unknown
+                   (ir2-convert-multiple-full-call node block)
+                   t)
+                  #+tls-based-mv-return
+                  (:direct
+                   (ir2-convert-direct-full-call node block)
+                   t)
+                  #+(and x86-64 tls-based-mv-return)
+                  (:pass-through
+                   (ir2-convert-pass-through-full-call node block)
+                   t)))))
         (t
          (ir2-convert-fixed-full-call node block)))
   (values))
@@ -1483,7 +1589,7 @@
                   (or
                    (and fun-info
                         (ir1-attributep (fun-info-attributes fun-info) no-verify-arg-count))
-                   (typep name '(cons (eql sb-impl::specialized-xep)))))
+                   (typep name '(cons (eql specialized-xep)))))
         (vop verify-arg-count node block
              arg-count-location
              min
@@ -1552,7 +1658,7 @@
                (arg-types (or (and fixed-args
                                    (fun-type-required (info :function :type name)))
                               (and (typep name
-                                          '(cons (eql sb-impl::specialized-xep)))
+                                          '(cons (eql specialized-xep)))
                                    (fun-type-required (specifier-type `(function ,@(cddr name)))))))
                (fixed-arg-state (and arg-types
                                      (sb-vm::make-fixed-call-args-state))))
@@ -1560,15 +1666,17 @@
             (emit-move node block arg-count-tn (leaf-info (first vars))))
           (dolist (arg (rest vars))
             (let ((arg-type (pop arg-types)))
-              (when (leaf-refs arg)
-                (let ((pass (if fixed-arg-state
-                                (sb-vm::fixed-call-arg-location arg-type fixed-arg-state)
-                                (standard-arg-location n)))
-                      (home (leaf-info arg)))
-                  (if (and (lambda-var-indirect arg)
-                           (lambda-var-explicit-value-cell arg))
-                      (emit-make-value-cell node block pass home)
-                      (emit-move node block pass home)))))
+              (if (leaf-refs arg)
+                  (let ((pass (if fixed-arg-state
+                                  (sb-vm::fixed-call-arg-location arg-type fixed-arg-state)
+                                  (standard-arg-location n)))
+                        (home (leaf-info arg)))
+                    (if (and (lambda-var-indirect arg)
+                             (lambda-var-explicit-value-cell arg))
+                        (emit-make-value-cell node block pass home)
+                        (emit-move node block pass home)))
+                  (when fixed-arg-state
+                    (sb-vm::fixed-call-arg-location arg-type fixed-arg-state))))
             (incf n)))))
     #-fp-and-pc-standard-save
     (emit-move node block (make-old-fp-passing-location)
@@ -1646,7 +1754,7 @@
 
     #+unwind-to-frame-and-call-vop
     (when (and (lambda-allow-instrumenting fun)
-               (not (lambda-inline-expanded fun))
+               (not (functional-inline-expanded fun))
                (policy fun (>= insert-debug-catch 1)))
       (save-bsp node block env))
 
@@ -1689,6 +1797,28 @@
                (nil)
                (return-info-locations returns))))
       ((eq lvar-kind :fixed)
+       #+tls-based-mv-return
+       (let* ((lvar-locs (ir2-lvar-locs (lvar-info lvar)))
+              (nvals (length lvar-locs))
+              (nregs (min nvals sb-vm::register-arg-count))
+              (reg-locs (make-standard-value-tns nregs)))
+         (when (>= nvals multiple-values-limit)
+           (compiler-warn "Can not return ~D values" nvals))
+         ;; Calling MAKE-STANDARD-VALUE-TNS for more than the number of result-passing regs
+         ;; would go wrong because the standard location of the excess results is the stack.
+         ;; We also can't call EMIT-MOVE. RETURN vop will deal with some LVAR-LOCS as-is
+         (mapc (lambda (val loc) (emit-move node block val loc)) lvar-locs reg-locs)
+         ;; +/-tls-based are the nearly the same from here down
+         ;; but I don't see how to easily share the code.
+         (if (= nvals 1)
+             (vop return-single node block old-fp return-pc (car reg-locs))
+             (let ((locs (reference-two-tn-lists reg-locs (nthcdr nregs lvar-locs)
+                                                 nil)))
+               (vop* return node block
+                     (old-fp return-pc locs)
+                     (nil)
+                     nvals))))
+       #-tls-based-mv-return
        (let* ((types (mapcar #'tn-primitive-type (ir2-lvar-locs 2lvar)))
               (lvar-locs (lvar-tns node block lvar types))
               (nvals (length lvar-locs))
@@ -1703,6 +1833,9 @@
                    (old-fp return-pc (reference-tn-list locs nil))
                    (nil)
                    nvals))))
+      #+(and x86-64 tls-based-mv-return)
+      ((eq lvar-kind :pass-through)
+       (vop sb-vm::return-pass-through node block old-fp return-pc))
       (t
        (aver (eq lvar-kind :unknown))
        (vop* return-multiple node block
@@ -1775,34 +1908,60 @@
 (defun ir2-convert-mv-call (node block)
   (declare (type mv-combination node) (type ir2-block block))
   (aver (basic-combination-args node))
-  (let* ((start-lvar (lvar-info (first (basic-combination-args node))))
-         (start (first (ir2-lvar-locs start-lvar)))
-         (tails (and (node-tail-p node)
+  (let* ((tails (and (node-tail-p node)
                      (lambda-tail-set (node-home-lambda node))))
          (lvar (node-lvar node))
          (2lvar (and lvar (lvar-info lvar)))
-         (fun-lvar (basic-combination-fun node)))
+         (fun-lvar (basic-combination-fun node))
+         #+tls-based-mv-return
+         (last-arg (car (last (basic-combination-args node)))))
     (multiple-value-bind (fun named)
         (fun-lvar-tn node block fun-lvar)
-      (aver (and (not named)
-                 (eq (ir2-lvar-kind start-lvar) :unknown)))
-      (cond
-       (tails
-        (let ((env (environment-info (node-environment node))))
-          (vop tail-call-variable node block start fun
-               (ir2-environment-old-fp env)
-               (ir2-environment-return-pc env))))
-       ((and 2lvar
-             (eq (ir2-lvar-kind 2lvar) :unknown))
-        (vop* multiple-call-variable node block (start fun nil)
-              ((reference-tn-list (ir2-lvar-locs 2lvar) t))
-              (emit-step-p node)))
-       (t
-        (let ((locs (standard-result-tns lvar)))
-          (vop* call-variable node block (start fun nil)
-                ((reference-tn-list locs t)) (length locs)
-                (emit-step-p node))
-          (move-lvar-result node block locs lvar)))))))
+      (cond #+tls-based-mv-return
+            ((and last-arg
+                  (eq (ir2-lvar-kind (lvar-info last-arg)) :direct))
+             (let ((extra-args (ir2-lvar-locs (lvar-info last-arg))))
+               (multiple-value-bind (fp args arg-locs fixed-args)
+                   (ir2-convert-direct-call-args node block (cdr extra-args))
+                 (let ((locs (standard-result-tns lvar)))
+                   (if named
+                       (vop* mv-call-direct-named node block
+                             (fp #-linkage-space fun (car extra-args) args)
+                             ((reference-tn-list locs t))
+                             arg-locs #+linkage-space fun (length locs) fixed-args)
+                       (vop* mv-call-direct node block
+                             (fp fun (car extra-args) args)
+                             ((reference-tn-list locs t))
+                             arg-locs (length locs) fixed-args))
+                   (move-lvar-result node block locs lvar)))))
+            (t
+             (let* ((start-lvar (lvar-info (first (basic-combination-args node))))
+                    (start (first (ir2-lvar-locs start-lvar))))
+               (aver (and (not named)
+                          (eq (ir2-lvar-kind start-lvar) :unknown)))
+               (cond
+                 (tails
+                  (let ((env (environment-info (node-environment node))))
+                    (vop tail-call-variable node block start fun
+                         (ir2-environment-old-fp env)
+                         (ir2-environment-return-pc env))))
+                 #+(and x86-64 tls-based-mv-return)
+                 ((and 2lvar
+                       (eq (ir2-lvar-kind 2lvar) :pass-through))
+                  (vop* sb-vm::pass-through-call-variable node block (start fun nil)
+                        (nil)
+                       ))
+                 ((and 2lvar
+                       (eq (ir2-lvar-kind 2lvar) :unknown))
+                  (vop* multiple-call-variable node block (start fun nil)
+                        ((reference-tn-list (ir2-lvar-locs 2lvar) t))
+                       ))
+                 (t
+                  (let ((locs (standard-result-tns lvar)))
+                    (vop* call-variable node block (start fun nil)
+                          ((reference-tn-list locs t)) (length locs)
+                         )
+                    (move-lvar-result node block locs lvar))))))))))
 
 ;;; Reset the stack pointer to the start of the specified
 ;;; unknown-values lvar (discarding it and all values globs on top of
@@ -1852,9 +2011,20 @@
 (defoptimizer (values ir2-convert) ((&rest values) node block)
   (let ((tns (mapcar (lambda (x)
                        (lvar-tn node block x))
-                     values)))
-
-    (move-lvar-result node block tns (node-lvar node))))
+                     values))
+        (lvar (node-lvar node)))
+    (when lvar
+      (let ((2lvar (lvar-info lvar)))
+        (if (and (eq (ir2-lvar-kind 2lvar) :fixed)
+                 (return-p (lvar-dest lvar))
+                 (atom (lvar-uses lvar)))
+            ;; If this is the only thing going to a return
+            ;; make the return do its own moves.
+            ;; Allowing the return on #+tls-based-mv-return to perform
+            ;; its own coercions withot preloading values into
+            ;; stack/register.
+            (setf (ir2-lvar-locs 2lvar) tns)
+            (move-lvar-result node block tns lvar))))))
 
 ;;; In the normal case where unknown values are desired, we use the
 ;;; VALUES-LIST VOP. In the relatively unimportant case of VALUES-LIST
@@ -1939,9 +2109,12 @@
          (2lvar (lvar-info lvar)))
     (unless (eq (ir2-lvar-kind 2lvar) :unused)
       (aver (eq (ir2-lvar-kind 2lvar) :stack))
-      (when (leaf-refs (find-constant lvar))
-        (vop current-stack-pointer node block
-             (first (ir2-lvar-locs 2lvar)))))))
+      (let ((lvar-constant (gethash lvar (eql-constants *ir1-namespace*))))
+        (when (and lvar-constant
+                   ;; Find reference from %pop-values and similar
+                   (leaf-refs lvar-constant))
+          (vop current-stack-pointer node block
+               (first (ir2-lvar-locs 2lvar))))))))
 
 ;;;; special binding
 
@@ -1981,50 +2154,51 @@
     ((vars vals &body body) start next result)
   ;; If we trust and do not verify type assertions, then we only need to check
   ;; that each symbols is bindable, and not whether the value is OK.
-  (let ((type-check (policy (lexenv-policy *lexenv*) (> type-check 1))))
+  (let ((type-check (policy (lexenv-policy *lexenv*) (> type-check 1)))
+        (*transforming* (1+ *transforming*)))
     (ir1-convert
      start next result
      (with-unique-names (bind unbind)
        (once-only ((n-save-bs '(%primitive current-binding-pointer)))
-        `(unwind-protect
-             (labels ((,unbind (vars)
-                        (declare (optimize (speed 2) (debug 0)))
-                        (let ((unbound-marker (%primitive make-unbound-marker)))
-                          (dolist (var vars)
-                            ;; CLHS says "bound and then made to have no value" -- user
-                            ;; should not be able to tell the difference between that and this.
-                            ;; MAKUNBOUND makes no use of the memoized fast-bindable bit.
-                            (about-to-modify-symbol-value var 'makunbound)
-                            (%primitive dynbind unbound-marker var))))
-                      (,bind (vars vals)
-                        (declare (optimize (speed 2) (debug 0)
-                                           (insert-debug-catch 0))
-                                 (list vars vals))
-                        (cond ((null vars))
-                              ((null vals) (,unbind vars))
-                              (t
-                               (let ((val (car vals))
-                                     (var (car vars)))
-                                 ,(if type-check
-                                      `(sb-impl::assert-dynbindable-safe var val)
-                                      `(unless (test-header-data-bit
-                                                var sb-vm::+symbol-fast-bindable+)
-                                         (sb-impl::assert-dynbindable-unsafe var)))
-                                 (%primitive dynbind val var))
-                               (,bind (cdr vars) (cdr vals))))))
-               (,bind ,vars ,vals)
-               nil
-               ,@body)
-          ;; Technically ANSI CL doesn't allow declarations at the
-          ;; start of the cleanup form. SBCL happens to allow for
-          ;; them, due to the way the UNWIND-PROTECT ir1 translation
-          ;; is implemented; the cleanup forms are directly spliced
-          ;; into an FLET definition body. And a declaration here
-          ;; actually has exactly the right scope for what we need
-          ;; (ensure that debug instrumentation is not emitted for the
-          ;; cleanup function). -- JES, 2007-06-16
-          (declare (optimize (insert-debug-catch 0)))
-          (%primitive unbind-to-here ,n-save-bs)))))))
+         `(unwind-protect
+               (labels ((,unbind (vars)
+                          (declare (optimize (speed 2) (debug 0)))
+                          (let ((unbound-marker (%primitive make-unbound-marker)))
+                            (dolist (var vars)
+                              ;; CLHS says "bound and then made to have no value" -- user
+                              ;; should not be able to tell the difference between that and this.
+                              ;; MAKUNBOUND makes no use of the memoized fast-bindable bit.
+                              (about-to-modify-symbol-value var 'makunbound)
+                              (%primitive dynbind unbound-marker var))))
+                        (,bind (vars vals)
+                          (declare (optimize (speed 2) (debug 0)
+                                             (insert-debug-catch 0))
+                                   (list vars vals))
+                          (cond ((null vars))
+                                ((null vals) (,unbind vars))
+                                (t
+                                 (let ((val (car vals))
+                                       (var (car vars)))
+                                   ,(if type-check
+                                        `(sb-impl::assert-dynbindable-safe var val)
+                                        `(unless (test-header-data-bit
+                                                  (the symbol var) sb-vm::+symbol-fast-bindable+)
+                                           (sb-impl::assert-dynbindable-unsafe var)))
+                                   (%primitive dynbind val var))
+                                 (,bind (cdr vars) (cdr vals))))))
+                 (,bind ,vars ,vals)
+                 nil
+                 ,@body)
+            ;; Technically ANSI CL doesn't allow declarations at the
+            ;; start of the cleanup form. SBCL happens to allow for
+            ;; them, due to the way the UNWIND-PROTECT ir1 translation
+            ;; is implemented; the cleanup forms are directly spliced
+            ;; into an FLET definition body. And a declaration here
+            ;; actually has exactly the right scope for what we need
+            ;; (ensure that debug instrumentation is not emitted for the
+            ;; cleanup function). -- JES, 2007-06-16
+            (declare (optimize (insert-debug-catch 0)))
+            (%primitive unbind-to-here ,n-save-bs)))))))
 
 ;;;; non-local exit
 
@@ -2093,13 +2267,6 @@
          (block-tn (ir2-nlx-info-block-tn 2info))
          (res (make-stack-pointer-tn))
          (target-label (ir2-nlx-info-target 2info)))
-    #-unbind-in-unwind
-    (vop current-binding-pointer node block
-         (car (ir2-nlx-info-dynamic-state 2info)))
-    #-unbind-in-unwind
-    (vop* save-dynamic-state node block
-          (nil)
-          ((reference-tn-list (cdr (ir2-nlx-info-dynamic-state 2info)) t)))
     (unless (eq kind :unwind-protect)
       (vop current-stack-pointer node block (ir2-nlx-info-save-sp 2info)))
 
@@ -2169,12 +2336,19 @@
              (start-loc (make-nlx-entry-arg-start-location))
              (count-loc (make-arg-count-location))
              (2lvar (and lvar (lvar-info lvar))))
-         (if (and 2lvar (eq (ir2-lvar-kind 2lvar) :unknown))
-             (vop* nlx-entry-multiple node block
-                   (top-loc start-loc count-loc nil)
-                   ((reference-tn-list (ir2-lvar-locs 2lvar) t))
-                   target)
-             (let ((locs (standard-result-tns lvar)))
+         (cond #+(and x86-64 tls-based-mv-return)
+               ((and 2lvar (eq (ir2-lvar-kind 2lvar) :pass-through))
+                (vop* sb-vm::nlx-entry-pass-through node block
+                      (start-loc count-loc nil)
+                      (nil)
+                      target))
+               ((and 2lvar (eq (ir2-lvar-kind 2lvar) :unknown))
+                (vop* nlx-entry-multiple node block
+                      (top-loc start-loc count-loc nil)
+                      ((reference-tn-list (ir2-lvar-locs 2lvar) t))
+                      target))
+               (t
+                (let ((locs (standard-result-tns lvar)))
                (if (and (= (length locs) 1)
                         (memq kind '(:block :tagbody))
                         lvar
@@ -2188,18 +2362,7 @@
                          ((reference-tn-list locs t))
                          target
                          (length locs)))
-               (move-lvar-result node block locs lvar)))))
-      #-no-continue-unwind
-      ((:unwind-protect)
-       (let ((start-loc (make-nlx-entry-arg-start-location))
-             (count-loc (make-arg-count-location))
-             (block-loc (standard-arg-location 0)))
-         (vop uwp-entry node block target block-loc start-loc count-loc)
-         (move-lvar-result
-          node block
-          (list block-loc start-loc count-loc)
-          lvar)))
-      #+no-continue-unwind
+               (move-lvar-result node block locs lvar))))))
       ((:unwind-protect)
        (if lvar
            (vop sb-vm::uwp-entry-block node block target
@@ -2209,18 +2372,7 @@
     #+sb-dyncount
     (when *collect-dynamic-statistics*
       (vop count-me node block *dynamic-counts-tn*
-           (block-number (ir2-block-block block))))
-    ;; Make sure this is done before NSP is reset, as that may leave
-    ;; *free-interrupt-context-index* unprotected below the stack
-    ;; pointer.
-    #-unbind-in-unwind
-    (vop unbind-to-here node block
-         (car (ir2-nlx-info-dynamic-state 2info)))
-
-    #-unbind-in-unwind
-    (vop* restore-dynamic-state node block
-          ((reference-tn-list (cdr (ir2-nlx-info-dynamic-state 2info)) nil))
-          (nil))))
+           (block-number (ir2-block-block block))))))
 
 (defoptimizer (%unwind-protect-breakup ir2-convert) ((info-lvar) node block)
   (vop %unwind-protect-breakup node block (ir2-nlx-info-block-tn (nlx-info-info (lvar-value info-lvar)))))
@@ -2242,7 +2394,7 @@
                                             args)
                                     nil))
            (lvar (node-lvar node))
-           (res (lvar-result-tns lvar (list (specifier-type 'list)))))
+           (res (lvar-result-tns lvar (load-time-value (list (specifier-type 'list))))))
       ;;; This COND-like expression is unfortunate, but the VOP* macro chokes if the name
       ;;; doesn't exist. This was the best workaround I found, short of using #+.
       (or (when-vop-existsp (:named cons)
@@ -2262,52 +2414,10 @@
       (move-lvar-result node block res lvar))))
 (setf (fun-info-ir2-convert (fun-info-or-lose 'list*)) #'list-ir2-convert-optimizer)
 
-
-(defoptimizer (mask-signed-field ir2-convert) ((width x) node block)
-  (block nil
-    (when (constant-lvar-p width)
-      (case (lvar-value width)
-        (#.sb-vm:n-fixnum-bits
-         (when (or (csubtypep (lvar-type x)
-                              (specifier-type 'word))
-                   (csubtypep (lvar-type x)
-                              (specifier-type 'sb-vm:signed-word)))
-           (let* ((lvar (node-lvar node))
-                  (temp (make-normal-tn
-                         (if (csubtypep (lvar-type x)
-                                        (specifier-type 'word))
-                             (primitive-type-of most-positive-word)
-                             (primitive-type-of
-                              (- (ash most-positive-word -1))))))
-                  (results (lvar-result-tns
-                            lvar
-                            (list (specifier-type 'fixnum)))))
-             (emit-move node block (lvar-tn node block x) temp)
-             (vop sb-vm::move-from-word/fixnum node block
-                  temp (first results))
-             (move-lvar-result node block results lvar)
-             (return))))
-        (#.sb-vm:n-word-bits
-         (when (csubtypep (lvar-type x) (specifier-type 'word))
-           (let* ((lvar (node-lvar node))
-                  (temp (make-normal-tn
-                         (primitive-type-of most-positive-word)))
-                  (results (lvar-result-tns
-                            lvar
-                            (list (specifier-type 'sb-vm:signed-word)))))
-             (emit-move node block (lvar-tn node block x) temp)
-             (vop sb-vm::word-move node block
-                  temp (first results))
-             (move-lvar-result node block results lvar)
-             (return))))))
-    (if (template-p (basic-combination-info node))
-        (ir2-convert-template node block)
-        (ir2-convert-full-call node block))))
-
 ;;; An identity to avoid complaints about constant modification
 (defoptimizer (ltv-wrapper ir2-convert) ((x) node block)
   (let* ((lvar (node-lvar node))
-         (results (lvar-result-tns lvar (list *universal-type*))))
+         (results (lvar-result-tns lvar (load-time-value (list *universal-type*)))))
     (emit-move node block (lvar-tn node block x) (first results))
     (move-lvar-result node block results lvar)))
 
@@ -2349,6 +2459,13 @@
 (defoptimizer (restart-point ir2-convert) ((location) node block)
   (setf (restart-location-label (lvar-value location))
         (block-label (ir2-block-block block))))
+
+(defoptimizer (jump-target ir2-convert) ((tag) node)
+  (let ((ctran (second (or (lexenv-find (lvar-value tag) tags :test #'eql
+                                                              :lexenv (node-lexenv node))
+                           (compiler-error "attempt to GO to nonexistent tag: ~S"
+                                           tag)))))
+    (replace-combination-with-constant  (ctran-block ctran) node)))
 
 ;;; Convert the code in a component into VOPs.
 (defun ir2-convert (component)
@@ -2507,6 +2624,8 @@
         (jump-table
          (when (lvar-info (jump-table-index node))
            (ir2-convert-jump-table node 2block)))
+        (vop-jumper
+         (vop branch node 2block (block-label (vop-jumper-default node))))
         (bind
          (let ((fun (bind-lambda node)))
            (when (eq (lambda-home fun) fun)

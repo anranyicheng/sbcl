@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -42,6 +42,7 @@
   (def-stub sb-c::make-form-tracking-stream-observer)
   (def-stub form-tracking-stream-form-start-char-pos)
   (def-stub form-tracking-stream-form-start-byte-pos)
+  (def-stub sb-impl::form-tracking-stream-current-char-pos)
   (def-stub line/col-from-charpos)
   (def-stub (setf form-tracking-stream-form-start-char-pos))
   (def-stub (setf form-tracking-stream-observer)))

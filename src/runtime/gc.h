@@ -6,7 +6,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -36,7 +36,7 @@ void gc_heap_exhausted_error_or_lose (sword_t available, sword_t requested) neve
 extern bool gc_active_p;
 extern int sb_sprof_enabled;
 
-extern os_vm_size_t bytes_consed_between_gcs;
+extern size_t bytes_consed_between_gcs;
 
 // flags passed to verify_heap().
 // The low 4 bits supply the generation number and 'raise' flag
@@ -181,5 +181,13 @@ extern lispobj remset_transfer_list;
 void remember_all_permgen();
 extern int permgen_remset_count;
 extern lispobj permgen_remset[];
+
+extern void bindingstack_vals_visit(lispobj*, lispobj*, void(*)(lispobj));
+extern void bindingstack_syms_fix(void);
+extern void save_gc_crashdump(char *, lispobj*, bool);
+extern void gc_scavenge_arenas(void (*)(lispobj*, lispobj*));
+
+extern size_t bytes_allocated;
+extern size_t auto_gc_trigger;
 
 #endif /* _GC_H_ */

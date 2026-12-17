@@ -3,13 +3,18 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
 ;;;; files for more information.
 
 (in-package "SB-ALIEN")
+
+(declaim (sb-ext:deprecated
+          :early ("SBCL" "0.8.13")
+          (function load-foreign :replacement load-shared-object)
+          (function load-1-foreign :replacement load-shared-object)))
 
 ;;; Used to serialize modifications to *shared-objects*.
 (define-load-time-global *shared-objects-lock*
@@ -32,18 +37,19 @@
   "Load a shared library / dynamic shared object file / similar foreign
 container specified by designated PATHNAME, such as a .so on an ELF platform.
 
-Locating the shared object follows standard rules of the platform, consult the
-manual page for dlopen(3) for details. Typically paths specified by
-environment variables such as LD_LIBRARY_PATH are searched if the PATHNAME has
-no directory, but on some systems (eg. Mac OS X) search may happen even if
-PATHNAME is absolute. (On Windows LoadLibrary is used instead of dlopen(3).)
+Locating the shared object follows standard rules of the platform,
+consult the manual page for `dlopen(3)` for details. Typically paths
+specified by environment variables such as `\\\\LD_LIBRARY_PATH` are
+searched if the PATHNAME has no directory, but on some systems (e.g.
+Mac OS X) search may happen even if PATHNAME is absolute. (On Windows
+LoadLibrary is used instead of `dlopen(3)`.)
 
 On non-Windows platforms calling LOAD-SHARED-OBJECT again with a PATHNAME
 EQUAL to the designated pathname of a previous call will replace the old
 definitions; if a symbol was previously referenced through the object and
 is not present in the reloaded version an error will be signalled. Reloading
-may not work as expected if user or library-code has called dlopen(3) on the
-same shared object or running on a system where dlclose(3) is a noop.
+may not work as expected if user or library-code has called `dlopen(3)` on the
+same shared object or running on a system where `dlclose(3)` is a noop.
 
 LOAD-SHARED-OBJECT interacts with SB-EXT:SAVE-LISP-AND-DIE:
 
@@ -92,7 +98,7 @@ will be signalled when the core is saved -- this is orthogonal from DONT-SAVE."
     pathname))
 
 (defun unload-shared-object (pathname)
-  "Unloads the shared object loaded earlier using the designated PATHNAME with
+  "Unload the shared object loaded earlier using the designated PATHNAME with
 LOAD-SHARED-OBJECT, to the degree supported on the platform.
 
 Experimental."
@@ -105,7 +111,7 @@ Experimental."
           (dlclose-or-lose old)
           (setf *shared-objects* (remove old *shared-objects*))
           (update-alien-linkage-table t)
-          ;; Return T for unloaded, vs whatever update-linkage-info returns
+          ;; Return T for unloaded, vs whatever UPDATE-ALIEN-LINKAGE-TABLE returns
           t)))))
 
 (defun try-reopen-shared-object (obj)

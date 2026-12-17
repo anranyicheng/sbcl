@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -87,11 +87,13 @@
                              (mapcar 'alien-type-word-aligned-bits
                                      argument-types))
                       8)
-                     0))))
+                     0)))
+              ;; Assembler-wrapper is static, so sap-taking is safe.
+              ;; Skip 8 bytes for KCFI type ID on 2 supported architectures.
+              (sap (sap+ (vector-sap assembler-wrapper)
+                         (or #+(or arm64 x86-64) 8 0))))
          (vector-push-extend function *alien-callback-functions*)
-         ;; Assembler-wrapper is static, so sap-taking is safe.
-         (let ((alien (%sap-alien (adjustable-sap (vector-sap assembler-wrapper))
-                                  alien-fun-type)))
+         (let ((alien (%sap-alien (adjustable-sap sap) alien-fun-type)))
            (vector-push-extend alien *alien-callbacks*)
            alien))))))
 
@@ -120,7 +122,7 @@
            return))
 
 (defun alien-callback-p (alien)
-  "Returns true if the alien is associated with a Lisp-side callback."
+  "Return true if the alien is associated with a Lisp-side callback."
   (alien-callback-index alien))
 
 ;;; Invalidate the alien function ALIEN allocated by Lisp and allow
@@ -250,7 +252,7 @@
     (let ((existing (alien-callable-function name)))
       (if existing
           (let ((old-type (alien-value-type existing)))
-            ;; TODO: Use a weaker predicate like the CMU CL
+            ;; TODO: Use a weaker predicate like the CMUCL
             ;; COMPATIBLE-FUNCTION-TYPES-P.
             (cond ((alien-type-= old-type alien-fun-type)
                    (let ((index (alien-callback-index existing)))
@@ -274,15 +276,15 @@ Create new alien callable (old alien callable gets freed)."))
 (defmacro define-alien-callable (name result-type typed-lambda-list
                                  &body body
                                  &environment env)
-  "(define-alien-callable NAME RESULT-TYPE {(ARG-NAME ARG-TYPE)}*
-     {doc-string} {decls}* {FORM}*)
-
-Define an alien function which can be called by alien code. The alien
-function returned by (alien-callable-function NAME) expects alien
-arguments of the specified ARG-TYPEs and returns an alien of type
+  "Define an alien function which can be called by alien code. The alien
+function returned by (ALIEN-CALLABLE-FUNCTION NAME) expects alien
+arguments of the specified `ARG-TYPE`s and returns an alien of type
 RESULT-TYPE.
 
-If (alien-callable-function NAME) already exists, its value is not
+TYPED-LAMBDA-LIST is a list of `(ARG-NAME ARG-TYPE)` elements, and
+BODY is `{DOC-STRING} {DECL}* {FORM}*`.
+
+If (ALIEN-CALLABLE-FUNCTION NAME) already exists, its value is not
 changed (though it is arranged that an updated version of the Lisp
 callable function will be called, provided that the new type and the
 existing type are compatible). This feature allows for incremental
@@ -301,11 +303,12 @@ redefinition of callable functions."
 (defmacro with-alien-callable (definitions
                                &body body
                                &environment env)
-    "Establish some local alien functions. Each DEFINITION is of the form:
-     NAME RESULT-TYPE {(ARG-NAME ARG-TYPE)}*
-       {doc-string} {decls}* {FORM}*
+  "Establish some local alien functions.
+  Each element of DEFINITIONS is of the form:
 
-     The resulting alien callable value has dynamic extent."
+      NAME RESULT-TYPE {(ARG-NAME ARG-TYPE)}* {DOC-STRING} {DECL}* {FORM}*
+
+  The resulting alien callable value has dynamic extent."
   (collect ((bindings)
             (declarations)
             (cleanup))
@@ -353,15 +356,97 @@ function value."
                         (make-alien-pointer-type))
           (cast (alien-callable-function lisp-name) (* t)))))
 
+#+(and linux (or arm64 x86-64))
+(progn
+;;; Support for a cutting-edge design for lisp callbacks that can be invoked from
+;;; KCFI-hardened (kernel control-flow-integrity) foreign code. Since calculation of
+;;; a type ID is known only to the C compiler, the best we can do is to copy
+;;; the ID of a compatible C function. (An ID is a 32-bit int produced by taking the
+;;; lower half of xxHash64 from a C++ mangled typename.)
+
+;;; This variable holds an alist of (CALLABLE-NAME . ALIEN-INDEX) where the car is the symbol
+;;; naming the alien-callable object to modify, and the cdr is the alien linkage index
+;;; of the alien function whose ID to take.
+(defglobal *kcfi-type-ids-to-copy* nil)
+
+;;; Return the actual address of alien function at INDEX, unless it is UNDEFINED-ALIEN-TRAMP
+;;; in which case return NIL.
+(defun alien-function-definedp (index)
+  ;; Passing T for DATAP - despite being a function, not data - gets the address of the
+  ;; word holding the jump target. Passing NIL would get the address that Lisp should jump
+  ;; to into the table itself, which we don't want.
+  (let* ((linkage-addr (sb-vm::alien-linkage-index-to-addr index t))
+         (jump-target (sap-ref-word (int-sap linkage-addr) 0)))
+    (unless (= (sb-fasl:get-asm-routine 'sb-vm::undefined-alien-tramp) jump-target)
+      jump-target)))
+
+;;; Copy a KCFI type ID from a compatible C function into an alien-callable. In foreign code
+;;; compiled with -fsanitize=kcfi it is otherwise illegal to call through a function pointer
+;;; into Lisp. Mismatch of the type ID raises SIGILL.
+(defun copy-kcfi-type-id (callable-name alien-index)
+  (binding* ((my-sap (alien-sap (alien-callable-function callable-name)))
+             (definedp (alien-function-definedp alien-index) :exit-if-null))
+    ;; both #+arm64 and #+x86-64 place the ID at -4 from the entry address
+    (setf (sap-ref-32 my-sap -4) (sap-ref-32 (int-sap definedp) -4))))
+
+(fmakunbound 'reinstall-kcfi-type-ids)
+(defun reinstall-kcfi-type-ids ()
+  (dolist (pair *kcfi-type-ids-to-copy*)
+    (copy-kcfi-type-id (car pair) (cdr pair)))))
+
+;;; The way you use this is:
+;;;   (ENSURE-KCFI-CALLABLE 'my-alien-callable "my_c_dummy")
+;;; and in C++:
+;;;   extern "C" { return_type my_c_dummy(arg_type) {return something;} }
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (export 'sb-alien-internals::ensure-kcfi-callable 'sb-alien-internals))
+(defun ensure-kcfi-callable (callable-name copy-id-from)
+  (declare (ignorable callable-name copy-id-from))
+  ;; On arm64 mac this would fail because it tries to write into static code space.
+  #+(and linux (or arm64 x86-64))
+  (let ((alien-index (sb-impl::ensure-alien-linkage-index copy-id-from nil)))
+    (copy-kcfi-type-id callable-name alien-index)
+    ;; if the CALLABLE-NAME was valid, then preserve the association
+    (with-system-mutex ((hash-table-lock (car sb-sys:*linkage-info*)))
+      (acond ((assoc callable-name *kcfi-type-ids-to-copy*)
+              (rplacd it alien-index))
+             (t
+              (push (cons callable-name alien-index) *kcfi-type-ids-to-copy*))))))
+
+;;; Changing the entry point of an alien linkage table entry allows testing without
+;;; the foreign library, or mocking of foreign routines. This is more powerful than
+;;; encapsulatig a function defined via DEFINE-ALIEN-ROUTINE because it catches uses
+;;; from bare (ALIEN-FUNCALL (EXTERN-ALIEN "f" ...)) and WITH-ALIEN.
+;;; Note also that a nonexistent foreign function can be "overridden".
+#+(or arm64 x86-64)
+(progn
+;; Not officially part of SB-ALIEN: interface, but need to protect from tree-shaker.
+(export 'sb-alien-internals::override-alien-linkage-entrypoint 'sb-alien-internals)
+(defun sb-alien-internals::override-alien-linkage-entrypoint (c-name new-value)
+  (let* ((linkage-index (sb-impl::ensure-alien-linkage-index c-name nil))
+         (new-jump-address
+          (etypecase new-value
+            (string (int-sap (find-foreign-symbol-address new-value)))
+            (symbol (alien-sap (gethash new-value sb-alien::*alien-callables*)))
+            (integer (int-sap new-value))))
+         (address-of-jump-address
+          ;; Access the linkage index as if data, even though it's a function- this computes
+          ;; the address of the word in the linkage space which needs to get overwritten.
+          ;; Computing as a function would get the immutable address within the space.
+          (int-sap (sb-vm::alien-linkage-index-to-addr linkage-index t))) ; datap = T
+         (original-jump-address (sap-ref-word address-of-jump-address 0)))
+    (setf (sap-ref-sap address-of-jump-address 0) new-jump-address)
+    (cons address-of-jump-address original-jump-address))))
+
 (in-package "SB-THREAD")
 #+sb-thread
-(defun enter-foreign-callback (index return arguments)
+(defun enter-foreign-callback (index arguments return)
   (declare (inline !make-foreign-thread make-mutex))
   (dx-let ((startup-info (vector nil ; trampoline is not applicable
                                  nil ; cell in *STARTING-THREADS* is not applicable
                                  nil ; *SESSION* is not applicable
                                  #'sb-alien::enter-alien-callback
-                                 (list index return arguments)
+                                 (list index arguments return)
                                  nil nil))) ; sigmask + fpu state bits
     ;; Must not try to update consing histogram since *CURRENT-THREAD* is unbound
     (declare (optimize (sb-c::instrument-consing 0)))

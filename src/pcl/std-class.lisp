@@ -83,7 +83,7 @@
                               (writer '(setf slot-value-using-class))
                               (boundp 'slot-boundp-using-class)
                               (makunbound 'slot-makunbound-using-class)))
-             (gf (gdefinition gf-name)))
+             (gf (fdefinition gf-name)))
         ;; KLUDGE: this logic is cut'n'pasted from
         ;; GET-ACCESSOR-METHOD-FUNCTION, which (for STD-CLASSes) is
         ;; only called later, because it does things that can't be
@@ -109,7 +109,7 @@
                       (writer '(setf slot-value-using-class))
                       (boundp 'slot-boundp-using-class)
                       (makunbound 'slot-makunbound-using-class)))
-           (gf (gdefinition gf-name)))
+           (gf (fdefinition gf-name)))
       (compute-slot-accessor-info slotd type gf))))
 
 ;;; CMUCL (Gerd PCL 2003-04-25) comment:
@@ -148,19 +148,12 @@
   (unless (class-finalized-p class)
     (error "~@<~S is not finalized.~:@>" class)))
 
-;;; KLUDGE: For some reason factoring the common body into a function
-;;; breaks PCL bootstrapping, so just generate it with a macrolet for
-;;; all.
-(macrolet ((def (class)
-             `(defmethod class-prototype ((class ,class))
-                (declare (notinline allocate-instance))
-                (with-slots (prototype) class
-                  (or prototype
-                      (setf prototype (sb-vm:without-arena "class-prototype"
-                                        (allocate-instance class))))))))
-  (def std-class)
-  (def condition-class)
-  (def structure-class))
+(defmethod class-prototype ((class slot-class))
+  (declare (notinline allocate-instance))
+  (with-slots (prototype) class
+    (or prototype
+        (setf prototype (sb-vm:without-arena "class-prototype"
+                          (allocate-instance class))))))
 
 (defmethod class-direct-default-initargs ((class slot-class))
   (plist-value class 'direct-default-initargs))
@@ -394,7 +387,7 @@
             'safe-p safe-p
             other))))
 
-(setf (gdefinition 'load-defclass) #'real-load-defclass)
+(setf (fdefinition 'load-defclass) #'real-load-defclass)
 
 (defun ensure-class (name &rest args)
   (with-world-lock ()
@@ -636,30 +629,35 @@
            (add-source-location
             (sb-kernel::install-condition-slot-writer writer name slot-name))))))))
 
-(defmethod shared-initialize :after ((class condition-class) slot-names
-                                     &key direct-slots direct-superclasses)
+(defmethod shared-initialize :after
+    ((class condition-class) slot-names &key
+     (direct-slots nil direct-slots-p)
+     (direct-superclasses (class-direct-superclasses class)))
   (declare (ignore slot-names))
-  (let ((classoid (find-classoid (slot-value class 'name))))
-    (with-slots (wrapper
-                 %class-precedence-list cpl-available-p finalized-p
-                 prototype (direct-supers direct-superclasses)
-                 plist)
-        class
-      (setf (slot-value class 'direct-slots)
-            (mapcar (lambda (pl) (make-direct-slotd class pl))
-                    direct-slots)
-            finalized-p t
-            (classoid-pcl-class classoid) class
-            direct-supers direct-superclasses
-            wrapper (classoid-layout classoid)
-            %class-precedence-list (compute-class-precedence-list class)
-            cpl-available-p t
-            (getf plist 'direct-default-initargs)
-            (sb-kernel::condition-classoid-direct-default-initargs classoid))
-      (add-direct-subclasses class direct-superclasses)
-      (let ((slots (compute-slots class)))
-        (setf (slot-value class 'slots) slots)
-        (setf (layout-slot-table wrapper) (make-slot-table class slots)))))
+  (when direct-slots-p
+    (setf (slot-value class 'direct-slots)
+          (mapcar (lambda (pl) (make-direct-slotd class pl))
+                  direct-slots)))
+  (setf (plist-value class 'direct-default-initargs)
+        (sb-kernel::condition-classoid-direct-default-initargs
+         (find-classoid (slot-value class 'name))))
+  (setf (slot-value class 'direct-superclasses) direct-superclasses)
+  (add-direct-subclasses class direct-superclasses)
+  (labels ((inherit (class)
+             (let ((classoid (find-classoid (slot-value class 'name))))
+               (with-slots (wrapper %class-precedence-list cpl-available-p finalized-p)
+                   class
+                 (setf finalized-p t
+                       (classoid-pcl-class classoid) class
+                       wrapper (classoid-layout classoid)
+                       %class-precedence-list (compute-class-precedence-list class)
+                       cpl-available-p t
+                       (plist-value class 'default-initargs) (compute-default-initargs class))
+                 (let ((slots (compute-slots class)))
+                   (setf (slot-value class 'slots) slots)
+                   (setf (layout-slot-table wrapper) (make-slot-table class slots)))))
+             (mapc #'inherit (class-direct-subclasses class))))
+    (inherit class))
   ;; Comment from Gerd's PCL, 2003-05-15:
   ;;
   ;; We don't ADD-SLOT-ACCESSORS here because we don't want to
@@ -854,9 +852,9 @@
               (make-structure-class-defstruct-form name direct-slots include)
             (unless (structure-type-p name) (eval defstruct-form))
             (mapc (lambda (dslotd reader-name writer-name)
-                    (let* ((reader (gdefinition reader-name))
+                    (let* ((reader (fdefinition reader-name))
                            (writer (when (fboundp writer-name)
-                                     (gdefinition writer-name))))
+                                     (fdefinition writer-name))))
                       (setf (slot-value dslotd 'internal-reader-function)
                             reader)
                       (setf (slot-value dslotd 'internal-writer-function)
@@ -1033,9 +1031,9 @@
                                      :key #'slot-definition-allocation)
                        (return nil)))))
 
-         ;; comment from the old CMU CL sources:
+         ;; comment from the old CMUCL sources:
          ;;   Need to have the cpl setup before %update-lisp-class-layout
-         ;;   is called on CMU CL.
+         ;;   is called on CMUCL.
          (setf (slot-value class '%class-precedence-list) cpl
                (slot-value class 'cpl-available-p) t)
          (%force-cache-flushes class)))

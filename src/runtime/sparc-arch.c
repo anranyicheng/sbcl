@@ -2,7 +2,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -14,7 +14,6 @@
 #include "runtime.h"
 #include "arch.h"
 #include "globals.h"
-#include "validate.h"
 #include "os.h"
 #include "lispregs.h"
 #include <signal.h>
@@ -159,14 +158,6 @@ arch_handle_after_breakpoint(os_context_t *context)
     os_flush_icache((os_vm_address_t)OS_CONTEXT_PC(context), sizeof(unsigned int));
 }
 
-void
-arch_handle_single_step_trap(os_context_t *context, int trap)
-{
-    unsigned int code = *(uint32_t *)OS_CONTEXT_PC(context);
-    int register_offset = code >> 8 & 0x1f;
-    handle_single_step_trap(context, trap, register_offset);
-    arch_skip_instruction(context);
-}
 
 static void handle_allocation_trap(os_context_t *context, unsigned int *pc)
 {

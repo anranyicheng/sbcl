@@ -50,6 +50,8 @@
                   (error "~@<Invalid evaluator mode: ~A. Must be one ~
                            of interpret, compile.~@:>"
                          mode)))))
+            ((string= arg "--interpret")
+             (setf *test-evaluator-mode* :interpret))
             ((or (string= arg "--break-on-failure")
                  (string= arg "-b"))
              (setf *break-on-error* t)
@@ -144,7 +146,7 @@
                        (:skipped-broken " Skipped (broken):")
                        (:skipped-disabled " Skipped (irrelevant):")
                        (:skipped-unimplemented " Skipped (unimplemented):")))
-                    (format t " ~a / ~a~%"
+                    (format t " ~a / ~s~%"
                             (enough-namestring (second fail))
                             (third fail)))))
            (when (> skipcount 0)
@@ -279,7 +281,6 @@
       sb-impl::*package-names-cookie*
       sb-impl::*available-buffers*
       sb-impl::*available-char-buffers*
-      sb-impl::*available-ub8-buffers*
       sb-impl::*token-buf-pool*
       sb-impl::*user-hash-table-tests*
       sb-impl::*pn-dir-table*
@@ -313,8 +314,8 @@
       sb-di::*compiled-debug-funs*
       #+win32 sb-impl::*waitable-timer-handle*
       #+win32 sb-impl::*timer-thread*
-      sb-unicode::*name->char-buffers*
-      sb-impl::*finalizer-thread*)))
+      sb-impl::*finalizer-thread*
+      sb-impl::*read-line-buffers*)))
 
 (defun collect-symbol-values ()
   (let (result)

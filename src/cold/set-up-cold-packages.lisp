@@ -1,7 +1,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -263,6 +263,8 @@
     "UPGRADED-COMPLEX-PART-TYPE"
     "WITH-COMPILATION-UNIT"
 
+    ;; Remove VALUES declarations
+    "DEFUN"
     ;; Add eval-when to it
     "DEFCONSTANT"))
 
@@ -362,20 +364,43 @@
 (defun check-no-new-cl-symbols ()
   (assert (equal *package-symbol-counts* (compute-cl-package-symbol-counts))))
 
-(export '*undefined-fun-allowlist*)
+(export '(*undefined-fun-allowlist* *package-docstrings*))
 (defvar *undefined-fun-allowlist* (make-hash-table :test 'equal))
+(defvar *package-docstrings* (make-hash-table :test 'equal))
 
 (hide-host-packages)
 (let ((*readtable* (copy-readtable *xc-readtable*))
-      (fun (get-macro-character #\" *xc-readtable*)))
+      (fun (get-macro-character #\" *xc-readtable*))
+      (*package* *package*))
   ;; Sleazy way to substitute "XC-STRICT-CL" for "CL".
   (set-macro-character #\" (lambda (stream char)
                              (let ((string (funcall fun stream char)))
                                (if (string= string "CL")
                                    "XC-STRICT-CL"
                                    string))))
-  (load (find-bootstrap-file "^exports.lisp")))
+  (with-open-file (stream (find-bootstrap-file "^exports.lisp"))
+    (loop for form = (read stream nil stream)
+          until (eq form stream)
+          do (when (and (consp form) (eq (car form) 'defpackage))
+               (let ((doc (second (assoc :documentation (cddr form)))))
+                 (when doc
+                   (setf (gethash (string (second form)) *package-docstrings*) doc))))
+             (eval form))))
 (unhide-host-format-funs)
+
+(setf (macro-function 'xc-strict-cl:defun)
+      (lambda (whole env)
+        (declare (ignore env))
+        (if (fboundp 'sb-impl::parse-body)
+            (destructuring-bind (name ll . rest) (cdr whole)
+              (multiple-value-bind (forms decls) (funcall (symbol-function 'sb-impl::parse-body) rest t)
+                (setq decls
+                      (mapcar (lambda (x)
+                                (assert (eq (car x) 'declare))
+                                (cons 'declare (remove 'values (cdr x) :key 'car)))
+                              decls))
+                `(cl:defun ,name ,ll ,@decls ,@forms)))
+            `(cl:defun ,@(cdr whole)))))
 
 (defun read-undefined-fun-allowlist ()
   (with-open-file (data (find-bootstrap-file "^undefined-fun-allowlist.lisp-expr"))

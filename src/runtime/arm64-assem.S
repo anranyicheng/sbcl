@@ -1,6 +1,6 @@
 #include "globals.h"
 #include "lispregs.h"
-#include "validate.h"
+#include "thread.h"
 #include "genesis/closure.h"
 #include "genesis/static-symbols.h"
 #ifdef LISP_FEATURE_SB_THREAD
@@ -52,6 +52,13 @@
 #endif
 
 
+#ifdef LISP_FEATURE_UDF_BREAKPOINTS
+/* .inst emits UDF #code without requiring binutils >= 2.35 */
+#define TRAP(code) .inst code
+#else
+#define TRAP(code) brk code
+#endif
+
 #ifdef LISP_FEATURE_SB_THREAD
 .macro ENTER_PA
         str reg_wNULL,[reg_THREAD,THREAD_PSEUDO_ATOMIC_BITS_OFFSET]
@@ -61,7 +68,7 @@
         str wzr,[reg_THREAD,THREAD_PSEUDO_ATOMIC_BITS_OFFSET]
         ldr reg_wTMP,[reg_THREAD,THREAD_PSEUDO_ATOMIC_BITS_OFFSET+4]
         cbz reg_wTMP,1f
-	brk trap_PendingInterrupt
+	TRAP(trap_PendingInterrupt)
 1:
 .endm
 #else
@@ -79,7 +86,7 @@
         STORE_STATIC_SYMBOL_VALUE(reg_NULL,PSEUDO_ATOMIC_ATOMIC) ;\
         LOAD_STATIC_SYMBOL_VALUE(reg_TMP,PSEUDO_ATOMIC_INTERRUPTED) ;\
         cbz reg_TMP, 1f     ; \
-	brk trap_PendingInterrupt         ; \
+	TRAP(trap_PendingInterrupt)       ; \
 1:
 #endif
 
@@ -269,8 +276,10 @@ Lno_args:
         ldr     reg_LR, [reg_LEXENV, #CLOSURE_FUN_OFFSET]
         blr     reg_LR
 
+#ifndef LISP_FEATURE_TLS_BASED_MV_RETURN
 	// Correct stack pointer for return processing.
         csel reg_CSP, reg_OCFP, reg_CSP, eq
+#endif
 
         // Return value
         mov     x0, reg_R0
@@ -433,7 +442,7 @@ Lmultiple_value_return:
         TYPE(fun_end_breakpoint_trap)
         /* The actual magic trap. */
 GNAME(fun_end_breakpoint_trap):
-        brk trap_FunEndBreakpoint
+        TRAP(trap_FunEndBreakpoint)
 
         /* Finally, the debugger needs to know where the end of the
         fun_end_breakpoint_guts are, so that it may calculate its size
@@ -445,7 +454,7 @@ GNAME(fun_end_breakpoint_end):
 	.global	GNAME(do_pending_interrupt)
 	TYPE(do_pending_interrupt)
 GNAME(do_pending_interrupt):
-        brk trap_PendingInterrupt
+        TRAP(trap_PendingInterrupt)
 	ret
 
 #ifdef __ELF__

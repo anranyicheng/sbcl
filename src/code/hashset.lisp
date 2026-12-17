@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -329,6 +329,7 @@
                                  (funcall (hashset-hash-function hashset) key)
                                  (aref old-hash-vector i))))))
       ;; Assign the new vectors
+      (sb-thread:barrier (:write))
       (setf (hashset-storage hashset) new-storage)
       (when (simple-vector-p old-cells)
         ;; Zap the old key vector
@@ -461,7 +462,9 @@
           (hashset-insert hashset (funcall copier key))
           (with-system-mutex ((hashset-mutex hashset))
             (or (hashset-find hashset key)
-                (hashset-insert hashset (funcall copier key)))))))
+                (hashset-insert hashset (sb-thread:barrier (:write)
+                                          ;; Should be fully allocated before inserting
+                                          (funcall copier key))))))))
 
 (defun map-hashset (function hashset)
   (declare (dynamic-extent function))

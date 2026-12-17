@@ -6,7 +6,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -49,6 +49,7 @@
 #include <sys/types.h>
 #ifndef LISP_FEATURE_WIN32
 #include <sys/wait.h>
+#include <unistd.h>
 #endif
 #include <errno.h>
 
@@ -59,7 +60,6 @@
 #include "interrupt.h"
 #include "globals.h"
 #include "lispregs.h"
-#include "validate.h"
 #include "interr.h"
 #include "gc.h"
 #include "genesis/sap.h"
@@ -150,6 +150,7 @@ lispobj lisp_sig_handlers[NSIG];
  *    }
  *  ./sigismembertest => 40 65 -1
  */
+#ifdef LISP_FEATURE_UNIX
 #ifdef SIGRTMAX
 #  define MAX_SIGNUM SIGRTMAX
 #else
@@ -189,9 +190,6 @@ static void sigmask_logandc(sigset_t *dest, const sigset_t *source)
 pthread_key_t ignore_stop_for_gc;
 #endif
 
-#ifdef LISP_FEATURE_WIN32
-#define resignal_to_lisp_thread(dummy1,dummy2) {}
-#else
 static void
 resignal_to_lisp_thread(int signal, os_context_t *context)
 {
@@ -223,6 +221,8 @@ resignal_to_lisp_thread(int signal, os_context_t *context)
     sigmask_logior(os_context_sigmask_addr(context), &sigset);
     kill(getpid(), signal);
 }
+#else // not LISP_FEATURE_UNIX
+#define resignal_to_lisp_thread(dummy1,dummy2) {}
 #endif
 
 #if INSTALL_SIG_MEMORY_FAULT_HANDLER && defined(THREAD_SANITIZER)
@@ -291,6 +291,7 @@ static void record_signal(int sig, void* context)
         errno = _saved_errno;                                   \
     }
 
+#ifdef LISP_FEATURE_UNIX
 static void run_deferred_handler(struct interrupt_data *data,
                                  os_context_t *context);
 
@@ -471,6 +472,7 @@ bool deferrables_blocked_p(sigset_t *sigset)
     lose("deferrable signals partially blocked: {%s}", buf);
 #endif
 }
+#endif
 
 void
 check_deferrables_unblocked_or_lose(sigset_t *sigset)
@@ -571,6 +573,7 @@ unblock_deferrable_signals(sigset_t *where)
 {
     if (interrupt_handler_pending_p())
         lose("unblock_deferrable_signals: losing proposition");
+#ifdef LISP_FEATURE_UNIX
 #if HAVE_GC_STW_SIGNAL
     // If 'where' is null, check_gc_signals_unblocked_or_lose() will
     // fetch the current signal mask (from the OS) and check that.
@@ -591,6 +594,12 @@ unblock_deferrable_signals(sigset_t *where)
         sigmask_logandc(where, sigset);
     else
         thread_sigmask(SIG_UNBLOCK, sigset, 0);
+#else
+    if (where)
+        *where = 0;
+    else
+        thread_sigmask(SIG_UNBLOCK, &deferrable_sigset, 0);
+#endif
 }
 
 #if HAVE_GC_STW_SIGNAL
@@ -1112,6 +1121,7 @@ interrupt_handle_pending(os_context_t *context)
 }
 
 
+#ifdef LISP_FEATURE_UNIX
 void
 interrupt_handle_now(int signal, siginfo_t *info, os_context_t *context)
 {
@@ -1185,7 +1195,6 @@ run_deferred_handler(struct interrupt_data *data, os_context_t *context)
     (*pending_handler)(data->pending_signal,&(data->pending_info), context);
 }
 
-#ifdef LISP_FEATURE_UNIX
 static void
 store_signal_data_for_later (struct interrupt_data *data, void *handler,
                              int signal,
@@ -1289,15 +1298,11 @@ maybe_now_maybe_later(int signal, siginfo_t *info, void *void_context)
         interrupt_handle_now(signal, info, context);
     RESTORE_ERRNO;
 }
-#endif
-
-
 
 void
 interrupt_handle_now_handler(int signal, siginfo_t *info, void *void_context)
 {
     SAVE_ERRNO(signal,context,void_context);
-#ifndef LISP_FEATURE_WIN32
     if ((signal == SIGILL) || (signal == SIGBUS)
 #if !(defined LISP_FEATURE_LINUX || defined LISP_FEATURE_ANDROID || defined LISP_FEATURE_HAIKU)
         || (signal == SIGEMT)
@@ -1309,10 +1314,10 @@ interrupt_handle_now_handler(int signal, siginfo_t *info, void *void_context)
         corruption_warning_and_maybe_lose("Signal %d received (PC: %p)", signal,
                                           os_context_pc(context));
     }
-#endif
     interrupt_handle_now(signal, info, context);
     RESTORE_ERRNO;
 }
+#endif
 
 /* manipulate the signal context and stack such that when the handler
  * returns, it will call function instead of whatever it was doing
@@ -1551,7 +1556,9 @@ void lower_thread_control_stack_guard_page(__attribute__((unused)) struct thread
     protect_control_stack_guard_page(0, th);
     protect_control_stack_return_guard_page(1, th);
     th->state_word.control_stack_guard_page_protected = 0;
-    fprintf(stderr, "INFO: Control stack guard page unprotected\n");
+    fprintf(stderr, "INFO: Control stack guard page unprotected");
+    print_pthread_self_name();
+    fprintf(stderr, "\n");
 #endif
 }
 
@@ -1562,7 +1569,9 @@ void reset_thread_control_stack_guard_page(__attribute__((unused)) struct thread
     protect_control_stack_guard_page(1, th);
     protect_control_stack_return_guard_page(0, th);
     th->state_word.control_stack_guard_page_protected = 1;
-    fprintf(stderr, "INFO: Control stack guard page reprotected\n");
+    fprintf(stderr, "INFO: Control stack guard page reprotected");
+    print_pthread_self_name();
+    fprintf(stderr, "\n");
 #endif
 }
 
@@ -1573,7 +1582,9 @@ void lower_thread_alien_stack_guard_page(struct thread *th)
     protect_alien_stack_return_guard_page(1, th);
 
     th->state_word.alien_stack_guard_page_protected = 0;
-    fprintf(stderr, "INFO: Alien stack guard page unprotected\n");
+    fprintf(stderr, "INFO: Alien stack guard page unprotected");
+    print_pthread_self_name();
+    fprintf(stderr, "\n");
 }
 
 void reset_thread_alien_stack_guard_page(struct thread *th)
@@ -1581,7 +1592,9 @@ void reset_thread_alien_stack_guard_page(struct thread *th)
     protect_alien_stack_guard_page(1, th);
     protect_alien_stack_return_guard_page(0, th);
     th->state_word.alien_stack_guard_page_protected = 1;
-    fprintf(stderr, "INFO: Alien stack guard page reprotected\n");
+    fprintf(stderr, "INFO: Alien stack guard page reprotected");
+    print_pthread_self_name();
+    fprintf(stderr, "\n");
 }
 
 void lower_thread_binding_stack_guard_page(struct thread *th)
@@ -1590,7 +1603,9 @@ void lower_thread_binding_stack_guard_page(struct thread *th)
     protect_binding_stack_return_guard_page(1, th);
 
     th->state_word.binding_stack_guard_page_protected = 0;
-    fprintf(stderr, "INFO: Binding stack guard page unprotected\n");
+    fprintf(stderr, "INFO: Binding stack guard page unprotected");
+    print_pthread_self_name();
+    fprintf(stderr, "\n");
 }
 
 void reset_thread_binding_stack_guard_page(struct thread *th)
@@ -1598,16 +1613,71 @@ void reset_thread_binding_stack_guard_page(struct thread *th)
     protect_binding_stack_guard_page(1, th);
     protect_binding_stack_return_guard_page(0, th);
     th->state_word.binding_stack_guard_page_protected = 1;
-    fprintf(stderr, "INFO: Binding stack guard page reprotected\n");
+    fprintf(stderr, "INFO: Binding stack guard page reprotected");
+    print_pthread_self_name();
+    fprintf(stderr, "\n");
+}
+
+#ifndef LISP_FEATURE_WIN32
+/* Settable by user: when non-null, unhandled memory faults (including stack
+ * overflow guard-page faults and SIGSEGV/SIGBUS in foreign threads when no
+ * prior handler was installed) are delegated to this handler instead of SBCL's
+ * recovery or lose(). */
+void (*sbcl_fallback_sigsegv_handler)(int, siginfo_t*, void*);
+#endif
+
+static int stack_guard_p(struct thread *th, os_vm_address_t addr)
+{
+    unsigned int guardsize = os_reported_page_size;
+#if !(defined LISP_FEATURE_WIN32 && defined LISP_FEATURE_C_STACK_IS_CONTROL_STACK)
+#ifdef LISP_FEATURE_STACK_GROWS_DOWNWARD_NOT_UPWARD
+    if (addr >= CONTROL_STACK_HARD_GUARD_PAGE(th) &&
+        addr < CONTROL_STACK_RETURN_GUARD_PAGE(th) + os_vm_page_size)
+        return 1;
+#else
+    if (addr >= CONTROL_STACK_RETURN_GUARD_PAGE(th) &&
+        addr < CONTROL_STACK_HARD_GUARD_PAGE(th) + guardsize)
+        return 1;
+#endif
+#endif
+    if (addr >= BINDING_STACK_RETURN_GUARD_PAGE(th) &&
+        addr < BINDING_STACK_HARD_GUARD_PAGE(th) + guardsize)
+        return 2;
+    if (addr >= ALIEN_STACK_HARD_GUARD_PAGE(th) &&
+        addr < ALIEN_STACK_RETURN_GUARD_PAGE(th) + guardsize)
+        return 3;
+    return 0;
 }
 
 bool handle_guard_page_triggered(os_context_t *context,os_vm_address_t addr)
 {
-    struct thread *th = get_sb_vm_thread();
+  if (addr >= undefined_alien_address &&
+      addr < undefined_alien_address + os_reported_page_size) {
+      arrange_return_to_lisp_function
+          (context, StaticSymbolFunction(UNDEFINED_ALIEN_VARIABLE_ERROR));
+      return 1;
+  }
 
+  struct thread *th = get_sb_vm_thread();
+  int stack = stack_guard_p(th, addr);
+  if (!stack) return 0;
+#ifndef LISP_FEATURE_WIN32
+  if (sbcl_fallback_sigsegv_handler) {
+      static const char *const msgs[] = {
+          "Lisp Control stack exhausted\n",
+          "Lisp Binding stack exhausted\n",
+          "Lisp Alien stack exhausted\n",
+      };
+      const char *msg = msgs[stack - 1];
+      ignore_value(write(2, msg, strlen(msg)));
+      return 0;
+  }
+#endif
+  switch (stack) {
 #if !(defined LISP_FEATURE_WIN32 && defined LISP_FEATURE_C_STACK_IS_CONTROL_STACK)
+  case 1: // Control stack
     if(addr >= CONTROL_STACK_HARD_GUARD_PAGE(th) &&
-       addr < CONTROL_STACK_HARD_GUARD_PAGE(th) + os_vm_page_size) {
+       addr < CONTROL_STACK_HARD_GUARD_PAGE(th) + os_reported_page_size) {
 #ifndef LISP_FEATURE_C_STACK_IS_CONTROL_STACK
         /* fake_foreign_function_call wants to write to the stack. */
         protect_control_stack_hard_guard_page(0, th);
@@ -1651,10 +1721,8 @@ bool handle_guard_page_triggered(os_context_t *context,os_vm_address_t addr)
 #endif
         arrange_return_to_lisp_function
             (context, StaticSymbolFunction(CONTROL_STACK_EXHAUSTED_ERROR));
-        return 1;
     }
-    else if(addr >= CONTROL_STACK_RETURN_GUARD_PAGE(th) &&
-            addr < CONTROL_STACK_RETURN_GUARD_PAGE(th) + os_vm_page_size) {
+    else {
         /* We're returning from the guard page: reprotect it, and
          * unprotect this one. This works even if we somehow missed
          * the return-guard-page, and hit it on our way to new
@@ -1662,17 +1730,15 @@ bool handle_guard_page_triggered(os_context_t *context,os_vm_address_t addr)
         if (th->state_word.control_stack_guard_page_protected)
             lose("control_stack_guard_page_protected not NIL");
         reset_thread_control_stack_guard_page(th);
-        return 1;
     }
-    else
+    break;
 #endif // !LISP_FEATURE_WIN32
-    if(addr >= BINDING_STACK_HARD_GUARD_PAGE(th) &&
-       addr < BINDING_STACK_HARD_GUARD_PAGE(th) + os_vm_page_size) {
+
+  case 2: // Binding stack
+    if (addr >= BINDING_STACK_HARD_GUARD_PAGE(th)) {
         lose("Binding stack exhausted");
     }
-    else if(addr >= BINDING_STACK_GUARD_PAGE(th) &&
-            addr < BINDING_STACK_GUARD_PAGE(th) + os_vm_page_size) {
-
+    else if (addr >= BINDING_STACK_GUARD_PAGE(th)) {
         lower_thread_binding_stack_guard_page(th);
 
         if (lose_on_corruption_p) {
@@ -1685,19 +1751,17 @@ bool handle_guard_page_triggered(os_context_t *context,os_vm_address_t addr)
         unblock_signals_in_context_and_maybe_warn(context);
         arrange_return_to_lisp_function
             (context, StaticSymbolFunction(BINDING_STACK_EXHAUSTED_ERROR));
-        return 1;
     }
-    else if(addr >= BINDING_STACK_RETURN_GUARD_PAGE(th) &&
-            addr < BINDING_STACK_RETURN_GUARD_PAGE(th) + os_vm_page_size) {
+    else {
         reset_thread_binding_stack_guard_page(th);
-        return 1;
     }
-    else if(addr >= ALIEN_STACK_HARD_GUARD_PAGE(th) &&
-            addr < ALIEN_STACK_HARD_GUARD_PAGE(th) + os_vm_page_size) {
+    break;
+
+  case 3: // Alien stack
+    if (addr < ALIEN_STACK_GUARD_PAGE(th)) {
         lose("Alien stack exhausted");
     }
-    else if(addr >= ALIEN_STACK_GUARD_PAGE(th) &&
-            addr < ALIEN_STACK_GUARD_PAGE(th) + os_vm_page_size) {
+    else if (addr < ALIEN_STACK_RETURN_GUARD_PAGE(th)) {
         lower_thread_alien_stack_guard_page(th);
 
         /* For the unfortunate case, when the alien stack is
@@ -1705,22 +1769,25 @@ bool handle_guard_page_triggered(os_context_t *context,os_vm_address_t addr)
         unblock_signals_in_context_and_maybe_warn(context);
         arrange_return_to_lisp_function
             (context, StaticSymbolFunction(ALIEN_STACK_EXHAUSTED_ERROR));
-        return 1;
     }
-    else if(addr >= ALIEN_STACK_RETURN_GUARD_PAGE(th) &&
-            addr < ALIEN_STACK_RETURN_GUARD_PAGE(th) + os_vm_page_size) {
+    else {
         reset_thread_alien_stack_guard_page(th);
-
-        return 1;
     }
-    else if (addr >= undefined_alien_address &&
-             addr < undefined_alien_address + os_vm_page_size) {
-        arrange_return_to_lisp_function
-            (context, StaticSymbolFunction(UNDEFINED_ALIEN_VARIABLE_ERROR));
-        return 1;
-    }
-    else return 0;
+  }
+  return 1;
 }
+
+#ifndef LISP_FEATURE_WIN32
+void handle_guard_or_memfault(int signal, siginfo_t *info,
+                              os_context_t *context, os_vm_address_t addr)
+{
+    if (handle_guard_page_triggered(context, addr)) return;
+    if (sbcl_fallback_sigsegv_handler)
+        sbcl_fallback_sigsegv_handler(signal, info, context);
+    else
+        lisp_memory_fault_error(context, addr);
+}
+#endif
 
 #ifndef LISP_FEATURE_WIN32
 extern void restore_sbcl_signals () {
@@ -1732,6 +1799,45 @@ extern void restore_sbcl_signals () {
         }
     }
 }
+
+/* Handling of SIGILL and SIGTRAP in a Lisp thread in foreign code should delegate
+ * to whatever handler was installed before SBCL took over the signal. There's no
+ * way we could know what the foreign code was trying to do with these signals.
+ * clang can insert instructions that generate SIGILL for code that should never
+ * be reached, and other things - the reasons seem to be ever more increasing as new
+ * varieties of code hardening are implemented.
+ * If Lisp were to treat the bytes after the trapping instruction as error break data,
+ * it will surely report some completely fictitious error (or for UD2, silently step
+ * over the trap and keep executing).
+ * In the absence of a chained handler, fail cleanly via lose().
+ * I have not ascertained correctness of this predicate below for architectures
+ * other than arm64 and x86-64, but the reasoning seems universally correct - don't
+ * handle synchronous signals that we don't understand */
+
+#ifdef LISP_FEATURE_X86_64
+static bool ll_signal_is_for_lisp(int signal, os_context_t *context)
+{
+    if (signal != SIGILL && signal != SIGTRAP) return 1; // sure, just do it
+    uword_t pc = os_context_pc(context);
+    if (signal == SIGTRAP) --pc; // INT3 points _after_ the trapping instruction
+    if (gc_managed_heap_space_p(pc)
+        || pc == (uword_t)do_pending_interrupt) return 1;
+    return 0;
+}
+#elif defined LISP_FEATURE_ARM64 && !defined LISP_FEATURE_DARWIN
+static bool ll_signal_is_for_lisp(int signal, os_context_t *context)
+{
+    if (signal != SIGILL && signal != SIGTRAP) return 1; // sure, just do it
+    uword_t pc = os_context_pc(context);
+    if (gc_managed_heap_space_p(pc)
+        || pc == (uword_t)do_pending_interrupt) return 1;
+    struct thread *th = get_sb_vm_thread();
+    if (th && th->breakpoint_misc && pc == (uword_t)th->breakpoint_misc) return 1;
+    return 0;
+}
+#else
+#define ll_signal_is_for_lisp(dummy1,dummy2) 1
+#endif
 
 static void
 low_level_handle_now_handler(int signal, siginfo_t *info, void *void_context)
@@ -1746,7 +1852,9 @@ low_level_handle_now_handler(int signal, siginfo_t *info, void *void_context)
     RECORD_SIGNAL(signal,void_context);
     UNBLOCK_SIGSEGV();
     RESTORE_FP_CONTROL_WORD(context,void_context);
-    if (lisp_thread_p(void_context)) {
+    struct sigaction *old = &old_ll_sigactions[signal];
+    int in_lisp_thread = lisp_thread_p(context);
+    if (in_lisp_thread && ll_signal_is_for_lisp(signal, context)) {
         interrupt_low_level_handlers[signal](signal, info, context);
     }
 #if defined LISP_FEATURE_DARWIN && defined LISP_FEATURE_SB_THREAD
@@ -1755,10 +1863,19 @@ low_level_handle_now_handler(int signal, siginfo_t *info, void *void_context)
          * be delivered and then ignored in code. */
     }
 #endif
-    else if (old_ll_sigactions[signal].sa_handler == SIG_IGN) {
+    else if (old->sa_handler == SIG_IGN) {
         // drop it
-    } else if (old_ll_sigactions[signal].sa_handler != SIG_DFL) {
-        (old_ll_sigactions[signal].sa_sigaction)(signal, info, context);
+    } else if (old->sa_handler != SIG_DFL) {
+        if (old->sa_flags & SA_SIGINFO)
+            (old->sa_sigaction)(signal, info, context);
+        else
+            (old->sa_handler)(signal);
+    } else if ((signal == SIGBUS || signal == SIGSEGV) &&
+               sbcl_fallback_sigsegv_handler) {
+        sbcl_fallback_sigsegv_handler(signal, info, context);
+    } else if (in_lisp_thread) {
+        lose("Unhandled sig%d in foreign code @ %p",
+             signal, (void*)os_context_pc(context));
     } else {
 #ifdef LISP_FEATURE_SB_THREAD
         lose("Can't handle sig%d in non-lisp thread %p @ %p",
@@ -1796,14 +1913,23 @@ ll_install_handler (int signal, interrupt_handler_t handler)
 #else
         || sigismember(&deferrable_sigset,signal)
 #endif
-        || (void*)handler == (void*)SIG_DFL)
+        )
         lose("ll_install_handler: bad args: sig=%d, fn=%p", signal, handler);
 
-    sa.sa_sigaction = low_level_handle_now_handler;
+    if (ARE_SAME_HANDLER(handler, SIG_DFL))
+        sa.sa_handler = SIG_DFL;
+    else
+        sa.sa_sigaction = low_level_handle_now_handler;
     sa.sa_mask = blockable_sigset;
     sa.sa_flags = SA_SIGINFO | SA_RESTART | OS_SA_NODEFER;
 #ifdef LISP_FEATURE_C_STACK_IS_CONTROL_STACK
-    if (signal==SIG_MEMORY_FAULT) sa.sa_flags |= SA_ONSTACK;
+    /* darwin-os.h defines SIG_MEMORY_FAULT as SIGBUS, which is delivered for
+     * most protection faults, whereas SIGSEGV is delivered for some faults
+     * inside the initial process stack range. Without SA_ONSTACK, SIGSEGV is fatal
+     * despite that there is an installed handler!
+     * See handle_ux_exception for the heuristics the OS applies -
+     * https://github.com/apple-oss-distributions/xnu/blob/main/bsd/uxkern/ux_exception.c */
+    if (signal == SIG_MEMORY_FAULT || signal == SIGSEGV) sa.sa_flags |= SA_ONSTACK;
 #endif
 
     sigaction(signal, &sa, &old_ll_sigactions[signal]);
@@ -1884,6 +2010,7 @@ interrupt_init(void)
     // which means the prefix, the format string, and the arguments.
     eventdata = calloc(EVENTBUFMAX+10, N_WORD_BYTES);
 #endif
+#ifdef LISP_FEATURE_UNIX
     int __attribute__((unused)) i;
     sigemptyset(&deferrable_sigset);
     sigemptyset(&blockable_sigset);
@@ -1898,6 +2025,7 @@ interrupt_init(void)
      and sigprof_handler will try to allocate it, but thread-local
      initialization is not guaranteed to be async safe. */
     sigaddset(&thread_start_sigset, SIGPROF);
+#endif
 
 
 #ifdef LISP_FEATURE_BACKTRACE_ON_SIGNAL
@@ -1965,6 +2093,7 @@ lisp_memory_fault_error(os_context_t *context, os_vm_address_t addr)
 #  if !(defined(LISP_FEATURE_X86) || defined(LISP_FEATURE_X86_64))
 #    error memory fault emulation needs validating for this architecture
 #  endif
+    if (!memory_fault_emulation_trap) lose("memory fault in cold-load");
     /* We're on the altstack, and don't want to run Lisp code here, so
      * we need to return from this signal handler.  But when we get to
      * Lisp we'd like to have a signal context (with correct values in
@@ -1977,7 +2106,6 @@ lisp_memory_fault_error(os_context_t *context, os_vm_address_t addr)
      * it up in the trap handler.  And the stack pointer manipulation
      * works as long as the on-stack side only pops items in its trap
      * handler. */
-    extern void memory_fault_emulation_trap(void);
     void **sp = (void **)*os_context_sp_addr(context);
     *--sp = (void *)os_context_pc(context);
     *--sp = addr;
@@ -1989,7 +2117,7 @@ lisp_memory_fault_error(os_context_t *context, os_vm_address_t addr)
 #  endif
     set_os_context_pc(context, (os_context_register_t)memory_fault_emulation_trap);
     /* We exit here, letting the signal handler return, picking up at
-     * memory_fault_emulation_trap (in target-assem.S), which will
+     * the MEMORY-FAULT-TRAP Lisp assembly routine, which will
      * trap, and the handler calls the function below, where we
      * restore our state to parallel what a non-x86oid would have, and
      * then run the common code for handling the error in Lisp. */
@@ -2079,12 +2207,6 @@ handle_trap(os_context_t *context, int trap)
 #ifdef trap_AfterBreakpoint
     case trap_AfterBreakpoint:
         arch_handle_after_breakpoint(context);
-        break;
-#endif
-#ifdef trap_SingleStepAround
-    case trap_SingleStepAround:
-    case trap_SingleStepBefore:
-        arch_handle_single_step_trap(context, trap);
         break;
 #endif
 #ifdef trap_GlobalSafepoint

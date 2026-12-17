@@ -2,7 +2,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -16,7 +16,6 @@
 #include "genesis/sbcl.h"
 #include "runtime.h"
 #include "globals.h"
-#include "validate.h"
 #include "os.h"
 #include "arch.h"
 #include "lispregs.h"
@@ -43,7 +42,8 @@
 #define UD2_INST 0x0b0f
 #define BREAKPOINT_WIDTH 1
 
-int avx_supported = 0, avx2_supported = 0;
+int avx_supported = 0, avx2_supported = 0, avx512_supported = 0, avx512fp16_supported = 0;
+int avx10_supported = 0, avx10_version = 0, avx10_128_supported = 0, avx10_256_supported = 0, avx10_512_supported = 0;
 
 static void cpuid(unsigned info, unsigned subinfo,
                   unsigned *eax, unsigned *ebx, unsigned *ecx, unsigned *edx)
@@ -73,27 +73,81 @@ static void xgetbv(unsigned *eax, unsigned *edx)
 }
 
 #define VECTOR_FILL_T "VECTOR-FILL/T"
-#ifdef LISP_FEATURE_SB_SAFEPOINT
-// the store to card table takes 3 bytes more encode
-static const int vector_fill_offset_to_check = 0x53;
-static const int vector_fill_offset_to_poke  = 0x5A;
-#else
-static const int vector_fill_offset_to_check = 0x50;
-static const int vector_fill_offset_to_poke  = 0x57;
-#endif
+static const int vector_fill_offset_to_check = 0x5A;
+static const int vector_fill_offset_to_poke  = 0x61;
 static const unsigned char vector_fill_expect_bytes[] = {
   0x48, 0x81, 0xF9, 0xBC, 0x02, 0x00, 0x00,
-  0xEB, 0x07
+  0xEB, 0x10
 };
+
+unsigned int cpuid_fn1_ecx = 0;
+unsigned int aggressive_scrub_control_stack = 0;
+
+static int detect_cpu_features(void)
+{
+    unsigned int eax, ebx, ecx, edx, xcr0;
+    int bits = 0;
+
+    cpuid(0, 0, &eax, &ebx, &ecx, &edx);
+    unsigned int max_basic_leaf = eax;
+    if (max_basic_leaf < 1) return bits;
+
+    cpuid(1, 0, &eax, &ebx, &ecx, &edx);
+    cpuid_fn1_ecx = ecx;
+    if (ecx & (1u << 23)) bits |= (1 << 1); // POPCNT
+
+    const unsigned avx_mask = 0x18000000; // OXSAVE and AVX
+    if ((ecx & avx_mask) != avx_mask) return bits;
+
+    xgetbv(&xcr0, &edx);
+    if ((xcr0 & 0x06) != 0x06) return bits; // YMM and XMM
+    avx_supported = 1;
+
+    if (max_basic_leaf < 7) return bits;
+    cpuid(7, 0, &eax, &ebx, &ecx, &edx);
+    unsigned int max_subleaf_7 = eax;
+    if (ebx & 0x20) {
+        avx2_supported = 1;
+        bits |= (1 << 0);
+    }
+    if ((ebx & (1u << 16)) && ((xcr0 & 0xE6) == 0xE6)) { // AVX512F + OS ZMM
+        avx512_supported = 1;
+        bits |= (1 << 2);
+        if (edx & (1u << 23)) { // AVX512_FP16
+            avx512fp16_supported = 1;
+            bits |= (1 << 6);
+        }
+    }
+
+    if (max_subleaf_7 < 1 || max_basic_leaf < 0x24) return bits;
+    cpuid(7, 1, &eax, &ebx, &ecx, &edx);
+    if (!(edx & (1u << 19))) return bits; // AVX10
+
+    cpuid(0x24, 0, &eax, &ebx, &ecx, &edx);
+    avx10_version = ebx & 0xFF;
+    if (avx10_version < 1) return bits;
+    avx10_supported = 1;
+    bits |= (1 << 3);
+    if (avx10_version >= 2) bits |= (1 << 4);
+    if (ebx & (1u << 16)) avx10_128_supported = 1;
+    if (ebx & (1u << 17)) avx10_256_supported = 1;
+    if ((ebx & (1u << 18)) && ((xcr0 & 0xE6) == 0xE6)) {
+        avx10_512_supported = 1;
+        bits |= (1 << 5);
+    }
+    return bits;
+}
 
 // Poke in a byte that changes an opcode to enable faster vector fill.
 // Using fixed offsets and bytes is no worse than what we do elsewhere.
 void tune_asm_routines_for_microarch(void)
 {
+    memory_fault_emulation_trap = get_asm_routine_by_name("MEMORY-FAULT-TRAP", 0);
+
     // Assign the static lisp symbol's value the address of the C function
     // that assists calling C from Lisp.
 #ifdef LISP_FEATURE_SB_THREAD
-    extern void callback_wrapper_trampoline();
+    extern void callback_wrapper_trampoline(lispobj, lispobj, lispobj);
     SYMBOL(CALLBACK_WRAPPER_TRAMPOLINE)->value = (lispobj)callback_wrapper_trampoline;
 #else
     extern void funcall_alien_callback();
@@ -113,32 +167,7 @@ void tune_asm_routines_for_microarch(void)
     consts->text_card_count = text_space_size / IMMOBILE_CARD_BYTES;
     consts->text_card_marks = (lispobj)text_page_touched_bits;
 #endif
-
-    unsigned int eax, ebx, ecx, edx;
-    unsigned int cpuid_fn1_ecx = 0;
-
-    cpuid(0, 0, &eax, &ebx, &ecx, &edx);
-    if (eax >= 1) { // see if we can execute basic id function 1
-        unsigned avx_mask = 0x18000000; // OXSAVE and AVX
-        cpuid(1, 0, &eax, &ebx, &ecx, &edx);
-        cpuid_fn1_ecx = ecx;
-        if ((ecx & avx_mask) == avx_mask) {
-            xgetbv(&eax, &edx);
-            if ((eax & 0x06) == 0x06) { // YMM and XMM
-                avx_supported = 1;
-                cpuid(7, 0, &eax, &ebx, &ecx, &edx);
-                if  (ebx & 0x20)  {
-                    avx2_supported = 1;
-                }
-            }
-        }
-    }
-    int our_cpu_feature_bits = 0;
-    // avx2_supported gets copied into bit 1 of cpu_feature_bits
-    if (avx2_supported) our_cpu_feature_bits |= 1;
-    // POPCNT = ECX bit 23, which gets copied into bit 2 in cpu_feature_bits
-    if (cpuid_fn1_ecx & (1<<23)) our_cpu_feature_bits |= 2;
-    consts->cpu_feature_bits = our_cpu_feature_bits;
+    consts->cpu_feature_bits = detect_cpu_features();
 
 #ifdef LISP_FEATURE_WIN32
     extern void set_up_win64_seh_thunk(lispobj*);
@@ -157,6 +186,7 @@ void tune_asm_routines_for_microarch(void)
 
     // I don't know if this works on Windows
 #ifndef _MSC_VER
+    unsigned int eax, ebx, ecx, edx;
     cpuid(0, 0, &eax, &ebx, &ecx, &edx);
     if (eax >= 7) {
         cpuid(7, 0, &eax, &ebx, &ecx, &edx);
@@ -278,8 +308,6 @@ void arch_skip_instruction(os_context_t *context)
 #endif
         case trap_PendingInterrupt:
         case trap_Halt:
-        case trap_SingleStepAround:
-        case trap_SingleStepBefore:
         case trap_InvalidArgCount:
             /* only needed to skip the Code */
             break;
@@ -384,14 +412,6 @@ arch_handle_fun_end_breakpoint(os_context_t *context)
     OS_CONTEXT_PC(context) = (uword_t)handle_fun_end_breakpoint(context);
 }
 
-void
-arch_handle_single_step_trap(os_context_t *context, int trap)
-{
-    arch_skip_instruction(context);
-    /* On x86-64 the fdefn / function is always in RAX, so we pass
-     * 0 as the register_offset. */
-    handle_single_step_trap(context, trap, 0);
-}
 
 
 void
@@ -529,7 +549,7 @@ sigfpe_handler(int signal, siginfo_t *siginfo, os_context_t *context)
 void
 arch_install_interrupt_handlers()
 {
-    /* Note: The old CMU CL code here used sigtrap_handler() to handle
+    /* Note: The old CMUCL code here used sigtrap_handler() to handle
      * SIGILL as well as SIGTRAP. I couldn't see any reason to do
      * things that way. So, I changed to separate handlers when
      * debugging a problem on OpenBSD, where SBCL wasn't catching
@@ -589,34 +609,24 @@ arch_get_fp_modes()
     return result ^ (0x3F << 7);
 }
 
-struct fpenv
-{
-    unsigned short cw;
-    unsigned short unused1;
-    unsigned short sw;
-    unsigned short unused2;
-    unsigned int other_regs[5];
-};
-
 void
 arch_set_fp_modes(unsigned int mxcsr)
 {
-    struct fpenv f_env;
+    unsigned short cw;
     unsigned int temp;
 
     /* turn trap enable bits into exception mask */
     mxcsr ^= 0x3F << 7;
 
-    /* set x87 modes */
-    asm ("fnstenv %0" : "=m" (f_env));
-    /* set control word: always long double precision
-     * get traps and rounding from mxcsr word */
-    f_env.cw = 0x300 | ((mxcsr >> 7) & 0x3F) | (((mxcsr >> 13) & 0x3) << 10);
-    /* set status word: only override exception flags, from mxcsr */
-    f_env.sw &= ~0x3F;
-    f_env.sw |= (mxcsr & 0x3F);
-
-    asm ("fldenv %0" : : "m" (f_env));
+    /* set x87 control word: always long double precision,
+     * traps and rounding from mxcsr. Clear x87 sticky flags rather
+     * than copying mxcsr's into the x87 status word via fldenv (which
+     * would arm a deferred SIGFPE for any unmasked accrued flag).
+     * Sticky flags stay in mxcsr, which arch_get_fp_modes() and
+     * fetestexcept() OR with the x87 status word. */
+    cw = 0x300 | ((mxcsr >> 7) & 0x3F) | (((mxcsr >> 13) & 0x3) << 10);
+    asm ("fnclex\n\t"
+         "fldcw %0" : : "m" (cw));
 
     /* now, simply, load up the mxcsr register */
     temp = mxcsr;

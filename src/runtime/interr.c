@@ -6,13 +6,14 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
  * files for more information.
  */
 
+#define _GNU_SOURCE // pthread_getname_np
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -95,10 +96,21 @@ void set_lossage_handler(void (*handler)(void))
     lossage_handler = handler ? handler : &default_lossage_handler;
 }
 
+void print_pthread_self_name() {
+#if (defined LISP_FEATURE_LINUX || defined LISP_FEATURE_DARWIN) && defined LISP_FEATURE_SB_THREAD
+    char name[64];
+    int r = pthread_getname_np(pthread_self(), name, sizeof name);
+    if (r == 0 && strlen(name)) {
+        fprintf(stderr, " \"%s\"", name);
+    }
+#endif
+}
+
 static
 void print_message(char *fmt, va_list ap)
 {
     fprintf(stderr, " in SBCL pid %d" THREAD_ID_LABEL, getpid(), THREAD_ID_VALUE);
+    print_pthread_self_name();
     if (fmt) {
         fprintf(stderr, ":\n");
         vfprintf(stderr, fmt, ap);
@@ -235,7 +247,7 @@ void skip_internal_error (os_context_t *context) {
 
 #ifdef LISP_FEATURE_ARM64
     /* See SB-VM::EMIT-ERROR-BREAK for the scheme */
-    unsigned char first_arg = trap_instruction >> 13 & 0xFF;
+    unsigned char first_arg = ARM64_TRAP_FIRST_ARG(trap_instruction);
     if (first_arg != 31 && nargs) {
         nargs--;
     }
@@ -325,7 +337,7 @@ describe_internal_error(os_context_t *context)
 #ifdef LISP_FEATURE_ARM64
     /* See SB-VM::EMIT-ERROR-BREAK for the scheme */
     uint32_t trap_instruction = *(uint32_t *)ptr;
-    unsigned char trap = trap_instruction >> 5 & 0xFF;
+    unsigned char trap = ARM64_TRAP_CODE(trap_instruction);
     ptr += 4;
 #elif defined(LISP_FEATURE_PPC64) && defined(LISP_FEATURE_LITTLE_ENDIAN) || defined(LISP_FEATURE_LOONGARCH64)
     unsigned char trap = *(ptr-4);
@@ -347,7 +359,7 @@ describe_internal_error(os_context_t *context)
     count = internal_error_nargs[code];
 
 #ifdef LISP_FEATURE_ARM64
-    unsigned char first_arg = trap_instruction >> 13 & 0xFF;
+    unsigned char first_arg = ARM64_TRAP_FIRST_ARG(trap_instruction);
     unsigned char first_offset = first_arg & 0x1F;
     unsigned char first_sc = first_arg >> 5;
     if (first_arg != 31) {

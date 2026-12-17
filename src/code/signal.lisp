@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -69,41 +69,42 @@
 (defvar *unblock-deferrables-on-enabling-interrupts-p*)
 
 (defmacro without-interrupts (&body body)
-  "Executes BODY with all deferrable interrupts disabled. Deferrable
-interrupts arriving during execution of the BODY take effect after BODY has
-been executed.
+  "Execute BODY with all deferrable interrupts disabled. Deferrable
+interrupts arriving during execution of the BODY take effect after
+BODY has been executed. Deferrable interrupts include most blockable
+POSIX signals and SB-THREAD:INTERRUPT-THREAD.
 
-Deferrable interrupts include most blockable POSIX signals, and
-SB-THREAD:INTERRUPT-THREAD. Does not interfere with garbage collection, and
-unlike in many traditional Lisps using userspace threads, in SBCL
+This macro does not interfere with garbage collection, and unlike in
+many traditional Lisps using userspace threads, in SBCL
 WITHOUT-INTERRUPTS does not inhibit scheduling of other threads.
 
-Binds ALLOW-WITH-INTERRUPTS and WITH-LOCAL-INTERRUPTS as a local macros.
+The local macros ALLOW-WITH-INTERRUPTS and WITH-LOCAL-INTERRUPTS are
+available in BODY.
 
-ALLOW-WITH-INTERRUPTS allows the WITH-INTERRUPTS to take effect during the
-dynamic scope of its body, unless there is an outer WITHOUT-INTERRUPTS without
-a corresponding ALLOW-WITH-INTERRUPTS.
+- ALLOW-WITH-INTERRUPTS allows WITH-INTERRUPTS to take effect during
+  the dynamic scope of its body, unless there is an outer
+  WITHOUT-INTERRUPTS without a corresponding ALLOW-WITH-INTERRUPTS.
 
-WITH-LOCAL-INTERRUPTS executes its body with interrupts enabled provided that
-for there is an ALLOW-WITH-INTERRUPTS for every WITHOUT-INTERRUPTS surrounding
-the current one. WITH-LOCAL-INTERRUPTS is equivalent to:
+- WITH-LOCAL-INTERRUPTS executes its body with interrupts enabled
+  provided that there is an ALLOW-WITH-INTERRUPTS for every
+  WITHOUT-INTERRUPTS surrounding the current one.
+  WITH-LOCAL-INTERRUPTS is equivalent to:
 
-  (allow-with-interrupts (with-interrupts ...))
+        (allow-with-interrupts (with-interrupts ...))
 
 Care must be taken not to let either ALLOW-WITH-INTERRUPTS or
-WITH-LOCAL-INTERRUPTS appear in a function that escapes from inside the
-WITHOUT-INTERRUPTS in:
+WITH-LOCAL-INTERRUPTS appear in a function that escapes from inside
+the WITHOUT-INTERRUPTS in:
 
-  (without-interrupts
-    ;; The body of the lambda would be executed with WITH-INTERRUPTS allowed
-    ;; regardless of the interrupt policy in effect when it is called.
-    (lambda () (allow-with-interrupts ...)))
+    (without-interrupts
+      ;; The body of the lambda would be executed with WITH-INTERRUPTS allowed
+      ;; regardless of the interrupt policy in effect when it is called.
+      (lambda () (allow-with-interrupts ...)))
 
-  (without-interrupts
-    ;; The body of the lambda would be executed with interrupts enabled
-    ;; regardless of the interrupt policy in effect when it is called.
-    (lambda () (with-local-interrupts ...)))
-"
+    (without-interrupts
+      ;; The body of the lambda would be executed with interrupts enabled
+      ;; regardless of the interrupt policy in effect when it is called.
+      (lambda () (with-local-interrupts ...)))"
   (with-unique-names (outer-allow-with-interrupts without-interrupts-body)
     `(dx-flet ((,without-interrupts-body ()
               (declare (disable-package-locks allow-with-interrupts
@@ -121,8 +122,8 @@ WITHOUT-INTERRUPTS in:
                               (*interrupts-enabled*
                                 ,',outer-allow-with-interrupts))
                           (with-deferrable-signals-unblocked
-                            ,',outer-allow-with-interrupts
-                            #'body)))))
+                            #'body
+                            ,',outer-allow-with-interrupts)))))
                 (let ((*interrupts-enabled* nil)
                       (,outer-allow-with-interrupts *allow-with-interrupts*)
                       (*allow-with-interrupts* nil))
@@ -148,7 +149,7 @@ WITHOUT-INTERRUPTS in:
            (,without-interrupts-body)))))
 
 (defmacro with-interrupts (&body body)
-  "Executes BODY with deferrable interrupts conditionally enabled. If there
+  "Execute BODY with deferrable interrupts conditionally enabled. If there
 are pending interrupts they take effect prior to executing BODY.
 
 As interrupts are normally allowed WITH-INTERRUPTS only makes sense if there
@@ -165,8 +166,8 @@ by ALLOW-WITH-INTERRUPTS."
             (*interrupts-enabled* (or ,enablep ,allowp)))
        (dx-flet ((body () ,@body))
          (with-deferrable-signals-unblocked
-             (and ,allowp (not ,enablep))
-           #'body)))))
+             #'body
+           (and ,allowp (not ,enablep)))))))
 
 (defmacro allow-with-interrupts (&body body)
   (declare (ignore body))

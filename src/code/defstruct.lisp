@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -852,25 +852,24 @@ unless :NAMED is also specified.")))
   (declare (type defstruct-description dd))
   (let* ((option-bits (parse-defstruct-options options dd))
          (inherits
-          (if (dd-class-p dd)
-              #+sb-xc-host (!inherits-for-structure dd)
-              #-sb-xc-host
-              (let ((super (compiler-layout-or-lose (or (first (dd-include dd))
-                                                        'structure-object))))
-                (concatenate 'simple-vector
-                             (layout-inherits super) (vector super)))))
+           (when (dd-class-p dd)
+             #+sb-xc-host (!inherits-for-structure dd)
+             #-sb-xc-host
+             (let ((super (compiler-layout-or-lose (or (first (dd-include dd))
+                                                       'structure-object))))
+               (concatenate 'vector (layout-inherits super) (vector super)))))
          (proto-classoid
-          (if (dd-class-p dd)
-              ;; The classoid needs a layout whereby to convey inheritance.
-              ;; Classoids only store a *direct* superclass list.
-              ;; Both the layout and classoid are throwaway objects.
-              ;; It's probably too dangerous to stack-allocate, because references
-              ;; could leak from the type cache machinery.
-              (let* ((classoid (make-structure-classoid :name (dd-name dd)))
-                     (layout (make-temporary-layout (hash-layout-name (dd-name dd))
-                                                    classoid inherits)))
-                (setf (classoid-layout classoid) layout)
-                classoid)))
+           (when (dd-class-p dd)
+             ;; The classoid needs a layout whereby to convey inheritance.
+             ;; Classoids only store a *direct* superclass list.
+             ;; Both the layout and classoid are throwaway objects.
+             ;; It's probably too dangerous to stack-allocate, because references
+             ;; could leak from the type cache machinery.
+             (let* ((classoid (make-structure-classoid :name (dd-name dd)))
+                    (layout (make-temporary-layout (hash-layout-name (dd-name dd))
+                                                   classoid inherits)))
+               (setf (classoid-layout classoid) layout)
+               classoid)))
          (ancestor-slot-comparator-list))
     #+sb-xc-host
     (when (member (dd-name dd) '(pathname logical-pathname))
@@ -922,6 +921,10 @@ unless :NAMED is also specified.")))
 (defun parse-1-dsd (proto-classoid defstruct spec &optional included-slot
                     &aux accessor-name (always-boundp t) (safe-p t)
                          ctype rsd-index index)
+  ;; suppress the "optional & key" warning in the DESTRUCTURING-BIND below
+  #+(and sb-xc-host host-quirks-sbcl) (declare (host-sb-ext:muffle-conditions style-warning))
+  ;; Just like in src/code/macros we'd prefer a more fine-grained suppression
+  ;; using SB-KERNEL:&OPTIONAL-AND-&KEY-IN-LAMBDA-LIST but it doesn't work.
   #-sb-xc-host (declare (muffle-conditions style-warning))
   (multiple-value-bind (name default default-p type type-p read-only ro-p)
       (typecase spec
@@ -956,7 +959,10 @@ unless :NAMED is also specified.")))
 
     (when (find name (dd-slots defstruct) :test #'string= :key #'dsd-name)
       (let* ((parent-name (first (dd-include defstruct)))
-             (parent (and parent-name (find-defstruct-description parent-name)))
+             (parent (and parent-name
+                          (if (dd-class-p defstruct)
+                              (find-defstruct-description parent-name)
+                              (info :typed-structure :info parent-name))))
              (included? (and parent (find name
                                           (dd-slots parent)
                                           :key #'dsd-name
@@ -1142,7 +1148,7 @@ unless :NAMED is also specified.")))
       (let ((included-classoid (find-classoid included-name nil)))
         (when included-classoid
           ;; It's not particularly well-defined to :INCLUDE any of the
-          ;; CMU CL INSTANCE weirdosities like CONDITION or
+          ;; CMUCL INSTANCE weirdosities like CONDITION or
           ;; GENERIC-FUNCTION, and it's certainly not ANSI-compliant.
           (let* ((included-layout (classoid-layout included-classoid))
                  (included-dd (layout-dd included-layout)))
@@ -1630,7 +1636,7 @@ or they must be declared locally notinline at each call site.~@:>"
                           instances and allowing new accessors to use old ~
                           instances.~@:>"
                          name))
-       ;; classic CMU CL warning: "Any old ~S instances will be in a bad way.
+       ;; classic CMUCL warning: "Any old ~S instances will be in a bad way.
        ;; I hope you know what you're doing..."
        (register-layout new-layout
                         :invalidate nil
@@ -1869,7 +1875,7 @@ or they must be declared locally notinline at each call site.~@:>"
         (setf (layout-info old-layout) info)
         (values classoid old-layout nil))
        (;; This clause corresponds to an assertion in REDEFINE-LAYOUT-WARNING
-        ;; of classic CMU CL. I moved it out to here because it was only
+        ;; of classic CMUCL. I moved it out to here because it was only
         ;; exercised in this code path anyway. -- WHN 19990510
         (not (eq (layout-classoid new-layout) (layout-classoid old-layout)))
         (error "shouldn't happen: weird state of OLD-LAYOUT?"))
@@ -2084,7 +2090,8 @@ or they must be declared locally notinline at each call site.~@:>"
                    (source-form (and (boundp '*dsd-source-form*)
                                      (cdr (assq dsd *dsd-source-form*)))))
                (cond ((and default
-                           (not pretty))
+                           (not pretty)
+                           (neq type t))
                       `(the* (,type :source-form ,source-form
                                     :context ,dsd
                                     :use-annotations t)
@@ -2202,11 +2209,11 @@ or they must be declared locally notinline at each call site.~@:>"
 
 ;;;; Instances with ALTERNATE-METACLASS
 ;;;;
-;;;; The CMU CL support for structures with ALTERNATE-METACLASS was a
+;;;; The CMUCL support for structures with ALTERNATE-METACLASS was a
 ;;;; fairly general extension embedded in the main DEFSTRUCT code, and
 ;;;; the result was an fairly impressive mess as ALTERNATE-METACLASS
 ;;;; extension mixed with ANSI CL generality (e.g. :TYPE and :INCLUDE)
-;;;; and CMU CL implementation hairiness (esp. raw slots). This SBCL
+;;;; and CMUCL implementation hairiness (esp. raw slots). This SBCL
 ;;;; version is much less ambitious, noticing that ALTERNATE-METACLASS
 ;;;; is only used to implement CONDITION, STANDARD-INSTANCE, and
 ;;;; GENERIC-FUNCTION, and defining a simple specialized

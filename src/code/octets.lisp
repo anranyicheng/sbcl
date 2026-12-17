@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -322,10 +322,10 @@
                  (type array-range sstart send astart aend)
                  (function mapper))
         (loop for spos from sstart below send
-           for apos from astart below aend
-           do (setf (char string spos)
-                    (code-char (funcall mapper (,accessor array apos))))
-           finally (return (values string spos apos)))))))
+              for apos from astart below aend
+              do (setf (char string spos)
+                       (code-char (funcall mapper (,accessor array apos)))))
+        string))))
 (instantiate-octets-definition define-latin->string*)
 
 (defmacro define-latin->string (accessor type)
@@ -338,9 +338,9 @@
                  (type array-range astart aend)
                  (type function mapper))
         (let ((length (the array-range (- aend astart))))
-          (values (,(make-od-name 'latin->string* accessor) (make-string length) 0 length
-                                                            array astart aend
-                                                            mapper)))))))
+          (,(make-od-name 'latin->string* accessor) (make-string length) 0 length
+                                                    array astart aend
+                                                    mapper))))))
 (instantiate-octets-definition define-latin->string)
 
 ;;;; external formats
@@ -456,6 +456,186 @@ STRING (or the subsequence bounded by START and END)."
     (declare (inline %string-to-octets))
     (%string-to-octets (ef-string-to-octets-fun ef) string start end
                        (if null-terminate 1 0) replacement)))
+
+
+;;;; Fast, specialized UTF8 decoders
+
+;;; Given the surprisingly large number of places the integers #xD800 and #xDFFF
+;;; are expressed as literals I would have thought by now someone would have abstracted
+;;; it out into surrogate-p or similar.  Maybe I'm just blind and we do have it?
+;;; Anyway this is the opposite of a hypothetical surrogate-p predicate.
+;;; Note that scalars -include- the characters which are NONCHARACTER but not surrogates.
+(defun scalar-p (c) (or (< c #xD800) (and (>= c #xE000) (<= c #x10FFFF))))
+
+;;; Fast, validating UTF-8 decoders without external-format lookup overhead.
+;;;
+;;; Return type:
+;;; - Empty input returns a constant empty SIMPLE-BASE-STRING.
+;;; - All-ASCII input copies via MEMCPY and returns a SIMPLE-BASE-STRING.
+;;; - Any non-ASCII input decodes via SB-VM::UTF8-SAP-TO-CHARACTER-STRING
+;;;   (SIMD on x86-64 AVX2 and arm64, scalar elsewhere) and returns a
+;;;   SIMPLE-CHARACTER-STRING.
+;;;
+;;; Counted mode (COUNT supplied, or UTF8-DECODE-FROM-OCTETS):
+;;; - COUNT must be a valid INDEX; 0 returns "" without dereferencing SAP.
+;;; - Reads strictly within [SAP, SAP + COUNT) and preserves embedded #\Nul.
+;;; - Uses a word-at-a-time ASCII scan first, then validates non-ASCII bytes
+;;;   for stray/invalid continuations, overlong forms (#xC0-#xC1, #xE0 < #xA0,
+;;;   #xF0 < #x90), UTF-16 surrogates (#xED > #x9F), values above #x10FFFF
+;;;   (#xF4 > #x8F or leading bytes #xF5-#xFF), and truncation at COUNT.
+;;; - Signals C-STRING-DECODING-ERROR on invalid or truncated input, clamping
+;;;   the reported octet slice to the remaining bytes.
+;;;
+;;; Uncounted mode (COUNT omitted):
+;;; - Scans up to the first #\Nul via SB-VM::UTF8-STRLEN (which performs
+;;;   32-byte aligned reads on AVX2, staying within mapped pages) and rejects
+;;;   invalid or NUL-truncated sequences via FIND-BAD-UTF8, signaling
+;;;   C-STRING-DECODING-ERROR. Like READ-FROM-C-STRING/UTF-8/LF, FIND-BAD-UTF8
+;;;   may copy up to 4 octets starting at a 4-byte leading byte.
+;;;
+;;; Note the reasons you may prefer this interface:
+;;; * OCTETS-TO-STRING takes a vector of octet, not a SAP, and always returns a UCS-4
+;;;   string even when it could have been narrowed to base-string.
+;;; * READ-FROM-C-STRING/UTF-8/LF (etc) require #\NUL termination and also can't
+;;;   narrow the result type.
+;;; * Other SIMD decoders only target FD-STREAM buffers.
+(labels
+    ((copy-to-char-string (sap length-in-octets nchars)
+       (declare (sb-sys:system-area-pointer sap) (index length-in-octets nchars))
+       (let ((string (make-array nchars :element-type 'character)))
+         (sb-vm::utf8-sap-to-character-string sap string length-in-octets)
+         string))
+     (copy-to-base-string (sap nchars)
+       (if (= nchars 0)
+           #.(coerce "" 'simple-base-string)
+           (let ((string (make-array nchars :element-type 'base-char)))
+             (sb-sys:with-pinned-objects (string)
+               (sb-impl::memcpy (sb-sys:vector-sap string) sap nchars))
+             string)))
+     (any-extended-char-p (sap limit)
+       ;; TODO: instead of looping over bytes, this should read exactly one word
+       ;; and mask off the irrelevant bytes. Then compare to the mask of high bits.
+       ;; To be pedantic there is the question of whether it is legal to read
+       ;; the entire word preceding SAP and entire word following LIMIT.
+       ;; The way to do it strictly observing the specified bounds is to purposely
+       ;; do an unaligned read so that you gather a word of octets not to exceed
+       ;; the stated bounds, as long as the CPU has no unaligned penalty. e.g.
+       ;;  b | b | b | b | b | b | b | b | b | b
+       ;;        |
+       ;;        ^ aligned word boundary
+       ;;    ^ specified start byte
+       ;; An unaligned load which gathers up a word at the specified start is ok
+       ;; provided that the specified end accomodates the entire word.
+       ;; Looping takes less brain power to get right, so let's just do that.
+       (declare (sb-sys:system-area-pointer sap limit))
+       (loop
+        (when (sb-sys:sap>= sap limit) (return nil))
+        (when (logtest (sb-sys:sap-ref-8 sap 0) #x80) (return t))
+        (setf sap (sb-sys:sap+ sap 1))))
+     (any-extended-char-p/word (sap limit)
+       (declare (sb-sys:system-area-pointer sap limit))
+       (loop
+        (when (sb-sys:sap>= sap limit) (return nil))
+        (when (logtest (sb-sys:sap-ref-word sap 0)
+                       #+64-bit #x8080808080808080 #-64-bit #x80808080)
+          (return t))
+        (setf sap (sb-sys:sap+ sap sb-vm:n-word-bytes))))
+     (scan-between (sap limit &aux (length-in-chars 0) (start sap))
+       (declare (sb-sys:system-area-pointer sap limit) (index length-in-chars))
+       ;; Decode octets in [SAP, LIMIT), signaling C-STRING-DECODING-ERROR on invalid
+       ;; or truncated sequences. First test for the presence of any non-BASE-CHAR.
+       (flet ((sap-align-down (x)
+                (sb-sys:int-sap (logandc2 (sb-sys:sap-int x) (1- sb-vm:n-word-bytes)))))
+         (declare (inline sap-align-down))
+         ;; When trying to use SB-INT:ALIGN-UP here, the compiler doesn't know that
+         ;; the expression (+ value mask) should be treated modularly, and so it inserts
+         ;; possible bignum arithmetic. Performing SAP+ avoids that.
+         (let ((aligned-start (sap-align-down (sb-sys:sap+ sap (1- sb-vm:n-word-bytes))))
+               (aligned-end (sap-align-down limit)))
+           (unless (if (sb-sys:sap< aligned-start aligned-end)
+                       (or (any-extended-char-p/word aligned-start aligned-end)
+                           (any-extended-char-p sap aligned-start)
+                           (any-extended-char-p aligned-end limit))
+                       (any-extended-char-p sap limit))
+             (return-from scan-between
+               (copy-to-base-string sap (sb-sys:sap- limit sap))))))
+       (flet ((fail (pos wanted)
+                (c-string-decoding-error
+                 :utf-8 start (sb-sys:sap- pos start)
+                 (min wanted (sb-sys:sap- limit pos)))))
+         (macrolet ((cont-byte (offset wanted)
+                      `(let ((b (sb-sys:sap-ref-8 sap ,offset)))
+                         (unless (<= #x80 b #xbf)
+                           (fail sap ,wanted))
+                         b)))
+           (loop while (sb-sys:sap< sap limit)
+                 do (let ((b0 (sb-sys:sap-ref-8 sap 0)))
+                      (cond
+                        ((< b0 #x80)
+                         (setq sap (sb-sys:sap+ sap 1)))
+                        ((<= #xc2 b0 #xdf)
+                         (when (< (sb-sys:sap- limit sap) 2) (fail sap 2))
+                         (cont-byte 1 2)
+                         (setq sap (sb-sys:sap+ sap 2)))
+                        ((<= #xe0 b0 #xef)
+                         (when (< (sb-sys:sap- limit sap) 3) (fail sap 3))
+                         (let ((b1 (cont-byte 1 3)))
+                           (cont-byte 2 3)
+                           (when (or (and (= b0 #xe0) (< b1 #xa0))
+                                     (and (= b0 #xed) (> b1 #x9f)))
+                             (fail sap 3)))
+                         (setq sap (sb-sys:sap+ sap 3)))
+                        ((<= #xf0 b0 #xf4)
+                         (when (< (sb-sys:sap- limit sap) 4) (fail sap 4))
+                         (let ((b1 (cont-byte 1 4)))
+                           (cont-byte 2 4)
+                           (cont-byte 3 4)
+                           (when (or (and (= b0 #xf0) (< b1 #x90))
+                                     (and (= b0 #xf4) (> b1 #x8f)))
+                             (fail sap 4)))
+                         (setq sap (sb-sys:sap+ sap 4)))
+                        (t
+                         (fail sap 1))))
+                    (incf length-in-chars))))
+       (copy-to-char-string start (sb-sys:sap- limit start) length-in-chars)))
+
+  (defun utf8-decode-from-sap (sap &optional (count nil count-supplied))
+    (declare (sb-sys:system-area-pointer sap))
+    (if count-supplied
+        ;; The counted mode of operation allows embedded #\nul
+        (if (zerop (the index count))
+            #.(coerce "" 'simple-base-string)
+            (scan-between sap (sb-sys:sap+ sap count)))
+        ;; The uncounted mode of operation decodes until reaching a #\nul
+        (multiple-value-bind (nchars nbytes all-ascii) (sb-vm::utf8-strlen sap)
+          (cond ((not nchars)
+                 (find-bad-utf8 sap))
+                (all-ascii
+                 (copy-to-base-string sap nbytes))
+                (t
+                 (copy-to-char-string sap nbytes nchars))))))
+
+  (defun utf8-decode-from-octets (ub8-vector)
+    ;; possibly use with-array-data here to allow non-simple array?
+    (declare ((simple-array (unsigned-byte 8) 1) ub8-vector))
+    (sb-sys:with-pinned-objects (ub8-vector)
+      (let ((sap (sb-sys:vector-sap ub8-vector)))
+        (scan-between sap (sb-sys:sap+ sap (length ub8-vector))))))
+
+  #+sb-unicode
+  (let ((s (make-string 1))
+        (replacement #.(coerce '(0) '(simple-array (unsigned-byte 8) (*)))))
+    (dotimes (c char-code-limit)
+      ;; An octet array of just 1 null looks to utf8-decode-from-sap like the empty string,
+      ;; as it should. It would need to be a counted octet string to decode as codepoint 0.
+      (when (and (scalar-p c) (> c 0))
+        (setf (char s 0) (code-char c))
+        (let* ((terminated-result (sb-impl::string->utf8 s 0 1 1 replacement))
+               (decoded (sb-sys:with-pinned-objects (terminated-result)
+                          (utf8-decode-from-sap (sb-sys:vector-sap terminated-result)))))
+          (aver (string= decoded s))
+          (when (< c 128) (aver (sb-kernel:simple-base-string-p decoded))))))))
+
 
 ;;; Vector of all available EXTERNAL-FORMAT instances. Each format is named
 ;;; by one or more keyword symbols. The mapping from symbol to index into this

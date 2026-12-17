@@ -5,7 +5,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -212,12 +212,12 @@
   (let* ((sb (sc-sb sc))
          (size (finite-sb-current-size sb))
          (align-mask (1- (sc-alignment sc)))
-         (inc (max (finite-sb-size-increment sb)
+         (inc (max (sb-size-increment sb)
                    (+ (sc-element-size sc)
                       (- (logandc2 (+ size align-mask) align-mask)
                          size))
                    (- needed-size size)))
-         (new-size (let ((align-mask (1- (finite-sb-size-alignment sb))))
+         (new-size (let ((align-mask (1- (sb-size-alignment sb))))
                      (logandc2 (+  size inc align-mask) align-mask)))
          (conflicts (finite-sb-conflicts sb))
          (block-size (if (zerop (length conflicts))
@@ -402,6 +402,25 @@
                   (incf ,bias 8))
          ,result))))
 
+
+(defmacro do-sc-locations-back ((location locations &optional result)
+                                &body body)
+  (let ((bitmap '#:bits)
+        (bias '#:bias))
+    `(let ((,bitmap ,locations)
+           (,bias (- sb-vm:finite-sc-offset-limit 8)))
+       (declare (type sb-vm:finite-sc-offset-map ,bitmap))
+       (declare (type (integer -8 ,sb-vm:finite-sc-offset-limit) ,bias))
+       (block nil
+         (loop named #:outer repeat (/ sb-vm:finite-sc-offset-limit 8)
+               do (when (ldb-test (byte 8 ,bias) ,bitmap)
+                    ;; scan 8 bits starting at BIAS from highest to lowest
+                    (loop named #:inner
+                          for ,location downfrom (+ ,bias 7) to ,bias
+                          when (logbitp ,location ,bitmap) do (progn ,@body)))
+                  (decf ,bias 8))
+         ,result))))
+
 ;;; If load TN packing fails, try to give a helpful error message. We
 ;;; find a TN in each location that conflicts, and print it.
 (defun failed-to-pack-load-tn-error (scs op)
@@ -485,16 +504,11 @@
 ;;; thing.
 (defun pack-save-tn (tn)
   (declare (type tn tn))
-  (let ((res (make-tn 0 :save nil nil)))
-    (dolist (alt (sc-alternate-scs (tn-sc tn))
-                 (error "no unbounded alternate for SC ~S"
-                        (sc-name (tn-sc tn))))
-      (when (eq (sb-kind (sc-sb alt)) :unbounded)
-        (setf (tn-save-tn tn) res)
-        (setf (tn-save-tn res) tn)
-        (setf (tn-sc res) alt)
-        (pack-tn res t)
-        (return res)))))
+  (let ((res (make-tn 0 :save nil
+                      (the storage-class (sc-unbounded-alternate-sc (tn-sc tn))))))
+    (setf (tn-save-tn tn) res)
+    (setf (tn-save-tn res) tn)
+    (pack-tn res t)))
 
 ;;; Find the load function for moving from SRC to DEST and emit a
 ;;; MOVE-OPERAND VOP with that function as its info arg.
@@ -632,14 +646,25 @@
   (declare (type ir2-block block))
   (do ((vop (ir2-block-start-vop block) (vop-next vop)))
       ((null vop))
-    (when (eq (vop-info-save-p (vop-info vop)) t)
-      (do-live-tns (tn (vop-save-set vop) block)
-        (when (and (sc-save-p (tn-sc tn))
-                   (not (eq (tn-kind tn) :component))
-                   ;; Ignore closed over but not read values (due to
-                   ;; type propagation)
-                   (tn-offset tn))
-          (basic-save-tn tn vop)))))
+    (case (vop-info-save-p (vop-info vop))
+      ((t)
+       (do-live-tns (tn (vop-save-set vop) block)
+         (when (and (sc-save-p (tn-sc tn))
+                    (not (eq (tn-kind tn) :component))
+                    ;; Ignore closed over but not read values (due to
+                    ;; type propagation)
+                    (tn-offset tn))
+           (basic-save-tn tn vop))))
+      #+sb-simd-pack-512
+      (:avx512
+       (do-live-tns (tn (vop-save-set vop) block)
+         (when (and (sc-save-p (tn-sc tn))
+                    (not (eq (tn-kind tn) :component))
+                    ;; Ignore closed over but not read values (due to
+                    ;; type propagation)
+                    (tn-offset tn)
+                    (sb-vm::avx512-tn-p tn))
+           (basic-save-tn tn vop))))))
 
   (values))
 
@@ -1070,7 +1095,7 @@
 ;;;
 ;;; We return a conflicting TN if there is a conflict.
 (defun load-tn-offset-conflicts-in-sb (op sb offset)
-  (declare (type tn-ref op) (type sb-c::finite-sb-template sb) (type index offset))
+  (declare (type tn-ref op) (type storage-base sb) (type index offset))
   (aver (eq (sb-kind sb) :finite))
   (let ((vop (tn-ref-vop op)))
     (labels ((tn-overlaps (tn)
@@ -1145,7 +1170,8 @@
     (when target
       (let* ((tn (tn-ref-tn target))
              (loc (tn-offset tn)))
-        (if (and (eq (tn-sc tn) sc)
+        (if (and (not (eq (tn-kind tn) :unused))
+                 (eq (tn-sc tn) sc)
                  (sc-locations-member (the sb-vm:finite-sc-offset loc)
                                       (sc-locations sc))
                  (not (load-tn-conflicts-in-sc op sc loc nil)))
@@ -1163,11 +1189,12 @@
     (when target
       (let* ((tn (tn-ref-tn target))
              (loc (tn-offset tn)))
-        (when (and (eq (sc-sb sc) (sc-sb (tn-sc tn)))
+        (when (and (not (eq (tn-kind tn) :unused))
+                   (eq (sc-sb sc) (sc-sb (tn-sc tn)))
                    (sc-locations-member (the sb-vm:finite-sc-offset loc)
                                         (sc-locations sc))
                    (not (load-tn-conflicts-in-sc op sc loc nil)))
-              (return-from select-load-tn-location loc)))))
+          (return-from select-load-tn-location loc)))))
 
   (do-sc-locations (loc (sc-locations sc) nil (sc-element-size sc))
     (unless (load-tn-conflicts-in-sc op sc loc nil)
@@ -1299,7 +1326,7 @@
 ;;; If a load-tn has already been allocated, we can assume that the
 ;;; restriction is satisfied.
 (declaim (inline check-operand-restrictions))
-(defun check-operand-restrictions (scs ops)
+(defun check-operand-restrictions (vop scs ops)
   (declare (list scs) (type (or tn-ref null) ops))
 
   ;; Check the targeted operands first.
@@ -1315,11 +1342,16 @@
                (load-scs (svref (car scs)
                                 (sc-number
                                  (tn-sc (or load-tn tn))))))
-          (if load-tn
-              (aver (eq load-scs t))
-              (unless (eq load-scs t)
-                (setf (tn-ref-load-tn op)
-                      (pack-load-tn load-scs op))))))))
+          (cond (load-tn
+                 (aver (eq load-scs t)))
+                (t
+                 ;; conditional sc
+                 (when (functionp load-scs)
+                   (let ((sb-assem::*current-vop* vop))
+                     (setf load-scs (funcall load-scs tn))))
+                 (unless (eq load-scs t)
+                   (setf (tn-ref-load-tn op)
+                         (pack-load-tn load-scs op)))))))))
 
   (do ((scs scs (cdr scs))
        (op ops (tn-ref-across op)))
@@ -1338,7 +1370,8 @@
                 (t
                  ;; conditional sc
                  (when (functionp load-scs)
-                   (setf load-scs (funcall load-scs tn)))
+                   (let ((sb-assem::*current-vop* vop))
+                     (setf load-scs (funcall load-scs tn))))
                  (unless (eq load-scs t)
                    (setf (tn-ref-load-tn op)
                          (pack-load-tn load-scs op)))))))))
@@ -1355,9 +1388,9 @@
       (do ((vop (ir2-block-last-vop block) (vop-prev vop)))
           ((null vop))
         (let ((info (vop-info vop)))
-          (check-operand-restrictions (vop-info-result-load-scs info)
+          (check-operand-restrictions vop (vop-info-result-load-scs info)
                                       (vop-results vop))
-          (check-operand-restrictions (vop-info-arg-load-scs info)
+          (check-operand-restrictions vop (vop-info-arg-load-scs info)
                                       (vop-args vop))))))
   (values))
 
@@ -1427,9 +1460,15 @@
              (declare (type index count))
              (loop
               (let ((refs (funcall slot-function current)))
-                (unless (and (plusp count)
-                             refs
-                             (not (tn-ref-next refs)))
+                (unless (and (plusp count) refs)
+                  (return nil))
+                (when (tn-ref-next refs)
+                  (when (and (eq current tn) (eq slot-function #'tn-writes))
+                    (do ((ref refs (tn-ref-next ref)))
+                        ((null ref))
+                      (let ((target (tn-ref-target ref)))
+                        (when target
+                          (funcall callee (tn-ref-tn target))))))
                   (return nil))
                 (let ((target (tn-ref-target refs)))
                   (unless target (return nil))
@@ -1459,6 +1498,76 @@
                 (check-ok-target target tn sc))
       (return-from find-ok-target-offset it))))
 
+;;; Return the cost of a move weighted by loop depth.
+(defun move-loop-weight (vop)
+  (let ((loop (block-loop (ir2-block-block (vop-block vop)))))
+    (if loop
+        (1+ (* (1+ (max 1 *tn-write-cost* *backend-register-save-penalty*))
+               (loop-depth loop)))
+        1)))
+
+;;; Call FUN with each TN which a move aliases against its loop weight.
+(defun map-move-partners (fun tn)
+  (declare (function fun) (dynamic-extent fun))
+  (do ((ref (tn-reads tn) (tn-ref-next ref)))
+      ((null ref))
+    (let ((vop (tn-ref-vop ref)))
+      (when (eq (sb-c::vop-info-move-vop-p (vop-info vop)) :move)
+        (funcall fun (tn-ref-tn (vop-results vop)) (move-loop-weight vop)))))
+  (do ((ref (tn-writes tn) (tn-ref-next ref)))
+      ((null ref))
+    (let ((vop (tn-ref-vop ref)))
+      (when (eq (sb-c::vop-info-move-vop-p (vop-info vop)) :move)
+        (funcall fun (tn-ref-tn (vop-args vop)) (move-loop-weight vop))))))
+
+;;; Return the location in SC for TN which minimizes the cost of
+;;; loop-weighted moves. We score each location based on whether the
+;;; TN's move partners are already allocated there, or if an
+;;; unallocated partner could be legally allocated there in the
+;;; future. We also prioritize unwired locations over wired locations
+;;; in bounded storage bases.
+(defun find-ok-moved-offset (tn sc)
+  (declare (type tn tn) (type storage-class sc))
+  (let* ((sb (sc-sb sc))
+         (unbounded (eq (sb-kind sb) :unbounded))
+         (best nil)
+         (best-score 0))
+    (declare (type fixnum best-score))
+    (flet ((score (loc)
+             (unless (conflicts-in-sc tn sc loc)
+               (let ((score 0))
+                 (declare (type fixnum score))
+                 (map-move-partners
+                  (lambda (other weight)
+                    (let ((other-sc (tn-sc other)))
+                      (cond ((tn-offset other)
+                             (when (and (eq (sc-sb other-sc) sb)
+                                        (= (tn-offset other) loc))
+                               (incf score (* 2 weight))))
+                            ((not (member (tn-kind other) '(:normal :debug-environment))))
+                            (unbounded
+                             (when (and (memq sc (sc-alternate-scs other-sc))
+                                        (not (conflicts-in-sc other sc loc)))
+                               (incf score weight)))
+                            ((and (eq (sc-sb other-sc) sb)
+                                  (sc-locations-member loc (sc-locations other-sc))
+                                  (not (conflicts-in-sc other other-sc loc)))
+                             (incf score weight)))))
+                  tn)
+                 (when (> score best-score)
+                   (setq best loc best-score score))))))
+      (when (= (sc-element-size sc) 1)
+        (if unbounded
+            (dotimes (loc (finite-sb-current-size sb))
+              (score loc))
+            (let* ((locations (logandc2 (sc-locations sc) (sc-reserve-locations sc)))
+                   (wired (finite-sb-wired-map sb)))
+              (do-sc-locations (loc (logandc2 locations wired) nil 1)
+                (score loc))
+              (do-sc-locations (loc (logand locations wired) nil 1)
+                (score loc))))))
+    best))
+
 ;;;; location selection
 
 ;;; Select some location for TN in SC, returning the offset if we
@@ -1482,6 +1591,9 @@
                      (return-from select-location start-offset))))
              (try (locations)
                (do-sc-locations (location locations nil element-size)
+                 (attempt-location location)))
+             (try-backward (locations)
+               (do-sc-locations-back (location locations)
                  (attempt-location location))))
       (if (eq (sb-kind sb) :unbounded)
           (let ((size (finite-sb-current-size sb)))
@@ -1491,13 +1603,24 @@
           (let* ((locations (sc-locations sc))
                  (reserved (sc-reserve-locations sc))
                  (wired (logandc2 (finite-sb-wired-map sb) reserved)))
-            ;; Try non wired locatiions first
-            (try (logandc2 locations wired))
-            ;; Then the wired locations that are present in this SC.
-            (try (logand locations wired))
-            ;; And only then when requested try the reserved locations.
-            (when use-reserved-locs
-              (try reserved)))))))
+            (cond #+sb-simd-pack-512
+                  ((sc-is tn sb-vm::int-avx512-reg sb-vm::double-avx512-reg sb-vm::single-avx512-reg)
+                   ;; ZMM registers are registers from 0 to 31,
+                   ;; XMM/YMM are from 0 to 15, if ZMMs are packed
+                   ;; first into 0-15, then XMM/YMM won't have
+                   ;; anywhere to go, pack ZMMs from 31 and down.
+                   (try-backward (logandc2 locations wired))
+                   (try-backward (logand locations wired))
+                   (when use-reserved-locs
+                     (try-backward reserved)))
+                  (t
+                   ;; Try non wired locatiions first
+                   (try (logandc2 locations wired))
+                   ;; Then the wired locations that are present in this SC.
+                     (try (logand locations wired))
+                     ;; And only then when requested try the reserved locations.
+                     (when use-reserved-locs
+                       (try reserved)))))))))
 
 ;;; If a save TN, return the saved TN, otherwise return TN. This is
 ;;; useful for getting the conflicts of a TN that might be a save TN.
@@ -1545,6 +1668,7 @@
       (when (or restricted
                 (not (and (minusp (tn-cost tn)) (sc-save-p sc))))
         (let ((loc (or (find-ok-target-offset original sc)
+                       (and (eq tn original) (find-ok-moved-offset original sc))
                        (select-location original sc :use-reserved-locs restricted)
                        (when (unbounded-sc-p sc)
                          (grow-sc sc)
@@ -1555,7 +1679,7 @@
             (setf (tn-sc tn) sc)
             (setf (tn-offset tn) loc)
             (return t))))))
-  (values))
+  tn)
 
 ;;; Pack a wired TN, checking that the offset is in bounds for the SB,
 ;;; and that the TN doesn't conflict with some other TN already packed

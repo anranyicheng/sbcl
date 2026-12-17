@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -79,7 +79,8 @@
 ;;; link the block into the Current-Catch list.
 ;;;
 (define-vop (make-catch-block)
-  (:args (tn) (tag :scs (any-reg descriptor-reg)))
+  (:args (tn)
+         (tag :scs (any-reg descriptor-reg immediate constant) :to :save))
   (:info entry-label)
   (:results (block :scs (any-reg)))
   (:temporary (:scs (descriptor-reg)) temp)
@@ -100,15 +101,23 @@
     (progn
       (load-binding-stack-pointer temp)
       (load-tl-symbol-value tmp-tn *current-catch-block*))
-    (storew-pair tmp-tn catch-block-previous-catch-slot tag catch-block-tag-slot block)
     (storew temp block catch-block-bsp-slot)
+    (sc-case tag
+      (constant
+       (load-constant vop tag temp)
+       (setf tag temp))
+      (immediate
+       (load-immediate vop tag temp)
+       (setf tag temp))
+      (t))
+    (storew-pair tmp-tn catch-block-previous-catch-slot tag catch-block-tag-slot block)
     (inst mov-sp temp nsp-tn)
     (let ((nfp (current-nfp-tn vop)))
       (if nfp
-          (storew-pair nfp unwind-block-nfp-slot
-                       temp unwind-block-nsp-slot
+          (storew-pair nfp catch-block-nfp-slot
+                       temp catch-block-nsp-slot
                        block)
-          (storew temp block unwind-block-nsp-slot)))
+          (storew temp block catch-block-nsp-slot)))
     (store-tl-symbol-value block *current-catch-block*)))
 
 ;;; Just set the current unwind-protect to UWP.  This
@@ -122,7 +131,6 @@
   (:args (current-block))
   (:ignore current-block)
   (:temporary (:scs (any-reg)) block)
-  (:policy :fast-safe)
   (:generator 17
     (load-tl-symbol-value block *current-catch-block*)
     (loadw block block catch-block-previous-catch-slot)
@@ -132,7 +140,6 @@
   (:args (current-block))
   (:ignore current-block)
   (:temporary (:scs (any-reg)) block)
-  (:policy :fast-safe)
   (:generator 17
     (load-tl-symbol-value block *current-unwind-protect-block*)
     (loadw block block unwind-block-uwp-slot)
@@ -269,9 +276,8 @@
          (uwp :scs (descriptor-reg))
          (function :scs (descriptor-reg) :to :load :target saved-function)
          (bsp :scs (any-reg descriptor-reg))
-         (nsp :scs (any-reg descriptor-reg))
          (catch-block :scs (any-reg descriptor-reg)))
-  (:arg-types system-area-pointer system-area-pointer t t t t)
+  (:arg-types system-area-pointer system-area-pointer t t t)
   (:temporary (:sc unsigned-reg) temp)
   (:temporary (:sc descriptor-reg :offset r9-offset) saved-function)
   (:temporary (:sc unsigned-reg :offset r0-offset) block)
@@ -298,7 +304,8 @@
       (loadw temp ofp sap-pointer-slot other-pointer-lowtag)
       (storew temp block unwind-block-cfp-slot)
       (storew bsp block unwind-block-bsp-slot)
-      (storew nsp block unwind-block-nsp-slot)
+      (inst mov-sp tmp-tn nsp-tn)
+      (storew tmp-tn block unwind-block-nsp-slot)
       (storew catch-block block unwind-block-current-catch-slot)
 
       (inst adr temp entry-label)

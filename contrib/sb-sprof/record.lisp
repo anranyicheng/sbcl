@@ -45,9 +45,9 @@
 
 The signature of FUNCTION must be compatible with (thread trace).
 
-FUNCTION is called once for each trace where THREAD is the SB-THREAD:TREAD
-instance which was sampled to produce TRACE, and TRACE is an opaque object
-to be passed to MAP-TRACE-PC-LOCS.
+FUNCTION is called once for each trace where THREAD is the
+SB-THREAD:THREAD instance that was sampled to produce TRACE, and TRACE
+is an opaque object to be passed to MAP-TRACE-PC-LOCS.
 
 EXPERIMENTAL: Interface subject to change."
   (let ((function (sb-kernel:%coerce-callable-to-fun function))
@@ -135,7 +135,7 @@ EXPERIMENTAL: Interface subject to change."
              #+sb-thread '(sb-thread::%symbol-value-in-thread 'sb-thread::*sprof-enable* thread)
              #-sb-thread 'sb-thread::*sprof-enable*))
 (defun start-sampling (&optional (thread sb-thread:*current-thread*))
-  "Unblock SIGPROF in the specified thread"
+  "Unblock SIGPROF in the specified thread."
   (when (eql (enabled) 0)
     (cond ((neq thread sb-thread:*current-thread*)
            (sb-thread::%interrupt-thread thread #'start-sampling))
@@ -148,7 +148,7 @@ EXPERIMENTAL: Interface subject to change."
   nil)
 
 (defun stop-sampling (&optional (thread sb-thread:*current-thread*))
-  "Block SIGPROF in the specified thread"
+  "Block SIGPROF in the specified thread."
   (when (eql (enabled) 1)
     #+sb-thread (sb-thread::%set-symbol-value-in-thread 'sb-thread::*sprof-enable* thread 0)
     #-sb-thread (setq sb-thread::*sprof-enable* 0)
@@ -168,7 +168,7 @@ EXPERIMENTAL: Interface subject to change."
                (if enable (stop-sampling) (start-sampling))))))
 
 (defmacro with-sampling ((&optional (on t)) &body body)
-  "Evaluate body with statistical sampling turned on or off in the current thread."
+  "Evaluate BODY with statistical sampling turned on or off in the current thread."
   `(call-with-sampling (if ,on t nil) (lambda () ,@body)))
 
 ;;; Return something serving as debug info for address PC.
@@ -332,7 +332,7 @@ EXPERIMENTAL: Interface subject to change."
              ;; Ensure that the thread can't exit (which ensures that it can't free the sprof_sem
              ;; that might be needed by the C routine, depending on things), and also ensure
              ;; mutual exclusivity with other callers of this.
-             (let ((sap (sb-thread:with-tls-lock (thread c-thread)
+             (let ((sap (sb-thread::with-tls-lock (thread c-thread)
                           (unless (zerop c-thread)
                             (alien-funcall acquire-data c-thread)))))
                (when (and sap (/= (sap-int sap) 0))

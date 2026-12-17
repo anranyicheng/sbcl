@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -155,7 +155,7 @@ with that condition (or with no condition) will be returned."
              :format-arguments (list identifier condition))))
 
 (defun invoke-restart (restart &rest values)
-  "Calls the function associated with the given restart, passing any given
+  "Call the function associated with the given restart, passing any given
    arguments. If the argument restart is not a restart or a currently active
    non-nil restart name, then a CONTROL-ERROR is signalled."
   (/show "entering INVOKE-RESTART" restart)
@@ -193,7 +193,7 @@ with that condition (or with no condition) will be returned."
         '())))
 
 (defun invoke-restart-interactively (restart)
-  "Calls the function associated with the given restart, prompting for any
+  "Call the function associated with RESTART, prompting for any
    necessary arguments. If the argument restart is not a restart or a
    currently active non-NIL restart name, then a CONTROL-ERROR is signalled."
   ;; For an explanation of the call to FIND-RESTART-OR-CONTROL-ERROR,
@@ -229,9 +229,6 @@ with that condition (or with no condition) will be returned."
   :metaclass-name condition-classoid
   :metaclass-constructor make-condition-classoid
   :dd-type structure)
-
-;;; Needed for !CALL-A-METHOD to pick out CONDITIONs
-(defun !condition-p (x) (typep x 'condition))
 
 (defstruct (condition-slot (:copier nil))
   (name (missing-arg) :type symbol)
@@ -337,9 +334,7 @@ with that condition (or with no condition) will be returned."
 
 (defun find-condition-class-slot (condition-class slot-name)
   (dolist (sclass
-           (condition-classoid-cpl condition-class)
-           (error "There is no slot named ~S in ~S."
-                  slot-name condition-class))
+           (condition-classoid-cpl condition-class))
     (dolist (slot (condition-classoid-slots sclass))
       (when (eq (condition-slot-name slot) slot-name)
         (return-from find-condition-class-slot slot)))))
@@ -638,9 +633,9 @@ with that condition (or with no condition) will be returned."
    report function from the specified PARENT-TYPEs. A slot spec is a list of:
      (slot-name :reader <rname> :initarg <iname> {Option Value}*
 
-   The DEFINE-CLASS slot options :ALLOCATION, :INITFORM, [slot] :DOCUMENTATION
-   and :TYPE and the overall options :DEFAULT-INITARGS and
-   [type] :DOCUMENTATION are also allowed.
+   The DEFCLASS slot options :ALLOCATION, :INITFORM, [slot]
+   :DOCUMENTATION and :TYPE and the overall options :DEFAULT-INITARGS
+   and [type] :DOCUMENTATION are also allowed.
 
    The :REPORT option is peculiar to DEFINE-CONDITION. Its argument is either
    a string or a two-argument lambda or function name. If a function, the
@@ -1022,8 +1017,7 @@ with that condition (or with no condition) will be returned."
        (format stream "~S cannot be printed readably." obj)))))
 
 (define-condition reader-error (parse-error stream-error) ()
-  (:report (lambda (condition stream)
-             (%report-reader-error condition stream))))
+  (:report %report-reader-error))
 
 ;;; a READER-ERROR whose REPORTing is controlled by FORMAT-CONTROL and
 ;;; FORMAT-ARGS (the usual case for READER-ERRORs signalled from
@@ -1040,13 +1034,13 @@ with that condition (or with no condition) will be returned."
 (define-condition simple-reader-error (reader-error simple-condition)
   ()
   (:report (lambda (condition stream)
-             (%report-reader-error condition stream :simple t))))
+             (%report-reader-error condition stream t))))
 
 ;;; base REPORTing of a READER-ERROR
 ;;;
 ;;; When SIMPLE, we expect and use SIMPLE-CONDITION-ish FORMAT-CONTROL
 ;;; and FORMAT-ARGS slots.
-(defun %report-reader-error (condition stream &key simple position)
+(defun %report-reader-error (condition stream &optional simple)
   (let ((error-stream (stream-error-stream condition)))
     (pprint-logical-block (stream nil)
       (if simple
@@ -1055,7 +1049,7 @@ with that condition (or with no condition) will be returned."
                  (simple-condition-format-arguments condition))
           (prin1 (class-name (class-of condition)) stream))
       (format stream "~2I~@[~:@_ ~:@_~:{~:(~A~): ~S~:^, ~:_~}~]~:@_ ~:@_Stream: ~S"
-              (stream-error-position-info error-stream position)
+              (stream-error-position-info error-stream)
               error-stream))))
 
 ;;;; special SBCL extension conditions
@@ -1120,55 +1114,31 @@ with that condition (or with no condition) will be returned."
 ;;; support the extension.)
 (define-condition unsupported-operator (simple-error) ())
 
-;;; (:ansi-cl :function remove)
-;;; (:ansi-cl :section (a b c))
-;;; (:ansi-cl :glossary "similar")
-;;;
-;;; (:sbcl :node "...")
-;;; (:sbcl :variable *ed-functions*)
 
-;;;
-;;; FIXME: this is not the right place for this.
-(defun print-reference (reference stream)
-  (ecase (car reference)
-    (:amop
-     (format stream "AMOP")
-     (format stream ", ")
-     (destructuring-bind (type data) (cdr reference)
-       (ecase type
-         (:readers "Readers for ~:(~A~) Metaobjects"
-                   (substitute #\  #\- (symbol-name data)))
-         (:initialization
-          (format stream "Initialization of ~:(~A~) Metaobjects"
-                  (substitute #\  #\- (symbol-name data))))
-         (:generic-function (format stream "Generic Function ~S" data))
-         (:function (format stream "Function ~S" data))
-         (:section (format stream "Section ~{~D~^.~}" data)))))
-    (:ansi-cl
-     (format stream "The ANSI Standard")
-     (format stream ", ")
-     (destructuring-bind (type data) (cdr reference)
-       (ecase type
-         (:function (format stream "Function ~S" data))
-         (:special-operator (format stream "Special Operator ~S" data))
-         (:macro (format stream "Macro ~S" data))
-         (:section (format stream "Section ~{~D~^.~}" data))
-         (:glossary (format stream "Glossary entry for ~S" data))
-         (:type (format stream "Type ~S" data))
-         (:system-class (format stream "System Class ~S" data))
-         (:issue (format stream "writeup for Issue ~A" data)))))
-    (:sbcl
-     (format stream "The SBCL Manual")
-     (format stream ", ")
-     (destructuring-bind (type data) (cdr reference)
-       (ecase type
-         (:node (format stream "Node ~S" data))
-         (:variable (format stream "Variable ~S" data))
-         (:function (format stream "Function ~S" data)))))
-    ;; FIXME: other documents (e.g. CLIM, Franz documentation :-)
-    ))
 (define-condition reference-condition ()
-  ((references :initarg :references :reader reference-condition-references)))
+  ;; REFERENCES is a list of elements like
+  ;;
+  ;;   (:ansi-cl :function remove)
+  ;;   (:ansi-cl :section (a b c))
+  ;;   (:ansi-cl :glossary "similar")
+  ;;
+  ;;   (:sbcl :node "...")
+  ;;   (:sbcl :variable *ed-functions*)
+  ;;   (:sbcl :section-name sb-manual:@customization-hooks-for-users)
+  ;;
+  ;; FIXME: other documents (e.g. CLIM, Franz documentation :-)
+  ((references :initarg :references :reader %reference-condition-references)))
+
+(defun reference-condition-references (c)
+  #+sb-doc
+  (let ((package (find-package "SB-MANUAL")))
+    (if package
+        (funcall (find-symbol "ADD-SB-MANUAL-SECTION-TO-REFERENCES" package)
+                 (%reference-condition-references c))
+        (%reference-condition-references c)))
+  #-sb-doc
+  (%reference-condition-references c))
+
 (defvar *print-condition-references* t)
 
 (define-condition simple-reference-error (reference-condition simple-error)
@@ -1333,12 +1303,18 @@ signalled when an operation on a symbol violates a package lock. The
 symbol that caused the violation is accessed by the function
 SB-EXT:PACKAGE-LOCKED-ERROR-SYMBOL."))
 
+(setf (documentation #'package-locked-error-symbol t)
+      "Return the symbol that caused the SYMBOL-PACKAGE-LOCKED-ERROR
+      condition.")
+
 (define-condition undefined-alien-error (cell-error) ()
   (:report
    (lambda (condition stream)
      (if (slot-boundp condition 'name)
          (format stream "Undefined alien: ~S" (cell-error-name condition))
-         (format stream "Undefined alien symbol.")))))
+         (format stream "Undefined alien symbol."))))
+  (:documentation "Signaled when an undefined alien variable or function
+is accessed."))
 
 (define-condition undefined-alien-variable-error (undefined-alien-error) ()
   (:report
@@ -1466,21 +1442,25 @@ SB-EXT:PACKAGE-LOCKED-ERROR-SYMBOL."))
    (lambda (condition stream)
      (let ((sequence (slot-value condition 'sequence))
            (index (type-error-datum condition)))
-       (if (vectorp sequence)
-           (format stream "Invalid index ~D for ~S~@[ with fill-pointer ~D~]~
+       (cond ((integerp sequence)
+              (format stream "Invalid index ~d for a &rest list of length ~d."
+                      index sequence))
+             ((vectorp sequence)
+              (format stream "Invalid index ~D for ~S~@[ with fill-pointer ~D~]~
 ~@[, ~:@_should be a non-negative integer below ~D~]."
-                   index
-                   (type-of sequence)
-                   (and (array-has-fill-pointer-p sequence)
-                        (fill-pointer sequence))
-                   (let ((l (length sequence))) (if (> l 0) l)))
-           (format stream
-                   "The index ~D is too large for a ~a of length ~D."
-                   index
-                   (if (listp sequence)
-                       "list"
-                       "sequence")
-                   (length sequence)))))))
+                      index
+                      (type-of sequence)
+                      (and (array-has-fill-pointer-p sequence)
+                           (fill-pointer sequence))
+                      (let ((l (length sequence))) (if (> l 0) l))))
+             (t
+              (format stream
+                      "The index ~D is too large for a ~a of length ~D."
+                      index
+                      (if (listp sequence)
+                          "list"
+                          "sequence")
+                      (length sequence))))))))
 
 (define-condition bounding-indices-bad-error (reference-condition type-error)
   ((object :reader bounding-indices-bad-object :initarg :object))
@@ -1569,10 +1549,11 @@ SB-EXT:PACKAGE-LOCKED-ERROR-SYMBOL."))
 
 (define-condition simple-package-error (simple-condition package-error) ())
 
-(define-condition package-does-not-exist (simple-package-error) ())
+(define-condition package-does-not-exist (simple-package-error) ()
+  (:documentation "Signaled when a designated package does not
+exists (including the case where it's been deleted with DELETE-PACKAGE)."))
 
 (define-condition simple-reader-package-error (simple-reader-error package-error) ())
-(define-condition reader-package-does-not-exist (simple-reader-package-error package-does-not-exist) ())
 
 (define-condition reader-eof-error (end-of-file)
   ((context :reader reader-eof-error-context :initarg :context))
@@ -1630,7 +1611,9 @@ SB-EXT:PACKAGE-LOCKED-ERROR-SYMBOL."))
      (format stream
              "I/O timeout while doing ~(~A~) on ~S."
              (io-timeout-direction condition)
-             (stream-error-stream condition)))))
+             (stream-error-stream condition))))
+  (:documentation "Signaled when an IO operation does not complete within
+an allotted time budget."))
 
 (define-condition deadline-timeout (timeout)
   ()
@@ -1677,18 +1660,14 @@ stepped."))
                (step-condition-args condition)))))
   (:documentation "Condition signalled by code compiled with
 single-stepping information when about to execute a form.
-STEP-CONDITION-FORM holds the form, STEP-CONDITION-PATHNAME holds the
-pathname of the original file or NIL, and STEP-CONDITION-SOURCE-PATH
-holds the source-path to the original form within that file or NIL.
-Associated with this condition are always the restarts STEP-INTO,
-STEP-NEXT, and STEP-CONTINUE."))
+STEP-CONDITION-FORM holds the form. Associated with this condition are
+always the restarts STEP-INTO, STEP-NEXT, and STEP-CONTINUE."))
 
 (define-condition step-result-condition (step-condition)
   ((result :initarg :result :reader step-condition-result)))
 
 (setf (documentation 'step-condition-result 'function)
-      "Return values associated with STEP-VALUES-CONDITION as a list,
-or the variable value associated with STEP-VARIABLE-CONDITION.")
+      "Return values associated with STEP-VALUES-CONDITION as a list.")
 
 (define-condition step-values-condition (step-result-condition)
   ()
@@ -2179,16 +2158,16 @@ return NIL if none exists."))
                  ,doc
                  (invoke-restart (find-restart-or-control-error ',name condition)))))
   (def step-continue
-      "Transfers control to the STEP-CONTINUE restart associated with
+      "Transfer control to the STEP-CONTINUE restart associated with
 the condition, continuing execution without stepping. Signals a
 CONTROL-ERROR if the restart does not exist.")
   (def step-next
-      "Transfers control to the STEP-NEXT restart associated with the
+      "Transfer control to the STEP-NEXT restart associated with the
 condition, executing the current form without stepping and continuing
 stepping with the next form. Signals CONTROL-ERROR if the restart does
 not exist.")
   (def step-into
-      "Transfers control to the STEP-INTO restart associated with the
+      "Transfer control to the STEP-INTO restart associated with the
 condition, stepping into the current form. Signals a CONTROL-ERROR if
 the restart does not exist."))
 
@@ -2444,7 +2423,7 @@ you did not expect to see this message, please report it."
   (declare (notinline classoid-of)) ; to avoid can't inline warning. speed irrelevant here
   (cond
     ((not *print-escape*)
-     ;; KLUDGE: A comment from CMU CL here said
+     ;; KLUDGE: A comment from CMUCL here said
      ;;   7/13/98 BUG? CPL is not sorted and results here depend on order of
      ;;   superclasses in define-condition call!
      (funcall (or (some #'condition-classoid-report

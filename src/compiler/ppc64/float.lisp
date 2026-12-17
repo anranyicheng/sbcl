@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -82,18 +82,17 @@
 
 (define-vop (move-from-single)
   (:args (x :scs (single-reg) :to :save))
-  ;; There are no moves between float regs and gprs, so use the stack
-  (:temporary (:scs (single-stack)) stack-temp)
   (:results (y :scs (descriptor-reg)))
   (:vop-var vop)
   (:note "float to pointer coercion")
   (:generator 4
-    (let ((base (current-nfp-tn vop))
-          (disp (tn-byte-offset stack-temp)))
-      (inst stfs x base disp)
-      (inst lwz temp-reg-tn base disp)
-      (inst sldi temp-reg-tn temp-reg-tn 32)
-      (inst ori y temp-reg-tn single-float-widetag))))
+    ;; There are no moves between float regs and gprs, so use the stack
+    (inst addi nsp-tn nsp-tn -8)
+    (inst stfs x nsp-tn 0)
+    (inst lwz temp-reg-tn nsp-tn 0)
+    (inst addi nsp-tn nsp-tn 8)
+    (inst sldi temp-reg-tn temp-reg-tn 32)
+    (inst ori y temp-reg-tn single-float-widetag)))
 
 (define-move-vop move-from-single :move
   (single-reg) (descriptor-reg))
@@ -101,14 +100,11 @@
 (define-vop (move-to-single)
   (:args (x :scs (descriptor-reg)))
   (:results (y :scs (single-reg)))
-  (:vop-var vop)
-  ;; There are no moves between float regs and gprs, so use the stack
-  (:temporary (:scs (double-stack)) stack-temp)
   (:generator 2
-    (let ((base (current-nfp-tn vop))
-          (disp (tn-byte-offset stack-temp)))
-      (inst std x base disp)
-      (inst lfs y base (+ disp #+little-endian 4)))))
+    ;; There are no moves between float regs and gprs, so use the stack
+    (inst stdu x nsp-tn -8)
+    (inst lfs y nsp-tn #+little-endian 4 #-little-endian 0)
+    (inst addi nsp-tn nsp-tn 8)))
 
 (define-move-vop move-to-single :move
   (descriptor-reg) (single-reg))
@@ -380,7 +376,6 @@
 (define-vop (float-op)
   (:args (x) (y))
   (:results (r))
-  (:policy :fast-safe)
   (:note "inline float arithmetic")
   (:vop-var vop)
   (:save-p :compute-only))
@@ -415,7 +410,6 @@
                 (:args (x :scs (,sc)))
                 (:results (y :scs (,sc)))
                 (:translate ,translate)
-                (:policy :fast-safe)
                 (:arg-types ,type)
                 (:result-types ,type)
                 (:note "inline float arithmetic")
@@ -442,8 +436,7 @@
   (:args (x) (y))
   (:conditional)
   (:info target not-p)
-  (:variant-vars format yep nope)
-  (:policy :fast-safe)
+  (:variant-vars format yep nope quiet)
   (:note "inline float comparison")
   (:vop-var vop)
   (:save-p :compute-only)
@@ -451,7 +444,9 @@
     (note-this-location vop :internal-error)
     (ecase format
       ((:single :double)
-       (inst fcmpo :cr1 x y)))
+       (if quiet
+           (inst fcmpu :cr1 x y)
+           (inst fcmpo :cr1 x y))))
     (inst b?  :cr1 (if not-p nope yep) target)))
 
 (macrolet ((frob (name sc ptype)
@@ -462,17 +457,19 @@
   (frob single-float-compare single-reg single-float)
   (frob double-float-compare double-reg double-float))
 
-(macrolet ((frob (translate yep nope sname dname)
+(macrolet ((frob (translate yep nope sname dname &optional quiet)
              `(progn
                 (define-vop (,sname single-float-compare)
                   (:translate ,translate)
-                  (:variant :single ,yep ,nope))
+                  (:variant :single ,yep ,nope ,quiet))
                 (define-vop (,dname double-float-compare)
                   (:translate ,translate)
-                  (:variant :double ,yep ,nope)))))
+                  (:variant :double ,yep ,nope ,quiet)))))
   (frob < :lt :ge </single-float </double-float)
+  (frob quiet< :lt :ge quiet</single-float quiet</double-float t)
   (frob > :gt :le >/single-float >/double-float)
-  (frob = :eq :ne =/single-float =/double-float))
+  (frob = :eq :ne =/single-float =/double-float t)
+  (frob quiet= :eq :ne quiet=/single-float quiet=/double-float t))
 
 
 ;;;; Conversion:
@@ -484,7 +481,6 @@
                 (:results (y :scs (,to-sc)))
                 (:arg-types signed-num)
                 (:result-types ,to-type)
-                (:policy :fast-safe)
                 (:note "inline float coercion")
                 (:translate ,translate)
                 (:vop-var vop)
@@ -508,7 +504,6 @@
                (:results (y :scs (,to-sc)))
                (:arg-types unsigned-num)
                (:result-types ,to-type)
-               (:policy :fast-safe)
                (:note "inline float coercion")
                (:translate ,translate)
                (:vop-var vop)
@@ -528,7 +523,6 @@
                 (:results (y :scs (,to-sc)))
                 (:arg-types ,from-type)
                 (:result-types ,to-type)
-                (:policy :fast-safe)
                 (:note "inline float coercion")
                 (:translate ,translate)
                 (:vop-var vop)
@@ -550,7 +544,6 @@
                 (:arg-types ,from-type)
                 (:result-types signed-num)
                 (:translate ,trans)
-                (:policy :fast-safe)
                 (:note "inline float truncate")
                 (:vop-var vop)
                 (:save-p :compute-only)
@@ -575,7 +568,6 @@
   (:arg-types signed-num)
   (:result-types single-float)
   (:translate make-single-float)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 4
     (sc-case bits
@@ -605,7 +597,6 @@
   (:arg-types signed-num)
   (:result-types double-float)
   (:translate %make-double-float)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 4
     (sc-case bits
@@ -618,7 +609,7 @@
           (inst std bits (current-nfp-tn vop) (tn-byte-offset res)))))
       (signed-stack
        (sc-case res
-         (single-reg
+         (double-reg
           (inst lfd res (current-nfp-tn vop) (tn-byte-offset bits)))
          (double-stack
           (unless (location= bits res)
@@ -636,7 +627,6 @@
   (:arg-types single-float)
   (:result-types signed-num)
   (:translate single-float-bits)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 4
     (sc-case bits
@@ -660,7 +650,6 @@
   (:arg-types double-float)
   (:result-types signed-num)
   (:translate double-float-bits)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (let ((base (current-nfp-tn vop))
@@ -693,7 +682,6 @@
   (:results (res :scs (unsigned-reg)))
   (:result-types unsigned-num)
   (:translate floating-point-modes)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:temporary (:sc double-stack) temp)
   (:temporary (:sc single-reg) fp-temp)
@@ -709,7 +697,6 @@
   (:arg-types unsigned-num)
   (:result-types unsigned-num)
   (:translate (setf floating-point-modes))
-  (:policy :fast-safe)
   (:temporary (:sc double-stack) temp)
   (:temporary (:sc single-reg) fp-temp)
   (:vop-var vop)
@@ -733,7 +720,6 @@
                :load-if (not (sc-is r complex-single-stack))))
   (:result-types complex-single-float)
   (:note "inline complex single-float creation")
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (sc-case r
@@ -761,7 +747,6 @@
                :load-if (not (sc-is r complex-double-stack))))
   (:result-types complex-double-float)
   (:note "inline complex double-float creation")
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (sc-case r
@@ -789,7 +774,6 @@
                 (:arg-types ,(symbolicate "COMPLEX-" fmt "-FLOAT"))
                 (:results (r :scs (,(symbolicate fmt "-REG"))))
                 (:result-types ,(symbolicate fmt "-FLOAT"))
-                (:policy :fast-safe)
                 (:vop-var vop)
                 (:translate ,name)
                 (:note ,(format nil "complex ~(~a~) float ~(~a~)" fmt name))

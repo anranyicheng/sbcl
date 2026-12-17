@@ -11,8 +11,6 @@
 (load "src/cold/set-up-cold-packages.lisp")
 (load "src/cold/defun-load-or-cload-xcompiler.lisp")
 (load-or-cload-xcompiler #'host-load-stem)
-;;; Set up the perfect hash generator for the target's value of N-FIXNUM-BITS.
-(preload-perfect-hash-generator (perfect-hash-generator-journal :input))
 
 ;; Supress function/macro redefinition warnings under clisp.
 #+clisp (setf custom:*suppress-check-redefinition* t)
@@ -98,6 +96,12 @@
               (source-xform (sb-int:info :function :source-transform name))
               (info (sb-int:info :function :info name)))
          (when (and cell
+                    ;; Do not report if all calls were expressly
+                    ;; NOTINLINE. If CELL is odd (i.e. there were full
+                    ;; calls without NOTINLINE), then the number of
+                    ;; full calls reported includes those expressly
+                    ;; NOTINLINE. See SB-C::EMITTED-FULL-CALL-COUNT.
+                    (oddp cell)
                     (or inlinep
                         source-xform
                         (and info (sb-c::fun-info-templates info))
@@ -180,7 +184,7 @@ Sample output
 (load "tests/type.after-xc.lisp")
 
 ;;; If you're experimenting with the system under a cross-compilation
-;;; host which supports CMU-CL-style SAVE-LISP, this can be a good
+;;; host which supports CMUCL-style SAVE-LISP, this can be a good
 ;;; time to run it. The resulting core isn't used in the normal build,
 ;;; but can be handy for experimenting with the system. (See slam.sh
 ;;; for an example.)

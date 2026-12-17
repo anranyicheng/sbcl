@@ -89,6 +89,28 @@
 
 (test-sentences)
 
+(with-test (:name (:sentence-breaking :test1) :skipped-on (not :sb-unicode))
+  ;; CRLF should be its own entity, not joined up with Aterm (.)
+  (assert (equal (sb-unicode:sentences (format nil "1.~C~C " #\Return #\Linefeed))
+                 (list (format nil "1.~C~C" #\Return #\Linefeed) " "))))
+
+(with-test (:name (:sentence-breaking :test2) :skipped-on (not :sb-unicode))
+  ;; the second Close ()) should not extend the Aterm Close* Sp* sequence
+  (assert (equal (sb-unicode:sentences "1.) (B")
+                 (list "1.) " "(B"))))
+
+(with-test (:name (:sentence-breaking :test3) :skipped-on (not :sb-unicode))
+  ;; Other Punctuation (*) should not be treated as Close
+  (assert (equal (sb-unicode:sentences "1.* X")
+                 (list "1." "* X"))))
+
+(with-test (:name (:sentence-breaking :test4) :skipped-on (not :sb-unicode))
+  ;; the U+200D (ZWJ) should extend the Aterm (.)
+  (assert (equal (sb-unicode:sentences (format nil "1~C.~C X" #\Return (code-char 8205)))
+                 (list (format nil "1~C" #\Return)
+                       (format nil ".~C " (code-char 8205))
+                       "X"))))
+
 (defun process-line-break-line (line)
   (let ((elements (split-string line #\Space)))
     (mapcar #'(lambda (e)
@@ -107,30 +129,26 @@
      (split-string (remove +mul+ (remove +div+ string)) #\Space)
      :test #'string=)) 'string))
 
-(with-test (:name (:line-breaking)
-            :skipped-on (not :sb-unicode))
-  (let* ((line-break-exceptions (make-hash-table :test 'equal))
-         (strings
-           (with-open-file (s "data/line-break-exceptions.lisp-expr" :external-format :utf-8)
-             (read s))))
-    (dolist (s strings)
-      (setf (gethash s line-break-exceptions) t))
-    (with-open-file (s "data/LineBreakTest.txt" :external-format :utf8)
-      (loop for line = (read-line s nil nil)
-            for n from 0
-            while line
-            do (let ((string (subseq line 0 (max 0 (1- (or (position #\# line) 1))))))
-                 (unless (string= string "")
-                   (let* ((expected (process-line-break-line string))
-                          (annotated (sb-unicode::line-break-annotate
-                                      (string-from-line-break-line string)))
-                          (actual (substitute :can :must annotated)))
-                     (if (gethash string line-break-exceptions)
-                         (assert (not (equal expected actual))
-                                 ()
-                                 "~@<line ~D: ~S - expected: ~S, actual; ~S~:@>"
-                                 n string expected actual)
-                         (assert (equal expected actual)
-                                 ()
-                                 "~@<line ~D: ~S - expected: ~S, actual; ~S~:@>"
-                                 n string expected actual)))))))))
+(with-test (:name (:line-breaking) :skipped-on (not :sb-unicode))
+  (with-open-file (s "data/LineBreakTest.txt" :external-format :utf8)
+    (loop for line = (read-line s nil nil)
+          for n from 0
+          while line
+          do (let ((string (subseq line 0 (max 0 (1- (or (position #\# line) 1))))))
+               (unless (string= string "")
+                 (let* ((expected (process-line-break-line string))
+                        (annotated (sb-unicode::line-break-annotate
+                                    (string-from-line-break-line string)))
+                        (actual (substitute :can :must annotated)))
+                   (assert (equal expected actual)
+                           ()
+                           "~@<line ~D: ~S - expected: ~S, actual: ~S~:@>"
+                           n string expected actual)))))))
+
+(with-test (:name (:line-breaking :test1) :skipped-on (not :sb-unicode))
+  ;; line-break class SA[gc=Mn|Mc] should be resolved to CM and
+  ;; clustered with its preceding character.
+  (let* ((string (map 'string 'code-char '(#x41 #x102b #x20)))
+         (annotated (sb-unicode::line-break-annotate string))
+         (expected `(:cant ,(code-char #x41) :cant ,(code-char #x102b) :cant ,(code-char #x20) :must)))
+    (assert (equal annotated expected))))

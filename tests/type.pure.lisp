@@ -272,8 +272,8 @@
 ;;;
 ;;; (In fact, this is such a fearsome loop that executing it with the
 ;;; evaluator would take ages... Disable it under those circumstances.)
-#+#.(cl:if (cl:eq sb-ext:*evaluator-mode* :compile) '(and) '(or))
-(with-test (:name (:type-derivation :logical-operations :correctness) :slow t)
+(with-test (:name (:type-derivation :logical-operations :correctness) :slow t
+                  :skipped-on :interpreter)
   (let* ((n-bits 5)
          (size (ash 1 n-bits)))
     (labels ((brute-force (a b c d op)
@@ -679,7 +679,7 @@
   (assert (equal (type-specifier (make-numeric-union-type :low '(-79106810381456307)))
                  `(or (rational (-79106810381456307))
                       (single-float (-7.910681e16))
-                      (double-float (-7.91068103814563d16))))))
+                      (double-float -7.91068103814563d16)))))
 
 (with-test (:name (make-numeric-union-type :infinities))
   ;; Without class
@@ -1182,7 +1182,9 @@
   (assert (not (eq (specifier-type '(or (and simple-base-string (not (vector * 1))) (vector character 1)))
                    (specifier-type '(or (array character) (and simple-base-string (not (vector * 1))))))))
   (assert (not (eq (specifier-type '(or (and (not vector) simple-array) (vector character)))
-                   (specifier-type '(or (array character) (and simple-array (not vector))))))))
+                   (specifier-type '(or (array character) (and simple-array (not vector)))))))
+  (assert (eq (specifier-type '(or (and (simple-array * (*)) (not (array t))) (and simple-array (not (array bit)))))
+              (specifier-type '(or (simple-array * (*)) (and simple-array (not (array bit))))))))
 
 (with-test (:name :array-intersection)
   (assert (eq (sb-kernel:array-type-element-type (specifier-type '(and (simple-array nil) (array nil))))
@@ -1315,3 +1317,32 @@
    (not (type/= (specifier-type '(and unknown unknown2)) (specifier-type '(or vector cons)))))
   (assert
    (not (type/= (specifier-type '(or unknown unknown2)) (specifier-type '(or vector cons))))))
+
+(with-test (:name :numeric-union-rational-split)
+  (checked-compile-and-assert
+      ()
+      `(lambda (j) (typep j '(or (rational 1/2 3) (integer 0))))
+    ((9/2) nil)
+    ((10) t)
+    ((-1) nil)
+    ((1/2) t)
+    ((4/3) t)))
+
+(with-test (:name :prim-type-opaque-intersection)
+  (assert (eql (sb-c:primitive-type (sb-kernel:specifier-type '(or (integer -2 -1) (and x (integer 1 2)))))
+               (sb-c:primitive-type (sb-kernel:specifier-type '(OR (integer -2 2)))))))
+
+(with-test (:name :float-overflow)
+  (assert (equal (multiple-value-list (types-equal-or-intersect
+                                       (specifier-type '(real -174405461149511774174041808601745792450680267 -130065457264652917778248017974577785845017674))
+                                       (specifier-type 'single-float)))
+                 '(nil t))))
+
+(with-test (:name :float-bound-exclusion)
+  (assert (typep (opaque-identity 0f0) (opaque-identity '(float * (1.0d-100)))))
+  (assert (not (typep (opaque-identity 0.4181737)
+                      (opaque-identity '(float * 0.4181736927491626d0)))))
+  (assert-type (lambda (f)
+                 (min 1.0d-100
+                      (the (float -1.0 1.0) f)))
+               (or (single-float -1.0 0.0) (double-float -1.0d0 1.0d-100))))

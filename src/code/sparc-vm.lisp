@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -12,11 +12,39 @@
 
 ;;; See x86-vm.lisp for a description of this.
 (defun machine-type ()
-  "Returns a string describing the type of the local machine."
+  "Return a string describing the type of the local machine."
   "SPARC")
 
 (defun return-machine-address (scp)
   (+ (context-register scp lip-offset) 8))
+
+;;; Return the target of the call instruction in the current signal
+;;; context.
+(defun context-call-site-target (context instruction)
+  (declare (type (alien (* os-context-t)) context))
+  (flet ((sx (value bits)
+           (if (logbitp (1- bits) value)
+               (logior value (- (ash 1 bits)))
+               value)))
+    (with-pinned-context-code-object (context)
+      (let* ((pc (context-pc context))
+             (word (or instruction (sap-ref-32 pc 0)))
+             (op (ldb (byte 2 30) word)))
+        (cond
+          ((= op 1)
+           ;; call target: the word is the signed 30 bit word
+           ;; displacement.
+           (sap+ pc (* 4 (sx (ldb (byte 30 0) word) 30))))
+          ((and (= op 2)
+                (= (ldb (byte 6 19) word) 56)
+                (logbitp 13 word))
+           ;; jmpl: the target is rs1 + simm13.
+           (int-sap
+            (+ (context-register context (ldb (byte 5 14) word))
+               (sx (ldb (byte 13 0) word) 13))))
+          (t
+           (error "Unrecognized call instruction: ~x, pc: ~x"
+                  word pc)))))))
 
 
 ;;;; "Sigcontext" access functions, cut & pasted from alpha-vm.lisp.

@@ -1,7 +1,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -137,7 +137,18 @@
   (values-list values))
 
 ;; Forward defs
-(declaim (ftype function digest-form %eval eval-setq reutrn-constant))
+(declaim (ftype function digest-form %eval eval-setq return-constant))
+
+(declaim (inline quoted-form))
+(defun quoted-form (form)
+  (let (cdr obj)
+    (if (and (consp form)
+             (eq (car form) 'quote)
+             (consp (setq cdr (cdr form)))
+             (null (cdr cdr))
+             (not (%instancep (setq obj (car cdr)))))
+        (values t obj)
+        (values nil nil))))
 
 ;;; Return a SEXPR object that will, when dispatched, evaluate FORM.
 ;;; Unlike optimizations on SEXPRS whereby they install the most-specific
@@ -157,28 +168,24 @@
 ;;; as the argument to %SEXPR should just become a SEXPR for (ONE-THING).
 ;;;
 (defun %sexpr (form)
-  (let (cdr obj)
-    (cond ((and (atom form)
-                (not (%instancep form))
-                (or (not (symbolp form))
-                    ;; Only builtin constants and keywords are assumed
-                    ;; to be written in stone. Others generate a continuable
-                    ;; error on redefinition, and this eval will always
-                    ;; get the current definition.
-                    (and (eq (info :variable :kind form) :constant)
-                         (memq (symbol-package form)
-                               (load-time-value (list (find-package "KEYWORD")
-                                                      (find-package "CL"))))
-                         (progn (setq form (symbol-value form)) t))))
-           form)
-          ((and (consp form)
-                (eq (car form) 'quote)
-                (consp (setq cdr (cdr form)))
-                (null (cdr cdr))
-                (not (%instancep (setq obj (car cdr)))))
-           obj)
-          (t ; DIGEST-FORM is the generic handler
-           (%make-sexpr (handler #'digest-form form) form)))))
+  (if (and (atom form)
+           (not (%instancep form))
+           (or (not (symbolp form))
+               ;; Only builtin constants and keywords are assumed
+               ;; to be written in stone. Others generate a continuable
+               ;; error on redefinition, and this eval will always
+               ;; get the current definition.
+               (and (eq (info :variable :kind form) :constant)
+                    (memq (symbol-package form)
+                          (load-time-value (list (find-package "KEYWORD")
+                                                 (find-package "CL"))))
+                    (progn (setq form (symbol-value form)) t))))
+      form
+      (multiple-value-bind (quoted-p unquoted) (quoted-form form)
+        (if quoted-p
+            unquoted
+            ;; DIGEST-FORM is the generic handler
+            (%make-sexpr (handler #'digest-form form) form)))))
 
 ;;; Return a SEXPR that will evaluate zero or more FORMS.
 (defun %progn (forms)
@@ -335,13 +342,12 @@
 
 ;;; Compress LAMBDA-LIST into a representation that encodes which arguments
 ;;; have defaulting forms and/or supplied-p variables.
-(defun encode-lambda-bindings (lambda-list form-converter)
+(defun encode-lambda-bindings (ll-parts form-converter)
+  (declare (type (simple-vector 6) ll-parts))
   (let ((n-optional 0) (n-keys -1) fancy-vars decoder keys)
     (multiple-value-bind (llks required optional rest keyword-args aux)
-        (parse-lambda-list lambda-list
-                           :accept (lambda-list-keyword-mask
-                                    '(&optional &rest &key &allow-other-keys &aux))
-                           :silent t)
+        (values (svref ll-parts 0) (svref ll-parts 1) (svref ll-parts 2)
+                (svref ll-parts 3) (svref ll-parts 4) (svref ll-parts 5))
       ;; Do I need more syntax checking? PARSE-LAMBDA-LIST enforces syntactic
       ;; validity but not that the vars are bindable; however the specialness
       ;; check enforces the latter, so we're probably ok.
@@ -429,7 +435,7 @@
 (defun digest-lambda (env proto-fn)
   (binding*
       (((required-args other-args keyword-bits decoder n-opt)
-        (encode-lambda-bindings (proto-fn-lambda-list proto-fn)
+        (encode-lambda-bindings (proto-fn-ll-parts proto-fn)
                                 (lambda (x) (%sexpr (second x)))))
        (decls (proto-fn-decls proto-fn))
        (n-required (length required-args))
@@ -871,13 +877,10 @@ Test case.
 ;;; a function and vice versa. Extra checks are done on every use of the symbol
 ;;; as a function name.
 (defun fluid-def-p (symbol)
-  ;; Todo: add most system-internal packages here probably
-  (not (memq (symbol-package symbol)
-             (load-time-value
-              (mapcar #'find-package '("CL" "SB-KERNEL" "SB-INT" "SB-IMPL"
-                                       "SB-C" "SB-VM" "SB-ALIEN" "SB-ALIEN-INTERNALS"
-                                       "SB-LOOP"
-                                       "SB-SYS" #+sb-thread "SB-THREAD"))))))
+  (let ((package (symbol-package symbol)))
+    (not (or (eq package *cl-package*)
+             (and package
+                  (system-package-p package))))))
 
 #|
 * (defmacro baz (n) `(nth ,n *mumble*))
@@ -1060,8 +1063,25 @@ Test case.
 ;;; where CALL-SYMBOL doesn't exist. I would have figured it would be performed
 ;;; as late as possible, as if by CALL-SYMBOL.
 (defun apply-probably-fun (name args env &aux (n-args 0))
-  (declare (symbol name))
+  (declare (type (or symbol list) name))
   (multiple-value-setq (args n-args) (arglist-to-sexprs args))
+
+  ;; Functions named by lists are "definitely" (not "probably") functions,
+  ;; however they could be undefined.
+  (when (consp name)
+    (return-from apply-probably-fun
+      ;; I'm not optimizing for different arity. Always pass the constant data as
+      ;; a simple-vector whose 0th element is an FDEFN and whose remaining elements
+      ;; comprise digested sepxrs.
+      (let ((data (coerce (cons (find-or-create-fdefn name) args) 'vector)))
+        (hlambda GLOBAL-CALL-NONSYMBOL (data) (env)
+          (declare (simple-vector data))
+          (let* ((arglist (make-list (1- (length data)))) (tail arglist))
+            (dotimes (i (1- (length data))
+                        (apply (sb-c:safe-fdefn-fun (svref data 0)) arglist))
+              (rplaca tail (dispatch (svref data (1+ i)) env))
+              (pop tail)))))))
+
   (macrolet
       ((funcall-n (n &aux (s (case n (0 'data) (1 '(car data)) (t '(svref data 0)))))
          `(hlambda (GLOBAL-CALL ,n) (data) (env sexpr)
@@ -1180,17 +1200,15 @@ Test case.
             ;; to get to the point where fdefns do not store "both" representations
             ;; of one function pointer, because we can't assume that multi-word CAS
             ;; is a thing.  Or use a mutex (horrible).
-            (setf (%symbol-function fname) compiled-fun)))))
+            (setf (%symbol-function fname) compiled-fun))))))
 
-    (when (fluid-def-p fname)
-      ;; Return a handler that calls FNAME very carefully
-      (return-from digest-global-call
-        (apply-probably-fun fname args env))))
+  (when (fluid-def-p (fun-name-block-name fname))
+    ;; Return a handler that calls FNAME allowing for redefinition
+    (return-from digest-global-call (apply-probably-fun fname args env)))
 
   ;; Try to recognize (FUNCALL constant-fun ...)
   ;; This syntax is required when using SETF functions, and it should
   ;; be no less efficient than (F args).
-  ;; But, [FIXME?] can FUNCALL be rebound lexically?
   (when (and (eq fname 'funcall)
              (not (endp args)) ; FUNCALL demands at least one arg
              (typep (first args)

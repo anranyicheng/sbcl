@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -68,16 +68,16 @@
 (declaim (ftype (sfunction ((unsigned-byte 32) (array (unsigned-byte 8) 1)) (integer 0 5))
                 write-var-integer))
 (defun write-var-integer (value vector)
-  (loop
-     for v      :of-type (unsigned-byte 32) = value then (ash v -7)
-     for v-next :of-type (unsigned-byte 32) = (ash v -7)
-     for i                                  from 0
-     until (and (plusp i) (zerop v))
-     do (vector-push-extend (dpb (if (zerop v-next) 0 1) (byte 1 7)
-                                 (ldb (byte 7 0) v))
-                            vector)
-     finally (return i)))
-
+  (declare (optimize speed))
+  (let ((start (length vector)))
+    (loop for v = value then (ash v -7)
+          do
+          (let ((new (vector-push-extend (dpb (if (> v 127) 1 0)
+                                              (byte 1 7)
+                                              (ldb (byte 7 0) v))
+                                         vector)))
+            (when (< v 128)
+              (return (- new start)))))))
 
 ;;;; packed strings
 ;;;;
@@ -123,9 +123,8 @@
 ;;; and each value represents the difference from the preceding value.
 
 (defun integer-from-octets (octets)
-  (declare (type (array (unsigned-byte 8) (*)) octets))
-  #-sb-xc-host (aver (array-header-p octets))
-
+  (declare (type (and (array (unsigned-byte 8) (*))
+                      (not simple-array)) octets))
   ;; Bignums are little-endian by word, but native-endian within each word,
   ;; making use of the less consy algorithm too tricky for big-endian CPUs.
   ;; And this does not work for little-endian, but I don't know why.

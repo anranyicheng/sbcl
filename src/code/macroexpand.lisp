@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -164,7 +164,7 @@ return NIL. Can be set with SETF when ENV is NIL."
   ;; not only creates a new local function or macro definition, but
   ;; also shadows[2] the compiler macro.
   (unless (sb-c::fun-locally-defined-p name env)
-    ;; Note: CMU CL used to return NIL here when a NOTINLINE
+    ;; Note: CMUCL used to return NIL here when a NOTINLINE
     ;; declaration was in force. That's fairly logical, given the
     ;; specified effect of NOTINLINE declarations on compiler-macro
     ;; expansion. However, (1) it doesn't seem to be consistent with
@@ -173,11 +173,6 @@ return NIL. Can be set with SETF when ENV is NIL."
     ;; FOO) ...) in the presence of a (PROCLAIM '(NOTINLINE FOO)). So
     ;; we don't do it.
     (values (info :function :compiler-macro-function name))))
-
-(defvar *setf-compiler-macro-function-hook* nil
-  "A list of functions that (SETF COMPILER-MACRO-FUNCTION) invokes before
-   storing the new value. The functions take the function name and the new
-   value.")
 
 ;;; FIXME: we don't generate redefinition warnings for these.
 (defun (setf compiler-macro-function) (function name &optional env)
@@ -188,10 +183,10 @@ return NIL. Can be set with SETF when ENV is NIL."
     (error "can't SETF COMPILER-MACRO-FUNCTION when ENV is non-NIL"))
   (when (eq (info :function :kind name) :special-form)
     (error "~S names a special form." name))
-  (when (boundp '*setf-compiler-macro-function-hook*) ; unbound during cold init
-    (dolist (f *setf-compiler-macro-function-hook*)
-      (funcall f name function)))
   (with-single-package-locked-error
       (:symbol name "setting the compiler-macro-function of ~A")
+    #-sb-xc-host
+    (dolist (f *setf-fdefinition-hook*)
+      (funcall f name function))
     (setf (info :function :compiler-macro-function name) function)
     function))

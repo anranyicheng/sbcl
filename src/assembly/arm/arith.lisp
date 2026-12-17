@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -16,7 +16,6 @@
 (define-assembly-routine (signed-truncate
                           (:note "(signed-byte 32) truncate")
                           (:cost 60)
-                          (:policy :fast-safe)
                           (:translate truncate)
                           (:arg-types signed-num signed-num)
                           (:result-types signed-num signed-num))

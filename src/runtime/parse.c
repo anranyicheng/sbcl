@@ -4,7 +4,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -16,11 +16,7 @@
 #include <ctype.h>
 
 #include "genesis/sbcl.h"
-#ifdef LISP_FEATURE_WIN32
-#include "pthreads_win32.h"
-#else
 #include <signal.h>
-#endif
 #include "runtime.h"
 
 #include "globals.h"
@@ -29,7 +25,6 @@
 #include "os.h"
 #include "interrupt.h"
 #include "lispregs.h"
-#include "validate.h"
 #include "arch.h"
 #include "search.h"
 #include "thread.h"

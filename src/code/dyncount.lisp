@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -12,7 +12,7 @@
 (in-package "SB-DYNCOUNT")
 
 #|
-comments from CMU CL:
+comments from CMUCL:
   Make sure multi-cycle instruction costs are plausible.
   VOP classification.
     Make tables of %cost for benchmark X class.
@@ -462,7 +462,7 @@ comments from CMU CL:
           (/ total-count compare-total-count)
           (/ total-cost compare-total-cost))
   (flet ((frob (a b sign wot)
-           (multiple-value-bind (cost count)
+           (multiple-value-bind (count cost)
                (cost-summary (hash-difference a b))
              (unless (zerop count)
                (format t "~30<~A~>: ~13:D ~9,2F  ~5,2,2F%~%"

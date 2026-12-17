@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -79,10 +79,10 @@
                                      ,@(if object (list object)))))))
 
 (defmacro pprint-exit-if-list-exhausted ()
-  "Cause the closest enclosing use of PPRINT-LOGICAL-BLOCK to return
-   if its list argument is exhausted. Can only be used inside
-   PPRINT-LOGICAL-BLOCK, and only when the LIST argument to
-   PPRINT-LOGICAL-BLOCK is supplied."
+  "Make the closest enclosing use of PPRINT-LOGICAL-BLOCK return
+  if its list argument is exhausted. Can only be used inside
+  PPRINT-LOGICAL-BLOCK, and only when the LIST argument to
+  PPRINT-LOGICAL-BLOCK is supplied."
   (error "PPRINT-EXIT-IF-LIST-EXHAUSTED must be lexically inside ~
           PPRINT-LOGICAL-BLOCK."))
 

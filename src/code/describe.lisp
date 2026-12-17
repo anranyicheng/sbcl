@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -341,9 +341,29 @@
                   (prin1-to-line key :columns 2 :reserve 5)
                   (prin1-to-line value :columns 2 :reserve 5)))))))
 
+#-sb-doc
+(declaim (inline describe-home-section))
+(defun describe-home-section (name locative stream)
+  #-sb-doc
+  (declare (ignore name locative stream))
+  #+sb-doc
+  (let ((section-name (manual-home-section-name-and-title name locative)))
+    (when section-name
+      (format stream "~@:_User manual section: ~S" section-name))))
+
+#+sb-doc
+(defun manual-home-section-name-and-title (name locative)
+  (let ((package (find-package "SB-MANUAL")))
+    (when package
+      (when (eq locative :macro)
+        (setq locative (find-symbol "MACRO" package)))
+      (funcall (find-symbol "HOME-SECTION-NAME-AND-TITLE" package)
+               name locative))))
+
 (defmethod describe-object ((object package) stream)
   (print-standard-describe-header object stream)
   (describe-block (stream)
+    (describe-home-section (package-name object) 'package stream)
     (describe-documentation object t stream)
     (flet ((humanize (list)
              (sort (mapcar (lambda (x)
@@ -395,6 +415,8 @@
         (describe-block (stream (when by-name "~A names the ~(~A~) ~S:")
                                 name metaclass-name class)
           (describe-deprecation 'type name stream)
+          (describe-home-section name 'class stream)
+          (describe-home-section name 'structure stream)
           (describe-documentation class t stream)
           (when (sb-mop:class-finalized-p class)
             (describe-stuff "Class precedence-list"
@@ -537,6 +559,7 @@
           (format stream "~:@_Value: ~S" (symbol-value name))))
         ((not (eq kind :unknown))
          (format stream "~:@_Currently unbound.")))
+      (describe-home-section name 'variable stream)
       (describe-documentation name 'variable stream))))
 
 (defun describe-lambda-list (lambda-list stream)
@@ -580,8 +603,17 @@
            (when namestring
              (format stream "~@:_Source file: ~A" namestring))))))))
 
+(defun cleaned-up-fun-name (function)
+  (let ((name (%fun-name function)))
+    (if (and (consp name)
+             (eq (car name) 'macro-function)
+             (consp (cdr name)))
+        ;; (MACRO-FUNCTION CAS) -> CAS
+        (second name)
+        name)))
+
 (defun describe-function (name function stream)
-  (let* ((name (if function (%fun-name function) name))
+  (let* ((name (if function (cleaned-up-fun-name function) name))
          (dd (info :function :source-transform name)))
     (flet ((structures (stream)
              (when (typep dd '(cons defstruct-description))
@@ -614,7 +646,10 @@
                     (let ((fun (macro-function name)))
                       (values fun "a macro" (%fun-lambda-list fun))))
                    (t
-                    (let* ((fun (or function (fdefinition name)))
+                    (when function
+                      (setf function (unencapsulated-function function)))
+                    (let* ((fun (unencapsulated-function (or function
+                                                             (unencapsulated-function (fdefinition name)))))
                            (derived-type (and function
                                               (%fun-ftype function)))
                            (legal-name-p (legal-fun-name-p name))
@@ -680,6 +715,9 @@
                (format stream "~@:_Derived type: ~
                               ~/sb-impl:print-type-specifier/"
                        derived-type))
+             (describe-home-section name 'function stream)
+             (describe-home-section name 'generic-function stream)
+             (describe-home-section name :macro stream)
              (describe-documentation name 'function stream)
              (when (car inline)
                (format stream "~@:_Inline proclamation: ~
@@ -713,11 +751,12 @@
   (unless function
     (awhen (and (legal-fun-name-p name) (compiler-macro-function name))
       (describe-block (stream "~A has a compiler-macro:" name)
+        (describe-documentation it 'compiler-macro stream)
         (describe-documentation it t stream)
         (describe-function-source it stream)))
     ;; It seems entirely bogus to claim that, for example (SETF CAR)
     ;; has a setf expander when what we mean is that CAR has.
-    (when (and (consp name) (eq 'setf (car name)) (not (cddr name)))
+    (when (typep name '(cons (eql setf) (cons symbol null)))
       (let* ((name2 (second name))
              (expander (info :setf :expander name2)))
         (cond ((typep expander '(cons symbol))
@@ -730,7 +769,7 @@
                (describe-block (stream "~A has a complex setf-expansion:"
                                        name)
                  (describe-lambda-list (%fun-lambda-list expander) stream)
-                 (describe-documentation name2 'setf stream t)
+                 (describe-documentation name2 'setf stream)
                  (describe-function-source expander stream))))))
     (when (symbolp name)
       (describe-function `(setf ,name) nil stream))))
@@ -743,6 +782,7 @@
            (describe-block (stream "~A names a ~@[primitive~* ~]type-specifier:"
                                    name (eq kind :primitive))
              (describe-deprecation 'type name stream)
+             (describe-home-section name 'type stream)
              (describe-documentation name 'type stream (eq t fun))
              (when (functionp fun)
                (describe-lambda-list (%fun-lambda-list fun) stream)
@@ -754,6 +794,7 @@
           ((info :type :deprecated name)
            (describe-block (stream "~A names a deprecated type" name)
              (describe-deprecation 'type name stream)
+             (describe-home-section name 'type stream)
              (describe-documentation name 'type stream (eq t fun)))))))
 
 (defun describe-alien-type (name stream)
@@ -774,23 +815,23 @@
               (describe-function-source fun stream))))))))
 
 (defun describe-declaration (name stream)
-  (let ((kind (cond
-                ((member name '(ignore ignorable
-                                dynamic-extent
-                                special
-                                type ftype
-                                optimize
-                                inline notineline
-                                declaration))
-                 "a standard")
-                ((member name '(global always-bound
-                                freeze-type
-                                muffle-conditions unmuffle-conditions
-                                disable-package-locks enable-package-locks
-                                maybe-inline
-                                deprecated))
-                 "an SBCL-specific")
-                ((info :declaration :known name)
-                 "a user-defined"))))
+  (let ((kind
+          (when (info :declaration :known name)
+            (let ((package (symbol-package name)))
+              (cond ((and
+                      (or (eq name 'values)
+                          (sb-package-p package)))
+                     "an SBCL-specific")
+                    ((eq package (find-package :cl))
+                     "a standard")
+                    ((info :declaration :known name)
+                     "a user-defined"))))))
     (when kind
-      (describe-block (stream "~A names ~A declaration." name kind)))))
+      (describe-block (stream "~A names ~A declaration." name kind)
+        (describe-home-section name 'declaration stream)
+        (describe-documentation name 'declaration stream)))))
+
+(defun sb-package-p (package)
+  (let ((name (package-name package)))
+    (and (<= 3 (length name))
+         (string= "SB-" name :end2 3))))

@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -12,11 +12,6 @@
 
 (in-package "SB-VM")
 
-;;; Make a fixnum out of NUM. (I.e. shift by two bits if it will fit.)
-(defun fixnumize (num)
-  (if (fixnump num)
-      (ash num n-fixnum-tag-bits)
-      (error "~W is too big for a fixnum." num)))
 
 (declaim (inline tn-byte-offset))
 (defun tn-byte-offset (tn)
@@ -73,7 +68,7 @@
       (not (static-symbol-p symbol))
       (not (null (info :variable :wired-tls symbol)))))
 
-#+x86-64
+#+(or arm64 x86-64)
 ;;; Alien linkage entries are bundled into groups of 16. Within a group, all pointer words
 ;;; are adjacent, followed by the jump instructions corresponding to them (if relevant).
 ;;; To see why this is more favorable to the CPU, consider trying to bring 8 consecutive
@@ -83,7 +78,7 @@
 ;;; Therefore 8 entries consume 4 lines.  However the same 8 entries using separated I & D
 ;;; consume only 1 icache line and 1 dcache line, so 8 entries consume 2 lines.
 ;;; Conclusion: non-interleaving improves theoretical density in L1 cache.
-;;; Though this is conditioned for x86-64, any of the architectures could (and probably
+;;; Though conditioned for arm64 and x86-64, any of the architectures could (and probably
 ;;; should) use a piecewise linear map from alien linkage index to table element, because
 ;;; spacing data away from instructions by >1 cache line is generally the right thing.
 (symbol-macrolet ((entries-per-group 16))
@@ -93,24 +88,28 @@
        (if datap
            ;; return the address of the indirection word
            (* index-in-group sb-vm:n-word-bytes)
-           ;; return the address of the JMP instruction
+           ;; return the address of the jump instruction(s)
            (+ (* entries-per-group sb-vm:n-word-bytes) ; skip over N indirection words
-              (* index-in-group 8)))))) ; coincidentally it's 8 bytes for the JMP+padding
+              (* index-in-group 8)))))) ; 8 bytes for JMP+NOP (x86-64) or LDR+BR (arm64)
+
 
 (defun alien-linkage-index-from-addr (addr)
-  (let* ((offset (- addr alien-linkage-space-start))
-         (group-number (floor offset (* entries-per-group alien-linkage-table-entry-size)))
-         (index (* group-number entries-per-group)))
-    (dotimes (i entries-per-group) ; This is a very silly but simple technique
-      (when (or (= offset (alien-linkage-element-offset index nil))
-                (= offset (alien-linkage-element-offset index t)))
-        (return index))
-      (incf index))))
+  ;; A shorter implementation (thanks to AI) is a little too clever for me:
+  ;; (let ((offset (- addr alien-linkage-space-start)))
+  ;;   (logior (ash (logand offset -256) -4)
+  ;;           (ldb (byte 4 3) offset)))
+  (binding* ((bytes-per-group (* entries-per-group alien-linkage-table-entry-size))
+             ((group byte-offset) (floor (- addr alien-linkage-space-start) bytes-per-group)))
+    (+ (* group entries-per-group)
+       ;; Both the data half [0, 128) and stub half [128, 256) use 8-byte slots,
+       ;; so dividing by 8 and taking MOD entries-per-group maps any byte in either
+       ;; half (including the 2nd stub instruction at +4 on arm64) to 0..15.
+       (rem (ash byte-offset -3) entries-per-group))))
 
 (defun alien-linkage-index-to-addr (i &optional datap)
   (+ (alien-linkage-element-offset i datap) alien-linkage-space-start)))
 
-#-x86-64 ; alien linkage index -> address mapping is strictly linear
+#-(or arm64 x86-64) ; alien linkage index -> address mapping is strictly linear
 (symbol-macrolet ((space-end (+ alien-linkage-space-start alien-linkage-space-size)))
 ;;; the address of the linkage table entry for table index I.
 (defun alien-linkage-index-to-addr (i &optional datap)
@@ -121,9 +120,10 @@
 
 #-sb-xc-host
 (defun alien-linkage-index-from-addr (addr)
-  (ecase alien-linkage-table-growth-direction
-    (:up   (floor (- addr alien-linkage-space-start) alien-linkage-table-entry-size))
-    (:down (1- (floor (- space-end addr) space-end))))))
+  (values ; primary value only
+   (ecase alien-linkage-table-growth-direction
+     (:up   (floor (- addr alien-linkage-space-start) alien-linkage-table-entry-size))
+     (:down (floor (- space-end addr 1) alien-linkage-table-entry-size))))))
 
 
 ;;;; interfaces to IR2 conversion
@@ -166,7 +166,6 @@
 
 #-(or arm64 x86-64) (defvar *descriptor-args*)
 #-(or arm64 c-stack-is-control-stack) (defvar *non-descriptor-args*)
-#-(or x86 arm64 x86-64) (defvar *float-regs*)
 
 (defun fixed-call-arg-location (type state)
   (let* ((primtype (if (typep type 'primitive-type)
@@ -182,23 +181,20 @@
                                   (elt *descriptor-args* index))
                    (make-wired-tn primtype control-stack-sc-number (+ register-arg-count (- index max-regs)))))))
       (case (primitive-type-name primtype)
+        #+(or arm64 x86-64)
         ((double-float single-float)
          (let ((n (incf (fixed-call-args-state-float state))))
-           (if (< n (length *float-regs*))
-               (make-wired-tn primtype
-                              sc
-                              (elt *float-regs* n))
+           (if (< n float-reg-count)
+               (make-wired-tn primtype sc n)
                (descriptor))))
-        ((unsigned-byte-64 signed-byte-64)
+        ((system-area-pointer unsigned-byte-64 signed-byte-64)
          (let ((n (incf (#-c-stack-is-control-stack fixed-call-args-state-non-descriptors
                          #+c-stack-is-control-stack fixed-call-args-state-descriptors
                          state)))
                (regs #-c-stack-is-control-stack *non-descriptor-args*
                      #+c-stack-is-control-stack *descriptor-args*))
            (if (< n (length regs))
-               (make-wired-tn primtype
-                              sc
-                              (elt regs n))
+               (make-wired-tn primtype sc (elt regs n))
                (descriptor))))
         (t
          (descriptor))))))
@@ -244,12 +240,14 @@
               (t
                (make-normal-tn *fixnum-primitive-type*)))))
 
+;;; Cause an error. ERROR-CODE is the error to cause.
 (defun error-call (vop error-code &rest values)
-  "Cause an error.  ERROR-CODE is the error to cause."
+  (declare (dynamic-extent values))
   (emit-error-break vop error-trap (error-number-or-lose error-code) values))
 
+;;; Cause a continuable error. ERROR-CODE is the error to cause.
 (defun cerror-call (vop error-code &rest values)
-  "Cause a continuable error.  ERROR-CODE is the error to cause."
+  (declare (dynamic-extent values))
   (emit-error-break vop cerror-trap (error-number-or-lose error-code) values))
 
 ;;; Does the TN definitely hold *any* of the 4 pointer types
@@ -369,12 +367,18 @@
          :symbol)))
 
 (defun remove-moves (tn)
-  (or (let ((write (sb-c::tn-writes tn)))
-        (when (and write (not (tn-ref-next write)))
-          (let ((vop (tn-ref-vop write)))
-            (when (and vop (eq (vop-name vop) 'move))
-              (remove-moves (tn-ref-tn (vop-args vop)))))))
-      tn))
+  (declare (type tn tn))
+  (labels ((remove-move (tn &optional seen)
+             (or
+              (unless (member tn seen)
+                (let ((write (sb-c::tn-writes tn)))
+                  (when (and write (not (tn-ref-next write)))
+                    (let ((vop (tn-ref-vop write)))
+                      (when (and vop (eq (vop-name vop) 'move))
+                        (remove-move (tn-ref-tn (vop-args vop))
+                                     (cons tn seen)))))))
+              tn)))
+    (remove-move tn)))
 
 ;;; Note that this is a allowed to fail by returning NIL.
 ;;; So it's really testing "CERTAINLY-STACK-CONSED-P", which is
@@ -400,7 +404,7 @@
       ;; Should we try to detect a stack-consed LIST also?
       ;; I don't think that will work.
       ;; (And is there anything else interesting to try?)
-      (unless (member (vop-name vop) '(splat-word splat-small splat-any splat))
+      (unless (eq (vop-name vop) 'splat)
         (return-from stack-consed-p nil))
       (let* ((splat-input (vop-args vop))
              (splat-input-source
@@ -459,11 +463,11 @@
                (return-from potential-heap-pointer-p nil)))
            t)
          (boxed-tn-p (value-tn)
-           (let* ((prim-type (sb-c::tn-primitive-type value-tn))
-                  (scs (and prim-type
-                            (sb-c::primitive-type-scs prim-type))))
-             (or (singleton-p scs)
-                 (not (member descriptor-reg-sc-number scs))))))
+           (let ((prim-type (sb-c::tn-primitive-type value-tn)))
+             (when prim-type
+               (let ((scs (sb-c::primitive-type-scs-mask prim-type)))
+                 (or (= scs (ash 1 descriptor-reg-sc-number))
+                     (not (logbitp descriptor-reg-sc-number scs))))))))
     (when value-tn-ref
       (let ((any-pointer
               (do ((ref value-tn-ref (tn-ref-across ref)))
@@ -538,6 +542,32 @@
 (defmacro id-bits-offset () ; FIXME: could this be a constant ?
   (let ((slot (get-dsd-index layout sb-kernel::id-word0)))
     (ash (+ sb-vm:instance-slots-offset slot) sb-vm:word-shift)))
+
+(defmacro ensure-layout-id-fixup-or-imm (l)
+  ;; If not compiling to a file, then ensure we have an ID, and use it as an immediate
+  ;; operand. (If the backend can't do that due to encoding limitations, it can choose to
+  ;; use a fixup). Otherwise, if the ID is a small integer for a builtin layout - so it won't
+  ;; change - then wire it in even if compiling to a file. Otherwise, returnd a fixup.
+  `(cond ((not (sb-c::producing-fasl-file)) (ensure-layout-id ,l)) ; assign it now
+         ((typep (layout-id ,l) '(signed-byte 8)) (layout-id ,l)) ; a known small id
+         (t (make-fixup ,l :layout-id))))
+
+(defmacro layout-id-offset (layout)
+  ;; Compute offset at which you can read a layout-id from an unknown layout to see
+  ;; if it matches the ID at the depthoid of LAYOUT.
+  `(+ (id-bits-offset)
+      (ash (- (layout-depthoid ,layout) 2) 2)
+      (- instance-pointer-lowtag))) ; Answer is in bytes relative to tagged ptr
+
+;; It is both an optimization and a necessity that we use a single-bit test
+;; for these three layouts in particular, because no layout-id is stored
+;; for depthoid=1 in the ID array within a layout.
+(defun struct-typep-bit-test-p (layout)
+  (let ((name (if (symbolp layout) layout (layout-classoid-name layout))))
+    (case name
+      (condition +condition-layout-flag+)
+      (pathname  +pathname-layout-flag+)
+      (structure-object +structure-layout-flag+))))
 
 ;;; I'd like the division-by-constant-integer optimization to work
 ;;; during cross-compilation, but the algorithm to compute the magic
@@ -620,11 +650,6 @@
 
 (defun call-out-pseudo-atomic-p (vop)
   (declare (ignorable vop))
-  ;; If #+sb-safepoint, the decision to poll for a safepoint
-  ;; occurs at the end. In that case, we can not prevent stop-for-GC
-  ;; from occurring in the C code, because foreign code is allowed
-  ;; to run during GC; it just can't go back into Lisp until GC is over.
-  #-(or sb-safepoint nonstop-foreign-call)
   (loop for e = (sb-c::node-lexenv (sb-c::vop-node vop))
         then (sb-c::lexenv-parent e)
         while e
@@ -674,3 +699,44 @@
 
 (defmacro callback_wrapper_trampoline ()
     '(foreign-symbol-address "callback_wrapper_trampoline"))
+
+#+(or arm64 x86-64)
+(defun 128-reg-parts (x)
+  (sc-case x
+    (signed-128-reg
+     (values
+      (make-random-tn (sc-or-lose 'unsigned-reg) (tn-offset x))
+      (make-random-tn (sc-or-lose 'signed-reg) (1+ (tn-offset x)))))))
+
+#+(or arm64 x86-64)
+(defmacro with-128-parts ((lo hi reg &rest more) &body body)
+  (labels ((expand (regs)
+             (if regs
+                 (destructuring-bind (lo hi reg . more) regs
+                   `(multiple-value-bind (,lo ,hi) (128-reg-parts ,reg)
+                      ,(expand more)))
+                 `(assemble ()
+                    ,@body))))
+    (expand (list* lo hi reg more))))
+
+(defmacro tn-subtypep  (tn-ref type)
+  `(csubtypep (tn-ref-type ,tn-ref) (specifier-type ',type)))
+
+(defmacro tn-intersectp (tn-ref type)
+  `(types-equal-or-intersect (tn-ref-type ,tn-ref) (specifier-type ',type)))
+
+(defun immediate-value (tn)
+  (if (sc-is tn immediate)
+      (tn-value tn)
+      tn))
+
+(defun fixnum-immediate-value (tn)
+  (if (sc-is tn immediate)
+      (fixnumize (tn-value tn))
+      tn))
+
+#-fp-and-pc-standard-save
+(defun ocfp-tn (vop)
+  (let ((block (ir2-block-block (vop-block vop))))
+    (sb-c::ir2-environment-old-fp (sb-c::environment-info
+                                   (sb-c::block-environment block)))))

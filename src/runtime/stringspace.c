@@ -2,7 +2,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -18,7 +18,6 @@
 #include "genesis/vector.h"
 #include "genesis/sap.h"
 #include "globals.h"
-#include "validate.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -104,6 +103,9 @@ static int readonly_unboxed_obj_p(lispobj* obj)
 #endif
 #ifdef SIMD_PACK_256_WIDETAG
     case SIMD_PACK_256_WIDETAG:
+#endif
+#ifdef SIMD_PACK_512_WIDETAG
+    case SIMD_PACK_512_WIDETAG:
 #endif
         return 1;
     case RATIO_WIDETAG: case COMPLEX_RATIONAL_WIDETAG:

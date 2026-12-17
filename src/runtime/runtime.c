@@ -6,7 +6,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
+#include <stdarg.h>
 #ifndef LISP_FEATURE_WIN32
 #include <libgen.h>
 #endif
@@ -30,10 +31,11 @@
 #include <sys/file.h>
 #include <sys/param.h>
 #include <sys/stat.h>
-#include "runtime.h"
 #ifndef LISP_FEATURE_WIN32
 #include <sched.h>
 #else
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <shellapi.h>
 #endif
 #include <errno.h>
@@ -43,9 +45,7 @@
 #include <time.h>
 #include <sys/time.h> // for gettimeofday
 
-#ifndef LISP_FEATURE_WIN32
 #include <signal.h>
-#endif
 
 #include "runtime.h"
 #include "globals.h"
@@ -54,7 +54,6 @@
 #include "interrupt.h"
 #include "arch.h"
 #include "gc.h"
-#include "validate.h"
 #include "core.h"
 #include "lispregs.h"
 #include "thread.h"
@@ -62,12 +61,76 @@
 #include "genesis/static-symbols.h"
 #include "genesis/symbol.h"
 
+/* Make a few things callable from a C debugger in #+sb-devel.
+ * See tests/runtime-searches.test.sh. */
+#ifdef LISP_FEATURE_SB_DEVEL
+#define maybe_static
+#else
+#define maybe_static static
+#endif
+
 struct timespec lisp_init_time;
 
 static char libpath[] = "../lib/sbcl";
-char *sbcl_runtime_home;
+/*** Lisp initialization consults these. ***/
+/* "The" runtime pathname.
+ *
+ * Our 4 uses of this concept have different tolerances for what makes
+ * a usable runtime pathname:
+ *
+ * running a standalone executable: this can use any accessible
+ *   pathname that names the executable. As embedded core search runs
+ *   before any possibility of chdir(), a relative pathname can work.
+ *
+ * saving a standalone executable: for users who chdir(), an absolute
+ *   runtime pathname would be best. But if we can't get a usable
+ *   absolute runtime pathname, holding onto a relative one will work
+ *   for users who don't chdir().
+ *
+ * the fasl shebang line: we should output an absolute runtime
+ *   pathname. (But it's impossible for SBCL to know which one: e.g.,
+ *   a user could need it to be /usr/local/bin/sbcl, rather than what
+ *   that resolves to, in order to deploy a fasl to machines where
+ *   /usr/local/bin/sbcl is a regular file and the build-time resolved
+ *   pathname doesn't exist.)
+ *
+ * movability: this is the trickiest, as it's deriving names for other
+ *   files. We don't need an absolute pathname: given "./bin/sbcl", we
+ *   should be able to find "./bin/../lib/sbcl/sbcl.core" (modulo odd
+ *   OS features). And under unusual symlink arrangements (e.g.,
+ *   targeting a content-addressed file organization), we won't
+ *   benefit from a resolved pathname as a first choice.  Movability
+ *   also wants a deterministic input; some OS & libc interfaces we
+ *   have used turn out to be non-deterministic somewhere or other.
+ *
+ * We've historically tried to have this be a fully-resolved or at
+ * least absolute pathname, but that's been unnecessary (and sometimes
+ * unhelpful). Our first choice for "the runtime pathname" should be
+ * what was supplied as the first argument to execve() to start the
+ * program (or what was open()ed for the first argument to fexecve()).
+ * That pathname is not standardly available, but it is what
+ * search_for_executable() tries to reverse-engineer from argv[0] &
+ * environ. It's okay to try to absolutize it, but we shouldn't insist
+ * on an absolute pathname. */
 char *sbcl_runtime;
+/* The directory part of a runtime pathname, used as an input to
+ * Lisp's homedir search. */
+char *sbcl_runtime_home;
+/* A pathname naming the core file, either supplied in argv or found
+ * dynamically. Not necessarily absolute. */
+char *core_string;
+#ifdef LISP_FEATURE_WIN32
+    wchar_t
+#else
+    char
+#endif
+    **posix_argv;
 
+/* These are just stray globals that get frobbed during runtime
+ * startup. */
+static os_vm_offset_t embedded_core_offset;
+static int merge_core_pages;
+static bool disable_lossage_handler_p;
 
 /*
  * helper functions for dealing with command line args
@@ -84,46 +147,225 @@ copied_existing_filename_or_null(char *filename)
     }
 }
 
+/* File system search routines in this file are a bit clearer if they
+ * reuse a single buffer for successive candidates. (PATH_MAX+1) is
+ * probably derived from an old ambiguity in SUSv2 and earlier. */
+#define PATHSZ (PATH_MAX+1)
 #ifndef LISP_FEATURE_WIN32
+__attribute__((format(printf,2,3)))
+#endif
 static char *
-copied_realpath(const char *pathname)
+pathf(char *buffer, const char *fmt, ...)
 {
-    char *messy, *tidy;
-    size_t len;
-
-    /* realpath() supposedly can't be counted on to always return
-     * an absolute path, so we prepend the cwd to relative paths */
-    messy = NULL;
-    if (pathname[0] != '/') {
-        messy = checked_malloc(PATH_MAX + 1);
-        if (getcwd(messy, PATH_MAX + 1) == NULL) {
-            free(messy);
-            return NULL;
-        }
-        len = strlen(messy);
-        snprintf(messy + len, PATH_MAX + 1 - len, "/%s", pathname);
-    }
-
-    tidy = checked_malloc(PATH_MAX + 1);
-#ifdef LISP_FEATURE_ANSI_COMPLIANT_LOAD_TRUENAME
-    if (realpath((messy ? messy : pathname), tidy) == NULL) {
-        if (messy)
-            free(messy);
-        free(tidy);
+    int end;
+    va_list ap;
+    va_start(ap, fmt);
+    end = vsnprintf(buffer, PATHSZ, fmt, ap);
+    va_end(ap);
+    if (end < 0) {
+        errno = EINVAL; /* arbitrary */
         return NULL;
     }
+    /* Nothing in this file ever wants a truncated pathname. */
+    if (end >= PATHSZ) {
+        errno = ENAMETOOLONG;
+        return NULL;
+    }
+    return buffer;
+}
+
+/* When we can't find a core or homedir using dirname(sbcl_runtime),
+ * we used to try using dirname(realpath(sbcl_runtime)). But we don't
+ * need to resolve all of sbcl_runtime in this case: if sbcl_runtime
+ * is foo/sbcl, and its last component is a symlink with target
+ * bar/bin/sbcl, and that file is a regular file,
+ * dirname(foo/bar/bin/sbcl) should name the same directory as
+ * dirname(realpath(foo/sbcl)) [under a typical realpath()
+ * implementation, anyhow]. IOW, we only care about getting /a/ name
+ * for the directory containing the regular file. So we need only
+ * consider if the final component of a pathname is a symlink, and if
+ * so, replace it or the whole pathname with the target.
+ *
+ * This can be expected to perform fewer system calls than realpath(),
+ * and can work for a relative pathname when the cwd is
+ * inaccessible. But it does make for longer & uglier pathnames if
+ * symlink targets start with dot-slash or dot-dot-slash. Non-static
+ * because Lisp calls this in homedir search. */
+#ifndef LISP_FEATURE_WIN32
+/* Destructively tidy a pathname: coalesce consecutive slashes & remove
+ * dot components. Don't remove dotdot, since we don't know what a
+ * predecessor component means. This is meant to help sb_destpath()
+ * avoid exhausting a char[PATH_MAX] buffer. */
+maybe_static size_t
+tidy_pathname(char *buffer)
+{
+    char *in = buffer, *out = buffer;
+    size_t cend;
+
+    if (in[0] == '/')
+        ++out;
+
+    while (in += strspn(in, "/"), *in) {
+        cend = strcspn(in, "/");
+        if (cend == 1 && *in == '.') {
+            in += 1;
+            continue;
+        }
+        if (out > buffer && *(out-1) != '/')
+            *(out++) = '/';
+        memmove(out, in, cend);
+        out += cend;
+        in += cend;
+    }
+
+    *out = 0;
+    return (size_t)(out - buffer);
+}
+
+char *
+sb_destpath(const char *pathname, char *result)
+{
+    if (!pathname)
+        return NULL;
+    if (!result) {
+        char buffer[PATHSZ];
+        if (sb_destpath(pathname, buffer))
+            return copied_string(buffer);
+        return NULL;
+    }
+
+    char target[PATHSZ];
+    ssize_t tlen;
+    int symloop_max;
+
+    if (!pathf(result, "%s", pathname))
+        return NULL;
+    tidy_pathname(result);
+    /* If the OS says there is no SYMLOOP_MAX, that's nice for its
+     * users, but we gotta do something to prevent cycling. */
+    if ((symloop_max = sysconf(_SC_SYMLOOP_MAX)) == -1)
+        symloop_max = 32; /* arbitrary */
+
+    for (int i = 0; i <= symloop_max; i++) {
+        tlen = readlink(result, target, sizeof(target)-1);
+        switch (tlen) {
+        case -1:
+            if (errno == EINVAL) /* Not a symlink: we're done. */
+                return result;
+            return NULL;
+        case 0:
+            /* When a symlink target is empty: a conforming POSIX OS
+             * must either fail the pathname resolution, or treat the
+             * symlink as denoting a directory. We use this routine
+             * for resolving sbcl_runtime, which must name a
+             * non-directory, so we need not accept this case. */
+            errno = ENOENT;
+            return NULL;
+        default:
+            target[tlen] = 0;
+            tlen = tidy_pathname(target);
+            /* Another impossible case: if the target was "./" before
+             * tidying, tlen will be 0 now. */
+            if (tlen == 0) {
+                errno = ENOENT;
+                return NULL;
+            }
+            if (target[0] == '/')
+                memmove(result, target, tlen+1);
+            else {
+                char *slash = strrchr(result, '/');
+                char *start = (slash) ? slash+1 : result;
+                ssize_t prefix_len = (ssize_t)(start - result);
+                if (prefix_len + tlen >= PATH_MAX) {
+                    /* We could fallback to realpath() if we've seen
+                     * targets starting in ../ I guess. */
+                    errno = ENAMETOOLONG;
+                    return NULL;
+                }
+                memmove(start, target, tlen+1);
+            }
+        }
+    }
+    errno = ELOOP;
+    return NULL;
+}
 #else
-    // I don't know why avoiding realpath shouldn't be the default behavior
-    // but I'm sure some user would complain if it were.
-    strcpy(tidy, (messy ? messy : pathname));
-#endif
+/* TODO: Windows symlinks. This routine is currently only used in the
+ * fallback cases in core and homedir searches, and the first argument
+ * is sbcl_runtime. In that context, I guess there's a chance that we
+ * have not found some file relative to argv[0], but might find it
+ * relative to sbcl_runtime. (But maybe things should just work
+ * differently on Windows? The relationship between argv[0], an
+ * absolutized version of argv[0], and GetModuleFileName() may be
+ * different enough.) */
+char *
+sb_destpath(const char *pathname, char *result)
+{
+    if (!pathname)
+        return NULL;
+    if (!result) {
+        char buffer[PATHSZ];
+        if (sb_destpath(pathname, buffer))
+            return copied_string(buffer);
+        return NULL;
+    }
 
-    if (messy)
-        free(messy);
-
-    return tidy;
+    return pathf(result, "%s", pathname);
 }
 #endif /* LISP_FEATURE_WIN32 */
+
+
+/* Convert path to an absolute pathname only if path is relative and
+ * absolutizing will yield an accessible pathname. Otherwise return
+ * NULL: we only use this for sbcl_runtime, and mean to tolerate the
+ * possibility of an inaccessible cwd. */
+maybe_static char*
+maybe_absolutize(const char *path, char *buffer) {
+     /* NULL and "" are not POSIX pathnames, anyhow. */
+    if (!path || !(*path))
+        return NULL;
+    if (!buffer) {
+        char buffer[PATHSZ];
+        if (!maybe_absolutize(path, buffer))
+            return NULL;
+        return copied_string(buffer);
+    }
+
+#ifndef LISP_FEATURE_WIN32
+    if (path[0] == '/')
+        return NULL;
+    if (!getcwd(buffer, PATHSZ))
+        return NULL;
+    /* Some Unices are willing to produce an inaccessible cwd. IDK if
+     * Windows might do likewise, but we don't call this there. */
+    if (access(buffer, X_OK) == -1)
+        return NULL;
+    size_t len1 = strlen(buffer);
+    bool rootp = (len1 == 1 && buffer[0] == '/');
+    size_t len2 = strlen(path);
+    if ((len1 + len2 + ((rootp)?1:2)) > PATH_MAX)
+        return NULL;
+    if (!rootp)
+        buffer[len1++] = '/';
+    strncpy(buffer+len1, path, len2+1);
+    tidy_pathname(buffer);
+    return buffer;
+#else
+    char *cp;
+    int ret = GetFullPathNameA(path, PATHSZ, buffer, &cp);
+    if (ret == 0 || ret >= PATHSZ) {
+        /* As this is not a POSIX API function, when it fails, it
+         * doesn't set errno. (I'm not sure when it can fail: I think
+         * it's more like MERGE-PATHNAMES than getcwd()+<string>.) */
+        errno = EINVAL;
+        return NULL;
+    }
+    /* This is the semantic analogue of (path[0]=='/') for Unix. */
+    if (strcmp(path, buffer) == 0)
+        return NULL;
+    return buffer;
+#endif /* LISP_FEATURE_WIN32 */
+}
 
 /* miscellaneous chattiness */
 
@@ -183,106 +425,125 @@ distribution for more information.\n\
 ", SBCL_VERSION_STRING);
 }
 
-/* Look for a core file to load, first in the directory named by the
- * SBCL_HOME environment variable, then in a hardcoded default
- * location.  Returns a malloced copy of the core filename. */
+/* See SB-MANUAL:@FINDING-PARTS-OF-SBCL. Returns a malloced copy of
+ * the core filename. */
 static char *
 search_for_core ()
 {
     char *env_sbcl_home = getenv("SBCL_HOME");
     char *lookhere;
     char *stem = "/sbcl.core";
-    char *core;
+    char *core = NULL;
     struct stat filename_stat;
 
-    if (!(env_sbcl_home && *env_sbcl_home) ||
-        stat(env_sbcl_home, &filename_stat))
-        env_sbcl_home = sbcl_runtime_home;
-    lookhere = (char *) calloc(strlen(env_sbcl_home) +
-                               strlen(libpath) +
-                               strlen(stem) +
-                               1,
-                               sizeof(char));
-    sprintf(lookhere, "%s%s%s", env_sbcl_home, libpath, stem);
-    core = copied_existing_filename_or_null(lookhere);
+    /* Try $SBCL_HOME/sbcl.core */
+    if (env_sbcl_home && *env_sbcl_home &&
+        !stat(env_sbcl_home, &filename_stat)) {
+        lookhere = (char *) calloc(strlen(env_sbcl_home) +
+                                   strlen(stem) +
+                                   1,
+                                   sizeof(char));
+        sprintf(lookhere, "%s%s", env_sbcl_home, stem);
+        core = copied_existing_filename_or_null(lookhere);
+        free(lookhere);
+    }
 
-    if (core) {
+    /* Try <sbcl-bin-dir>/../lib/sbcl/sbcl.core */
+    if (!core) {
+        lookhere = (char *) calloc(strlen(sbcl_runtime_home) +
+                                   strlen(libpath) +
+                                   strlen(stem) +
+                                   1,
+                                   sizeof(char));
+        sprintf(lookhere, "%s%s%s", sbcl_runtime_home, libpath, stem);
+        core = copied_existing_filename_or_null(lookhere);
         free(lookhere);
-    } else {
+    }
+
+    /* Try <sbcl-bin-dir>/sbcl.core */
+    if (!core) {
+        lookhere = (char *) calloc(strlen(sbcl_runtime_home) +
+                                   strlen(stem) +
+                                   1,
+                                   sizeof(char));
+        sprintf(lookhere, "%s%s", sbcl_runtime_home, stem);
+        core = copied_existing_filename_or_null(lookhere);
         free(lookhere);
-        core = copied_existing_filename_or_null ("sbcl.core");
-        if (!core) {
-            lookhere = (char *) calloc(strlen(env_sbcl_home) +
-                                       strlen(stem) +
-                                       1,
-                                       sizeof(char));
-            sprintf(lookhere, "%s%s", env_sbcl_home, stem);
-            core = copied_existing_filename_or_null (lookhere);
-            if (core) {
-                free(lookhere);
-            } else {
-                return NULL;
-            }
-        }
+    }
+
+    /* Try ./sbcl.core */
+    if (!core) {
+        core = copied_existing_filename_or_null("sbcl.core");
     }
 
     return core;
 }
 
-/* Try to find the path to an executable from argv[0], this is only
- * used when os_get_runtime_executable_path() returns NULL */
+/* Try to find the path to an executable from argv[0]. */
 #ifdef LISP_FEATURE_WIN32
-static char *
-search_for_executable(const char *argv0)
+maybe_static char *
+search_for_executable(const char *argv0, char *buffer)
 {
+    /* We probably should do this on Windows, too. I think
+     * SearchPathW() is the Win32 routine for it. */
     return NULL;
 }
 #else /* LISP_FEATURE_WIN32 */
-static char *
-search_for_executable(const char *argv0)
+maybe_static char *
+search_for_executable(const char *argv0, char *buffer)
 {
-    char *search, *start, *end, *buf;
+    if (buffer == NULL) {
+        char buffer[PATHSZ];
+        if (search_for_executable(argv0, buffer))
+            return copied_string(buffer);
+        return NULL;
+    }
+    /* We've always used F_OK here. Should it be X_OK? */
+    int accmode = F_OK;
+    char const *slash, *start;
+
+    /* Paranoia, but these are possible. */
+    if (!argv0 || !(*argv0) || strlen(argv0) > PATH_MAX)
+        return NULL;
 
     /* If argv[0] contains a slash then it's probably an absolute path
      * or relative to the current directory, so check if it exists. */
-    if (strchr(argv0, '/') != NULL && access(argv0, F_OK) == 0)
-        return copied_realpath(argv0);
+    if ((slash = strchr(argv0, '/')) != NULL && access(argv0, accmode) == 0)
+        return pathf(buffer, "%s", argv0);
 
     /* Bail on an absolute path which doesn't exist */
     if (argv0[0] == '/')
         return NULL;
 
-    /* Otherwise check if argv[0] exists relative to any directory in PATH */
-    search = getenv("PATH");
-    if (search == NULL)
-        return NULL;
-    search = copied_string(search);
-    buf = checked_malloc(PATH_MAX + 1);
-    for (start = search; (end = strchr(start, ':')) != NULL; start = end + 1) {
-        *end = '\0';
-        snprintf(buf, PATH_MAX + 1, "%s/%s", start, argv0);
-        if (access(buf, F_OK) == 0) {
-            free(search);
-            search = copied_realpath(buf);
-            free(buf);
-            return search;
-        }
-    }
-    /* The above for-loop fails to process the last part of PATH if PATH does
-     * not end with ':'. We may consider appending an extra ':' to the end of
-     * SEARCH.  -- houjingyi 2013-05-24 */
-    if (start != NULL && *start != '\0') {
-        snprintf(buf, PATH_MAX + 1, "%s/%s", start, argv0);
-        if (access(buf, F_OK) == 0) {
-            free(search);
-            search = copied_realpath(buf);
-            free(buf);
-            return search;
-        }
-    }
+    /* Otherwise check if argv[0] exists relative to any directory in
+     * PATH. Note that this is deliberately looser than standard POSIX
+     * shell rules, because some shells will consult $PATH even for
+     * argv0 values containing slashes. */
+    start = getenv("PATH");
+    while (start) {
+        size_t len;
+        int len2;
+        char const *end;
 
-    free(search);
-    free(buf);
+        end = strchr(start, ':');
+        /* This can be zero; POSIX says an empty $PATH component
+         * "indicates the current working directory". */
+        len = end ? (size_t)(end - start) : strlen(start);
+        /* If the component ends in "/", don't insert a slash. */
+        len2 = (len == 0 || start[len-1] == '/') ? 0 : 1;
+        if (len < PATHSZ &&
+            pathf(buffer, "%.*s%.*s%s", (int)len, start, (int)len2, "/", argv0) &&
+            access(buffer, accmode) == 0)
+            return buffer;
+
+        start = end ? end + 1 : NULL;
+    }
+    /* Might we have been started as if by execl('sbcl', ...) with a
+     * $PATH that does not indicate the cwd? Who knows? (But don't
+     * check again if there's a slash; we did that already.) */
+    if (!slash && access(argv0, accmode) == 0)
+        return pathf(buffer, "%s", argv0);
+
     return NULL;
 }
 #endif /* LISP_FEATURE_WIN32 */
@@ -318,14 +579,6 @@ parse_size_arg(char *arg, char *arg_name)
   return res;
 }
 
-#ifdef LISP_FEATURE_WIN32
-    wchar_t
-#else
-    char
-#endif
-    **posix_argv;
-
-char *core_string;
 
 static void print_environment(int argc, char *argv[], char *envp[])
 {
@@ -343,7 +596,6 @@ static void print_environment(int argc, char *argv[], char *envp[])
     }
 }
 
-char * sb_realpath (char *);
 char *dir_name(char *path) {
     if (path == NULL)
         return NULL;
@@ -610,88 +862,126 @@ parse_argv(struct memsize_options memsize_options,
     return o;
 }
 
-void dyndebug_init(void);
-
-int
-initialize_lisp(int argc, char *argv[], char *envp[])
+/* Configure many globals that can be set from or affected by argv,
+ * environ, our runtime file's contents, or other file system
+ * state. At present, these are:
+ *
+ * dynamic_space_size
+ * thread_control_stack_size
+ * dynamic_values_bytes
+ * noinform (techically a struct member, but it's the only member)
+ * lossage_handler
+ * lose_on_corruption_p
+ * sbcl_runtime
+ * sbcl_runtime_home
+ * posix_argv
+ * core_string
+ * embedded_core_offset
+ * merge_core_pages
+ * disable_lossage_handler_p
+ */
+void
+dynamic_init(int argc, char **argv, char **envp)
 {
-#ifdef LISP_FEATURE_WIN32
-    /* Exception handling support structure. Evil Win32 hack. */
-    struct lisp_exception_frame exception_frame;
-#endif
-#ifdef LISP_FEATURE_UNIX
-#ifdef LISP_FEATURE_OS_PROVIDES_CLOCK_GETTIME
-    clock_gettime(
-#ifdef LISP_FEATURE_LINUX
-        CLOCK_MONOTONIC_COARSE
-#else
-        CLOCK_MONOTONIC
-#endif
-        , &lisp_init_time);
-#else
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    lisp_init_time.tv_sec = tv.tv_sec;
-    lisp_init_time.tv_nsec = tv.tv_usec * 1000;
-#endif
-#endif
-
-    /* the name of the core file we're to execute. Note that this is
-     * a malloc'ed string which should be freed eventually. */
     char *core = 0;
 
-    os_vm_offset_t embedded_core_offset = 0;
+    embedded_core_offset = 0;
+    merge_core_pages = -1; /* means "default" */
+    disable_lossage_handler_p = 0; /* boolean false */
 
     struct memsize_options memsize_options;
     memsize_options.present_in_core = 0;
-    extern void sb_query_os_page_size();
-    sb_query_os_page_size();
-
-    bool have_hardwired_spaces = os_preinit(argv, envp);
-
-    interrupt_init();
-#ifdef LISP_FEATURE_UNIX
-    /* Use SETMASK instead of BLOCK to clear the inhereted sigmask. */
-    thread_sigmask(SIG_SETMASK, &blockable_sigset, 0);
-#endif
 
     /* Check early to see if this executable has an embedded core,
-     * which also populates runtime_options if the core has runtime
-     * options */
-    sbcl_runtime = os_get_runtime_executable_path();
-    if (sbcl_runtime) {
-        os_vm_offset_t offset = search_for_embedded_core(sbcl_runtime, &memsize_options);
+     * which also populates memsize_options if the core has runtime
+     * options. */
+    char *os_pn, *fs_pn = NULL;
+    os_vm_offset_t offset;
+    if ((os_pn = os_get_runtime_executable_path())) {
+        offset = search_for_embedded_core(os_pn, &memsize_options);
         if (offset != -1) {
-            core = sbcl_runtime;
+            core = os_pn;
             embedded_core_offset = offset;
         }
     }
 
-    if (!core) {
-        char *exe_path = search_for_executable(argv[0]);
-        if (exe_path && !(sbcl_runtime && strcmp(sbcl_runtime, exe_path) == 0)) {
-            os_vm_offset_t offset = search_for_embedded_core(exe_path, &memsize_options);
+    /* The OS method can return the dynamic linker's pathname if we're
+     * invoked by '/lib/ld.so <executable>'. So try one found in $PATH
+     * when it's not the same string we got from the OS. */
+    if (!core && (fs_pn = search_for_executable(argv[0], NULL))) {
+        /* os_pn & fs_pn can be different pathnames for the same file;
+         * even if so, we still want to do search_for_embedded_core()
+         * again, because maybe we can't open os_pn but can fs_pn. */
+        if (!os_pn || strcmp(os_pn, fs_pn)) {
+            offset = search_for_embedded_core(fs_pn, &memsize_options);
             if (offset != -1) {
-                free(core);
-                sbcl_runtime = exe_path;
-                core = exe_path;
+                core = fs_pn;
                 embedded_core_offset = offset;
-            } else {
-                if (!sbcl_runtime)
-                    sbcl_runtime = exe_path;
-                else
-                    free(exe_path);
             }
-        } else {
-            free(exe_path);
         }
     }
+    /* We prefer the result from search_for_executable(), because
+     * os_get_runtime_executable_path() has messy edge cases across
+     * Unices. But we need to use os_pn on Windows: we don't do
+     * search_for_executable() there, and may have fewer reasons to
+     * mistrust GetModuleFileNameA(). */
+    sbcl_runtime = NULL;
+    if (fs_pn) { /* Note: this currently never happens on Windows. */
+        sbcl_runtime = fs_pn;
+        if (os_pn != core) {
+            free(os_pn);
+            os_pn = NULL;
+        }
+    } else {
+        sbcl_runtime = os_pn;
+    }
+    /* fs_pn can be relative. Can os_pn? Who knows? */
+    {
+        char abspath[PATHSZ];
+        if (maybe_absolutize(sbcl_runtime, abspath)) {
+            if (os_pn != core) {
+                free(os_pn); /* But hold onto fs_pn a little longer */
+                os_pn = NULL;
+            }
+            sbcl_runtime = copied_string(abspath);
+        }
+    }
+    sbcl_runtime_home = NULL;
+#ifndef LISP_FEATURE_WIN32
+    /* Use argv[0] as a pathname naming the runtime if and only if
+     * search_for_executable(argv[0],...) found it to exist. (Or if we
+     * found a core in os_pn. This is solely for backward
+     * compatibility; it seems fishy to support standalone executables
+     * relying on homedir discovery: who's putting standalone
+     * executables next to their 'sbcl' binary?) */
+    if ((fs_pn && strcmp(fs_pn, argv[0]) == 0) || (os_pn && os_pn == core))
+        /* Should we tidy_pathname() a copy of argv[0] first?
+         * Movability has historically used argv[0] verbatim here, so
+         *
+         * $ cd /usr/local/bin
+         * $ .////./sbcl --noinform --quit                      \
+         *      --eval '(format t "~A~%" sb-sys::*core-string*)'
+         * .////./../lib/sbcl/sbcl.core
+         *
+         * This also affects the defaulted homedir, except that Lisp
+         * pathname parsing coalesces consecutive slashes. */
+        sbcl_runtime_home = dir_name(argv[0]);
+    if (fs_pn != sbcl_runtime && fs_pn != core)
+        free(fs_pn);
+#else
+    /* TODO: figure out whether this is fishy on Windows too. */
+    sbcl_runtime_home = dir_name(argv[0]);
+#endif /* LISP_FEATURE_WIN32 */
+    if (!sbcl_runtime_home)
+        sbcl_runtime_home = dir_name(sbcl_runtime);
+    if (!sbcl_runtime_home)
+        sbcl_runtime_home = libpath;
 
-    if (!(sbcl_runtime_home = dir_name(argv[0])))
-        if (!(sbcl_runtime_home = dir_name(sbcl_runtime)))
-            sbcl_runtime_home = libpath;
-
+    /* We ought to pick a style: pass down and/or return structs, or
+     * just clobber globals, (parse_argv() does all 3.) */
     struct cmdline_options options = parse_argv(memsize_options, argc, argv, envp, core);
+    disable_lossage_handler_p = options.disable_lossage_handler_p;
+    merge_core_pages = options.merge_core_pages;
 
     /* Align down to multiple of page_table page size, and to the appropriate
      * stack alignment. */
@@ -701,14 +991,6 @@ initialize_lisp(int argc, char *argv[], char *envp[])
 #endif
     thread_control_stack_size &= ~(sword_t)(CONTROL_STACK_ALIGNMENT_BYTES-1);
 
-    os_init();
-    dyndebug_init();
-    // FIXME: if the 'have' flag is 0 and you've disabled disabling of ASLR
-    // then we haven't done an exec(), nor unmapped the mappings that were obtained
-    // already obtained (if any) so it is unhelpful to try again here.
-    if (!have_hardwired_spaces) allocate_hardwired_spaces(1);
-    gc_init();
-
     /* If no core file was specified, look for one. */
     core = options.core;
     if (!core && !(core = search_for_core())) {
@@ -716,7 +998,7 @@ initialize_lisp(int argc, char *argv[], char *envp[])
       if (sbcl_runtime) {
         if (sbcl_runtime_home != libpath)
             free(sbcl_runtime_home);
-        char* real = sb_realpath(sbcl_runtime);
+        char* real = sb_destpath(sbcl_runtime, NULL);
         if (!real)
           goto lose;
         sbcl_runtime_home = dir_name(real);
@@ -734,11 +1016,6 @@ initialize_lisp(int argc, char *argv[], char *envp[])
     if (embedded_core_offset)
         lisp_startup_options.noinform = 1;
 
-    if (!lisp_startup_options.noinform) {
-        print_banner();
-        fflush(stdout);
-    }
-
     if (embedded_core_offset == 0) {
         /* Here we make a last attempt at recognizing an embedded core,
          * so that a file with an embedded core is a valid argument to
@@ -752,24 +1029,85 @@ initialize_lisp(int argc, char *argv[], char *envp[])
             embedded_core_offset = offset;
     }
 
+    /* Pass core filename and the processed argv into Lisp. They'll
+     * need to be processed further there, to do locale conversion.
+     */
+    core_string = core;
+    posix_argv = options.argv;
+}
+
+void dyndebug_init(void);
+
+int
+initialize_lisp(int argc, char *argv[], char *envp[])
+{
+#ifdef LISP_FEATURE_WIN32
+    /* Exception handling support structure. Evil Win32 hack. */
+    struct lisp_exception_frame exception_frame;
+#endif
+#ifdef LISP_FEATURE_UNIX
+#ifdef LISP_FEATURE_OS_PROVIDES_CLOCK_GETTIME
+    clock_gettime(CLOCK_MONOTONIC, &lisp_init_time);
+#else
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    lisp_init_time.tv_sec = tv.tv_sec;
+    lisp_init_time.tv_nsec = tv.tv_usec * 1000;
+#endif
+#endif
+
+    extern void sb_query_os_page_size();
+    sb_query_os_page_size();
+
+    bool have_hardwired_spaces = os_preinit(argv, envp);
+
+    interrupt_init();
+#ifdef LISP_FEATURE_UNIX
+    /* Use SETMASK instead of BLOCK to clear the inhereted sigmask. */
+    thread_sigmask(SIG_SETMASK, &blockable_sigset, 0);
+#endif
+
+    dynamic_init(argc, argv, envp);
+    os_init();
+    dyndebug_init();
+    // FIXME: if the 'have' flag is 0 and you've disabled disabling of ASLR
+    // then we haven't done an exec(), nor unmapped the mappings that were obtained
+    // already obtained (if any) so it is unhelpful to try again here.
+    if (!have_hardwired_spaces) allocate_hardwired_spaces(1);
+    gc_init();
+
+    if (!lisp_startup_options.noinform) {
+        print_banner();
+        fflush(stdout);
+    }
+
     globals_init();
 
     /* Doing this immediately after the core has been located
      * and before any random malloc() calls occur improves the chance
      * of mapping dynamic space at our preferred address (if movable).
      * If not movable, it was already mapped in allocate_spaces(). */
+    /* (How seriously should we worry "random malloc() calls" before
+     * we get here? There will have been several in dynamic_init();
+     * interrupt_init() can calloc(); gc_init() calloc()s. And any
+     * preceding stdio usage might have malloc()ed too.) */
     struct initfunctions initfun
-        = load_core_file(core, embedded_core_offset, options.merge_core_pages);
+        = load_core_file(core_string, embedded_core_offset, merge_core_pages);
     if (!initfun.lispfun) lose("couldn't find initial function");
 
 #if defined(SVR4) || defined(__linux__) || defined(__NetBSD__) || defined(__HAIKU__)
     tzset();
 #endif
 
-    if (!options.disable_lossage_handler_p)
+    if (!disable_lossage_handler_p)
         enable_lossage_handler();
 
-    ensure_undefined_alien();
+#ifdef LISP_FEATURE_OS_PROVIDES_DLOPEN
+    // Address of undefined_alien is unimportant so leave it until last to allocate
+    undefined_alien_address =
+        os_alloc_gc_space(0, MOVABLE|IS_GUARD_PAGE, NULL, os_reported_page_size);
+    if (!undefined_alien_address) lose("could not allocate guard page for undefined alien");
+#endif
     os_link_runtime(initfun.c_linkage_vector, initfun.c_linkage_count);
 
 #ifdef LISP_FEATURE_IMMOBILE_SPACE
@@ -798,48 +1136,8 @@ initialize_lisp(int argc, char *argv[], char *envp[])
     wos_install_interrupt_handlers(&exception_frame);
 #endif
 
-    /* Pass core filename and the processed argv into Lisp. They'll
-     * need to be processed further there, to do locale conversion.
-     */
-    core_string = core;
-    posix_argv = options.argv;
-
     create_main_lisp_thread(initfun.lispfun);
     return 0;
 }
 
 int lisp_gc_strategy_id() { return GC_STRATEGY_ID; }
-
-/**
- * Convert UTF-8 to UCS4 assuming adequate output space and well-formed input.
- *  input -  pointer to UTF-8 octets
- *  in_len - number of octets to process
- *  output - VECTOR-SAP of the resulting Lisp SIMPLE-CHARACTER-STRING
- * Returns the number of UCS4 characters placed into 'output'
- */
-size_t utf8_into_simple_character_string(const uint8_t* input, size_t in_len, uint32_t* output)
-{
-    const uint8_t* in = input;
-    const uint8_t* end = input + in_len;
-    uint32_t* out_start = output;
-
-    while (in < end) {
-        uint8_t first = *in++;
-        uint32_t c; // codepoint
-        if (first < 0x80) { // 1-byte sequence (0xxxxxxx)
-            c = first;
-        } else if (first < 0xE0) { // 2-byte sequence (110xxxxx 10xxxxxx)
-            c = ((first & 0x1F) << 6) | (in[0] & 0x3F);
-            in += 1;
-        } else if (first < 0xF0) { // 3-byte sequence (1110xxxx 10xxxxxx 10xxxxxx)
-            c = ((first & 0x0F) << 12) | ((in[0] & 0x3F) << 6) | (in[1] & 0x3F);
-            in += 2;
-        } else { // 4-byte sequence (11110xxx 10xxxxxx 10xxxxxx 10xxxxxx)
-            c = ((first & 0x07) << 18) | ((in[0] & 0x3F) << 12)
-              | ((in[1] & 0x3F) << 6) | (in[2] & 0x3F);
-            in += 3;
-        }
-        *output++ = c;
-    }
-    return output - out_start;
-}

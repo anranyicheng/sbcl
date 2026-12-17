@@ -5,7 +5,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -20,7 +20,9 @@
 (defparameter *evaluator-mode* :compile
   "Toggle between different evaluator implementations. If set to :COMPILE,
 an implementation of EVAL that calls the compiler will be used. If set
-to :INTERPRET, an interpreter will be used.")
+to :INTERPRET, an interpreter will be used. :INTERPRET is a valid
+value only if SBCL has been compiled with either the `sb-eval` or the
+`sb-fasteval` feature.")
 (declaim (always-bound *evaluator-mode*))
 
 ;;; If this is bound before the debugger is invoked, it is used as the stack
@@ -191,7 +193,7 @@ to :INTERPRET, an interpreter will be used.")
 
 ;;;; the COLLECT macro
 ;;;;
-;;;; comment from CMU CL: "the ultimate collection macro..."
+;;;; comment from CMUCL: "the ultimate collection macro..."
 
 ;;; helper function for COLLECT, which becomes the expander of the
 ;;; MACROLET definitions created by COLLECT if collecting a list
@@ -925,6 +927,8 @@ NOTE: This interface is experimental and subject to change."
   (labels ((replace-symbols (expr)
              (typecase expr
                (null expr)
+               (keyword
+                (concatenate 'string ":" (symbol-name expr)))
                (symbol
                 (symbol-name expr))
                (cons
@@ -1063,7 +1067,7 @@ NOTE: This interface is experimental and subject to change."
                                                "-"))
                        identity
                        pretty-ir-printer)
-                      &rest slot-descs)
+                      &body slot-descs)
   (let ((first? t)
         maybe-print-space
         (reversed-prints nil))
@@ -1081,26 +1085,31 @@ NOTE: This interface is experimental and subject to change."
               (t
                (let ((sname (first slot-desc))
                      (test t))
-                 (collect ((stuff))
-                   (do ((option (rest slot-desc) (cddr option)))
-                       ((null option)
-                        (push `(let ((,sname ,(sref sname)))
-                                 (when ,test
-                                   ,maybe-print-space
-                                   ,@(or (stuff)
-                                         `((defprinter-prin1
-                                             ',sname ,sname stream)))))
-                              reversed-prints))
-                     (case (first option)
-                       (:prin1
-                        (stuff `(defprinter-prin1
-                                  ',sname ,(second option) stream)))
-                       (:princ
-                        (stuff `(defprinter-princ
-                                  ',sname ,(second option) stream)))
-                       (:test (setq test (second option)))
-                       (t
-                        (error "bad option: ~S" (first option)))))))))))
+                 (multiple-value-bind (sname sref)
+                     (if (consp sname)
+                         (values (first sname)
+                                 `(,(second sname) structure))
+                         (values sname (sref sname)))
+                  (collect ((stuff))
+                    (do ((option (rest slot-desc) (cddr option)))
+                        ((null option)
+                         (push `(let ((,sname ,sref))
+                                  (when ,test
+                                    ,maybe-print-space
+                                    ,@(or (stuff)
+                                          `((defprinter-prin1
+                                                ',sname ,sname stream)))))
+                               reversed-prints))
+                      (case (first option)
+                        (:prin1
+                         (stuff `(defprinter-prin1
+                                     ',sname ,(second option) stream)))
+                        (:princ
+                         (stuff `(defprinter-princ
+                                     ',sname ,(second option) stream)))
+                        (:test (setq test (second option)))
+                        (t
+                         (error "bad option: ~S" (first option))))))))))))
     (let ((normal-printer `(pprint-logical-block (stream nil)
                              (print-unreadable-object (structure
                                                        stream
@@ -1213,8 +1222,8 @@ NOTE: This interface is experimental and subject to change."
 
 ;;; Without a proclaimed type, the call is "untrusted" and so the compiler
 ;;; would generate a post-call check that the function did not return.
-(declaim (ftype (function (t t t t t) nil) deprecation-error))
-(define-error-wrapper deprecation-error (software version namespace name replacements)
+(declaim (ftype (function (t t t t t) nil) %deprecation-error))
+(define-error-wrapper %deprecation-error (software version namespace name replacements)
   (error 'deprecation-error
          :namespace namespace
          :name name
@@ -1267,7 +1276,7 @@ NOTE: This interface is experimental and subject to change."
 ;;; When you deprecate something, note it here till it is fully gone: makes it
 ;;; easier to keep things progressing orderly. Also add the relevant section
 ;;; (or update it when deprecation proceeds) in the manual, in
-;;; deprecated.texinfo.
+;;; SB-MANUAL:@DEPRECATION.
 ;;;
 ;;; EARLY:
 ;;; - SOCKINT::WIN32-BIND                          since 1.2.10 (03/2015)    -> Late: 08/2015
@@ -1292,7 +1301,7 @@ NOTE: This interface is experimental and subject to change."
         (set-closure-name
          (lambda (&rest args)
            (declare (ignore args))
-           (deprecation-error software version 'function name replacement-spec))
+           (%deprecation-error software version 'function name replacement-spec))
          t
          name)))
 
@@ -1300,7 +1309,7 @@ NOTE: This interface is experimental and subject to change."
     (software version name replacement-spec)
   (sb-c::%define-symbol-macro
    name
-   `(deprecation-error
+   `(%deprecation-error
      ,software ,version 'variable ',name
      (list ,@(mapcar
               (lambda (replacement)

@@ -1,7 +1,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -422,36 +422,6 @@
       (print-unreadable-object (obj stream :type t)
         (prin1 (fun-name obj) stream))))
 
-;;; Return approximately a type specifier for LAMBDA-LIST.
-;;; e.g. after doing (DEFUN FOO (A B) ...), you want (FUNCTION (T T) *)
-;;; This is mainly to get accurate information from DESCRIBE
-;;; when properly hooked in.
-;;; FIXME: this returns T for all &OPTIONAL and &KEY args.
-(defun approximate-proto-fn-type (lambda-list bound-symbols)
-  (declare (notinline member cons))
-  (labels ((recurse (list var-index &aux (elt (car list)))
-             (unless (or (eq elt '&aux) (null list))
-               (let ((ll-keyword-p (member elt lambda-list-keywords))
-                     (rest (cdr list)))
-                 (cons (cond (ll-keyword-p elt)
-                             ((not var-index) 't)
-                             (t
-                              (acond ((cdr (svref bound-symbols var-index))
-                                      (type-specifier it))
-                                     (t t))))
-                       (if (eq elt '&key)
-                           (keys rest)
-                           (recurse rest
-                                    (and var-index
-                                         (not ll-keyword-p)
-                                         (1+ var-index))))))))
-           (keys (list &aux (elt (car list)))
-             (unless (or (eq elt '&aux) (null list))
-               (cons (cond ((member elt lambda-list-keywords) elt)
-                           (t `(,(parse-key-arg-spec elt) t)))
-                     (keys (cdr list))))))
-    `(function ,(recurse lambda-list 0) *)))
-
 (declaim (type boolean *hook-all-functions*))
 (defvar *hook-all-functions-p* nil)
 
@@ -493,15 +463,54 @@
       (values (proto-fn-%frame proto-fn) (proto-fn-cookie proto-fn))
       (digest-lambda env proto-fn)))
 
-(defun %fun-ftype (fun)
-  (let ((proto-fn (fun-proto-fn fun)))
-    (or (proto-fn-type proto-fn)
+;;; Return a function type specifier for FUN from its definition.
+;;; e.g. after doing (DEFUN FOO (A B) ...), you want at least as good information
+;;; as (FUNCTION (T T) *). Declarations in the body will refine the answer.
+(defun %fun-ftype (fun &aux (proto-fn (fun-proto-fn fun)))
+  (or (proto-fn-type proto-fn)
+      (let* ((frame-symbols
+              (frame-symbols
+               (proto-fn-frame proto-fn (interpreted-function-env fun))))
+             (ll-parts (proto-fn-ll-parts proto-fn))
+             (llks (svref ll-parts 0))
+             (values))
+        (dolist (decl (proto-fn-decls proto-fn)) ; Take only the first VALUES decl
+          (aver (eql (car decl) 'declare))
+          (dolist (expr (cdr decl))
+            (if (eq (car expr) 'values)
+                ;; ir1tran goes to the trouble of intersecting more than one
+                ;; VALUES decl, but questions the necessity to do so.
+                (if values
+                    (style-warn "Ignoring more than one VALUES declaration")
+                    (setq values expr)))))
         (setf (proto-fn-type proto-fn)
-              (approximate-proto-fn-type
-               (proto-fn-lambda-list proto-fn)
-               (frame-symbols
-                (proto-fn-frame (fun-proto-fn fun)
-                                (interpreted-function-env fun))))))))
+              `(function
+                ,(flet ((var-type (var)
+                          (dovector (x frame-symbols 't)
+                            (when (eq (car x) var)
+                              (return (if (cdr x) (type-specifier (cdr x)) 't))))))
+                   (make-lambda-list
+                    llks nil
+                    (mapcar #'var-type (svref ll-parts 1)) ; required
+                    (mapcar (lambda (x) (var-type (parse-optional-arg-spec x)))
+                            (svref ll-parts 2)) ; optional
+                    ;; Can't infer &REST type because a type decl on the local var,
+                    ;; if present, must be LIST whereas in a proclamation it is the
+                    ;; type of each additional argument.
+                    (when (ll-kwds-restp llks) '(t))
+                    (mapcar (lambda (x)
+                              (multiple-value-bind (key var) (parse-key-arg-spec x)
+                                (list key (var-type var))))
+                            (svref ll-parts 4))))
+                ,(cond ((not values) '*) ; don't know what it returns
+                       ((or (member '&optional values) (member '&rest values))
+                        values)
+                       (t
+                        ;; Make it strict in the mandatory return value count.
+                        ;; I claim that's the intent of using a VALUES decl.
+                        ;; Put a &REST T in if you must. I prefer less tedium to do
+                        ;; the common usage, and more to do the oddball usage.
+                        (append values '(&optional)))))))))
 
 ;; This is just a rename of DESTRUCTURING-BIND
 ;; Should it do anything magic?
@@ -614,6 +623,14 @@
                                    :key #'car))))
           (setf (logbitp i special-b) t))))))
 
+(defun lambda-list-to-parts (lambda-list silent)
+  (multiple-value-bind (llks req opt rest keys aux)
+      (parse-lambda-list lambda-list
+                         :accept (lambda-list-keyword-mask
+                                  '(&optional &rest &key &allow-other-keys &aux))
+                         :silent silent)
+    (vector llks req opt rest keys aux)))
+
 (defun make-proto-fn (lambda-expression &optional (silent t))
   (multiple-value-bind (name lambda-list body)
       (if (memq (car lambda-expression) '(named-lambda))
@@ -624,12 +641,13 @@
     ;; Choke now if the list can't be parsed.
     ;; If lexical environment is NIL, :silent will be passed as NIL,
     ;; and we can warn about "suspicious variables" and such.
-    (parse-lambda-list lambda-list :silent silent)
     (multiple-value-bind (forms decls docstring) (parse-body body t t)
-      (%make-proto-fn name lambda-list decls forms docstring
+      (%make-proto-fn name
                       (do-decl-spec (spec decls lambda-list)
                         (when (eq (car spec) 'sb-c::lambda-list)
-                          (return (cadr spec))))))))
+                          (return (cadr spec))))
+                      (lambda-list-to-parts lambda-list silent)
+                      decls forms docstring))))
 
 ;; Find function named by FNAME in ENV or an ancestor, returning three values:
 ;;  * KIND = {:MACRO,:FUNCTION}
@@ -895,7 +913,7 @@
                                     (compiler-vars (sb-c::lexenv-vars lexenv)))
   (flet ((harmless-defined-fun-p (thing)
            (and (typep thing 'sb-c::defined-fun)
-                (eq (sb-c::defined-fun-kind thing) :global-function)))
+                (eq (sb-c::global-var-kind thing) :global-function)))
          (macro-p (thing)
            (typep thing '(cons (eql sb-sys:macro)))))
     (if (or (sb-c::lexenv-blocks lexenv)
@@ -929,6 +947,8 @@
                             expander
                             (make-function
                              (%make-proto-fn `(macrolet ,(car cell)) '(form env)
+                                             ;; llks, req, opt, rest, key, aux
+                                             #(0 (form env) nil nil nil nil)
                                              nil ; decls
                                              `((funcall ,expander form env)) nil)
                              nil)))) ; environment for the interpreted fun
@@ -1133,7 +1153,7 @@
              (dolist (sym (cdr spec))
                (let ((var (cdr (assoc sym vars))))
                  (when (sb-c::lambda-var-p var)
-                   (setf (sb-c::lambda-var-flags var) 1)))))
+                   (setf (sb-c::lambda-var-ignorep var) t)))))
             ((inline notinline)
              ;; This is just enough to get sb-cltl2 tests to pass.
              (let ((inlinep (car spec)))
@@ -1146,7 +1166,8 @@
                       (let ((defined-fun
                              (sb-c::make-defined-fun
                               fname
-                              (sb-int:global-ftype fname))))
+                              (sb-int:global-ftype fname)
+                              :defined)))
                         (setf (sb-c::defined-fun-inlinep defined-fun) inlinep)
                         (push (cons fname defined-fun) funs))))))))
             (ftype

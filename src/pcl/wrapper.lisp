@@ -47,7 +47,7 @@
                     :bitmap bitmap
                     :invalid nil)))))
 
-;;; In SBCL, as in CMU CL, the layouts (a.k.a wrappers) for built-in
+;;; In SBCL, as in CMUCL, the layouts (a.k.a wrappers) for built-in
 ;;; and structure classes already exist when PCL is initialized, so we
 ;;; don't necessarily always make a wrapper. Also, we help maintain
 ;;; the mapping between CL:CLASS and SB-KERNEL:CLASSOID objects.
@@ -71,7 +71,10 @@
                                               :name (and (symbolp name) name)))
                      (t
                       (bug "Got to T branch in ~S" 'make-wrapper))))))
-        (make-layout (hash-layout-name name) classoid
+       ;; There a difference of opinion as to whether it's more important to achieve
+       ;; reproducible builds or to support contrived edge cases.
+        (make-layout (hash-layout-name nil) ; NIL implies a random hash
+                     classoid
                      :bitmap +layout-all-tagged+
                      :invalid nil :length length
                      :flags (logior +pcl-object-layout-flag+ +strictly-boxed-flag+))))

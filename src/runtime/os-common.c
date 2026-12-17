@@ -2,7 +2,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -44,6 +44,28 @@
  * ramped up accordingly for efficiency reasons).
 */
 os_vm_size_t os_vm_page_size = BACKEND_PAGE_BYTES;
+/* As contrasted with the useless os_vm_page_size which is identical to
+ * the constant BACKEND_PAGE_BYTES that we define for various other purposes
+ * such as core file loading and generational GC,
+ * this is the number the OS tells us */
+int os_reported_page_size;
+
+/* May be changed at runtime (to a multiple of os_reported_page_size),
+ * but not concurrently with MAKE-THREAD or foreign callback entry. */
+unsigned int thread_control_stack_size = DEFAULT_CONTROL_STACK_SIZE;
+unsigned int thread_binding_stack_size = BINDING_STACK_SIZE;
+// exposed to lisp for pthread_create if not C_STACK_IS_CONTROL_STACK
+unsigned int thread_alien_stack_size = ALIEN_STACK_SIZE;
+
+void sb_query_os_page_size() {
+#ifdef LISP_FEATURE_WIN32
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    os_reported_page_size = info.dwPageSize;
+#else
+    os_reported_page_size = getpagesize();
+#endif
+}
 
 /* Expose to Lisp the value of the preprocessor define. Don't touch! */
 int install_sig_memory_fault_handler = INSTALL_SIG_MEMORY_FAULT_HANDLER;
@@ -270,14 +292,14 @@ bool gc_managed_heap_space_p(lispobj addr)
 /* Remap a part of an already existing memory mapping from a file,
  * and/or create a new mapping as need be */
 void* load_core_bytes(int fd, os_vm_offset_t offset, os_vm_address_t addr, os_vm_size_t len,
-                      int is_readonly_space)
+                      int space_id)
 {
+    static int buggy_map_private;
 #if defined LISP_FEATURE_MIPS
     /* Of the few MIPS machines I have access to, one definitely exhibits a
      * horrible bug that mmap() persists MAP_PRIVATE pages back to disk,
      * even though we alwayas open a core file as O_RDONLY. This is a kooky criterion
      * to restrict the test by, but I didn't want it to be more general */
-    static int buggy_map_private;
     if (!buggy_map_private) {
         struct utsname name;
         uname(&name);
@@ -290,6 +312,7 @@ void* load_core_bytes(int fd, os_vm_offset_t offset, os_vm_address_t addr, os_vm
             buggy_map_private = -1;
         }
     }
+#endif
     if (buggy_map_private == 1) {
         off_t old = lseek(fd, 0, SEEK_CUR);
         lseek(fd, offset, SEEK_SET);
@@ -297,21 +320,25 @@ void* load_core_bytes(int fd, os_vm_offset_t offset, os_vm_address_t addr, os_vm
         lseek(fd, old, SEEK_SET);
         return addr;
     }
-#endif
     int fail = 0;
     os_vm_address_t actual;
-    int protection = 0, sharing = MAP_PRIVATE;
+    int sharing = MAP_PRIVATE;
+    int is_readonly_space = space_id == READ_ONLY_CORE_SPACE_ID;
 
 #ifdef LISP_FEATURE_DARWIN_JIT
-    protection = OS_VM_PROT_READ | (is_readonly_space ?  OS_VM_PROT_EXECUTE : OS_VM_PROT_WRITE);
+    int protection = OS_VM_PROT_READ | (is_readonly_space ?  OS_VM_PROT_EXECUTE : OS_VM_PROT_WRITE);
 #else
     /* If mapping to an OS-chosen address, then the assumption is that we're not going to
      * execute nor write at the mapped address. (Because why would we ? The spaces from
      * the core have a chosen address at this point) However, the addr=0 case is for
      * 'editcore' which unfortunately _does_ write the memory. I'd prefer that it not,
      * but that's not the concern here. */
-    protection = (addr ? (is_readonly_space ? OS_VM_PROT_READ : OS_VM_PROT_ALL)
-                  : OS_VM_PROT_READ | OS_VM_PROT_WRITE);
+    const int PROT_RW = (OS_VM_PROT_READ | OS_VM_PROT_WRITE);
+    int is_fixedobj = space_id == IMMOBILE_FIXEDOBJ_CORE_SPACE_ID;
+    int protection =
+        (is_fixedobj || !addr) ? PROT_RW  // if arb address -> RW, as comment above explains
+         : is_readonly_space ? OS_VM_PROT_READ // RO space is exactly what its name says
+          : OS_VM_PROT_ALL; // other spaces have to assume RWX
     if (is_readonly_space) sharing = MAP_SHARED;
 #endif
 
@@ -429,7 +456,7 @@ char *copied_string(char *string)
 lispobj* duplicate_codeblob_offheap(lispobj code)
 {
     int nwords = code_total_nwords((struct code*)(code-OTHER_POINTER_LOWTAG));
-    lispobj* mem = malloc((nwords+1) * N_WORD_BYTES);
+    lispobj* mem = checked_malloc((nwords+1) * N_WORD_BYTES);
     if ((uword_t)mem & LOWTAG_MASK) lose("this is unexpected\n");
     // add 1 word if not dualword aligned
     lispobj* copy = (lispobj*)((uword_t)mem + ((uword_t)mem & N_WORD_BYTES));
@@ -468,6 +495,95 @@ os_protect(os_vm_address_t address, os_vm_size_t length, os_vm_prot_t prot)
     }
 }
 #endif
+
+/* Using madvise to define guard pages is better than using mprotect and PROT_NONE.
+ * With madvise, it does not split the VMA into pieces based on the protection.
+ * The kernel knows that a page fault occurring on a non-present page indicated
+ * as a guard page should cause delivery of SIGSEGV instead of bringing in a
+ * physical page. To illustrate how this creates fewer VMAs, notice what happens
+ * when ranges are broken up by different protections with mprotect -
+ *
+ * |      <-- control || bindings ->     ||         <- alien |
+ * |prot_none|   prot_rw        |     prot_none    | prot_rw |  = 4 VMAs
+ * | guards  | usable || usable | guards || guards |  usable |
+ *
+ * This picture is for downward control stack growth. If the growth direction is upward,
+ * the kernel can not merge the usable range of the control stack with the usable range
+ * of the binding stack, so there is actually 1 more VMA.
+ * With madvise() the entire thread memory area is backed by a single VMA.
+ * See https://github.com/torvalds/linux/commit/662df3e5c376
+ */
+
+static inline void
+protect_guard_page(void *page, int protect_p, os_vm_prot_t flags, size_t size) {
+#ifdef MADV_GUARD_INSTALL
+    if (flags == OS_VM_PROT_NONE &&
+        !madvise(page, size, protect_p ? MADV_GUARD_INSTALL : MADV_GUARD_REMOVE))
+        return;
+#endif
+    os_protect(page, size, protect_p ? flags : OS_VM_PROT_READ | OS_VM_PROT_WRITE);
+}
+
+/* The size of the control stack guard affects how large a dynamic-extent vector
+ * can be allocated safely without stack probing to see if we touch bottom.
+ * Users (on x86-64 anyway) have historically expected that they can make a 32KiB
+ * (minus 2 words for a header) vector, so we continue generously to allow it.
+ */
+#define DEF_PROTECT_PAGE(name,page_name,flags) \
+    void protect_##name(int protect_p, struct thread *thread) {  \
+        protect_guard_page(page_name(thread), protect_p, flags, \
+                           os_vm_page_size); }
+
+#if !(defined LISP_FEATURE_WIN32 && defined LISP_FEATURE_C_STACK_IS_CONTROL_STACK)
+DEF_PROTECT_PAGE(control_stack_guard_page,
+                 CONTROL_STACK_GUARD_PAGE, OS_VM_PROT_NONE)
+DEF_PROTECT_PAGE(control_stack_return_guard_page,
+                 CONTROL_STACK_RETURN_GUARD_PAGE, OS_VM_PROT_READ)
+#else
+void protect_control_stack_return_guard_page (__attribute__((unused)) int protect_p,
+                                              __attribute__((unused)) struct thread *thread) {
+}
+#endif
+
+/* Unlike for the control stack soft guard, the control stack hard guard and the
+ * binding and alien stack guards can reasonably utilize the OS-reported granularity.
+ * The binding stack pointer is bumped by a couple words at a time; there is no chance
+ * that special var binding would overstep and miss the guard. As for alien stacks,
+ * I think people are not in the habit of blowing that.
+ * If this reduction does cause problems, either a #define or C global var could let
+ * users specify the guard range, depending on whether we think that such needs are
+ * esoteric (i.e. for those willing to rebuild the runtime), or widespread */
+#undef DEF_PROTECT_PAGE
+#define DEF_PROTECT_PAGE(name,page_name,flags) \
+    void protect_##name(int protect_p, struct thread *thread) {  \
+        protect_guard_page(page_name(thread), protect_p, flags, \
+                           os_reported_page_size); }
+
+#if !(defined LISP_FEATURE_WIN32 && defined LISP_FEATURE_C_STACK_IS_CONTROL_STACK)
+DEF_PROTECT_PAGE(control_stack_hard_guard_page,
+                 CONTROL_STACK_HARD_GUARD_PAGE,
+                 OS_VM_PROT_NONE)
+#endif
+
+DEF_PROTECT_PAGE(binding_stack_hard_guard_page,
+                 BINDING_STACK_HARD_GUARD_PAGE,
+                 OS_VM_PROT_NONE)
+DEF_PROTECT_PAGE(binding_stack_guard_page,
+                 BINDING_STACK_GUARD_PAGE,
+                 OS_VM_PROT_NONE)
+DEF_PROTECT_PAGE(binding_stack_return_guard_page,
+                 BINDING_STACK_RETURN_GUARD_PAGE,
+                 OS_VM_PROT_NONE)
+
+DEF_PROTECT_PAGE(alien_stack_hard_guard_page,
+                 ALIEN_STACK_HARD_GUARD_PAGE,
+                 OS_VM_PROT_NONE)
+DEF_PROTECT_PAGE(alien_stack_guard_page,
+                 ALIEN_STACK_GUARD_PAGE,
+                 OS_VM_PROT_NONE)
+DEF_PROTECT_PAGE(alien_stack_return_guard_page,
+                 ALIEN_STACK_RETURN_GUARD_PAGE,
+                 OS_VM_PROT_NONE)
 
 #ifdef TRACE_MMAP_SYSCALLS
 FILE* mmgr_debug_logfile;
@@ -548,13 +664,13 @@ off_t search_for_elf_core(int fd)
 
     // Slurp in all the section headers
     int nbytes = ehdr.e_shentsize * ehdr.e_shnum;
-    if ((shdrs = malloc(nbytes)) == NULL ||
+    if ((shdrs = checked_malloc(nbytes)) == NULL ||
         lseek(fd, ehdr.e_shoff, SEEK_SET) != (Elf64_Sxword)ehdr.e_shoff ||
         read(fd, shdrs, nbytes) != nbytes)
         goto done;
     Elf64_Shdr* shdr = (Elf64_Shdr*)(shdrs + ehdr.e_shentsize * ehdr.e_shstrndx);
     // Slurp the string table
-    if ((shstrtab_strbuf = malloc(shdr->sh_size)) == NULL ||
+    if ((shstrtab_strbuf = checked_malloc(shdr->sh_size)) == NULL ||
         lseek(fd, shdr->sh_offset, SEEK_SET) != (Elf64_Sxword)shdr->sh_offset ||
         read(fd, shstrtab_strbuf, shdr->sh_size) != (Elf64_Sxword)shdr->sh_size)
         goto done;
@@ -592,7 +708,7 @@ int apply_pie_relocs(long code_space_translation,
     // Otherwise, we're going to make it appear that code space was supposed
     // to have been mapped where it actually was.
     int n_relocs = lisp_rel_section_size / sizeof (long);
-    unsigned long **ptrs = malloc(n_relocs * sizeof (long));
+    unsigned long **ptrs = checked_malloc(n_relocs * sizeof (long));
     if (!ptrs) return 0;
     int success = 0;
     if (lseek(fd, lisp_rel_section_offset, SEEK_SET) == lisp_rel_section_offset &&
@@ -660,7 +776,7 @@ void generate_elfcore_obj(const char *filename,
     const char anchor[] = "alien_linkage_values";
     uint32_t strtab_size = 1 + sizeof anchor;
     for (int i = 0; i < symbol_count; i++) strtab_size += strlen(symbol_names[i]) + 1;
-    char* strtab = malloc(strtab_size);
+    char* strtab = checked_malloc(strtab_size);
     uint32_t str_ct = 0; // how many chars are written into strtab
     add_string(strtab, &str_ct, "");
     uint32_t anchor_strname = add_string(strtab, &str_ct, anchor);

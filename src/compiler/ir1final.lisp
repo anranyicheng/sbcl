@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -151,17 +151,24 @@
               (aver (basic-combination-p dest))
               (delete-filter node lvar (cast-value node)))
              ((and (not (delay-p node))
-                   (not (cast-type-check node))
-                   (return-p dest))
+                   (not (cast-type-check node)))
               (let ((value (cast-value node))
                     (type (node-derived-type node)))
-                (setf (lvar-%derived-type (cast-value node))
-                      type)
-                (do-uses (use value)
-                  (let ((type (values-type-intersection (node-derived-type use) type)))
-                    (unless (eq type *empty-type*)
-                      (setf (node-derived-type use) type))))
-                (delete-filter node lvar (cast-value node))))))
+                (block stop
+                  (do-uses (use value)
+                    (let ((type (values-type-intersection (node-derived-type use) type)))
+                      ;; Don't do anything if there are type
+                      ;; mismatches, too late do delete anything
+                      ;; properly
+                      (when (eq type *empty-type*)
+                        (return-from stop))
+                      ;; don't confuse stack-analyze
+                      (unless (only-harmless-cleanups (node-block use)
+                                                      (node-block node))
+                        (return-from stop))
+                      (setf (node-derived-type use) type)))
+                  (setf (lvar-%derived-type (cast-value node)) type)
+                  (delete-filter node lvar (cast-value node)))))))
           (combination
            (when (eq (combination-kind node) :known)
              (ir1-optimize-functional-arguments node))))))))
@@ -245,7 +252,9 @@
                            (eq ref-lvar
                                (node-lvar alt-ref))
                            (eq next
-                               (next-node alt-ref)))
+                               (next-node alt-ref))
+                           ;; Doesn't go to a cast without an lvar
+                           (principal-lvar-end ref-lvar))
                   (let ((target (node-block next)))
                     (cond ((eq (ctran-kind (node-prev if)) :block-start)
                            (loop for pred in (block-pred block)
@@ -313,12 +322,16 @@
     (when-vop-existsp (:named sb-vm::load-other-pointer-widetag)
       (reorder-type-tests node))))
 
-(defun change-full-call (combination new-fun-name &key recklessly)
+(defun change-full-call (combination new-fun-name &key recklessly
+                                                       (full-call t))
   (let ((ref (lvar-uses (combination-fun combination))))
     (when (ref-p ref)
       (when (combination-fun-info combination)
-        (setf (combination-fun-info combination)
-              (fun-info-or-lose new-fun-name)))
+        (let ((info (info :function :info new-fun-name)))
+          (setf (combination-fun-info combination) info)
+          (when (or (not (setf (combination-fun-info combination) info))
+                    full-call)
+            (setf (combination-kind combination) :full))))
       (change-ref-leaf
        ref
        (find-free-fun new-fun-name "")
@@ -346,19 +359,21 @@
        (when rewrite
          (let ((new (funcall rewrite combination)))
            (when new
-             (change-full-call combination new))))))
+             (change-full-call combination new :full-call nil))))))
     (:full
      (let* ((combination-name (lvar-fun-name (combination-fun combination) t))
-            (specialized (or (info :function :specialized-xep combination-name)
-                             (let ((specialized (assoc 'sb-impl::specialized-xep
-                                                       (lexenv-user-data (node-lexenv combination)))))
-                               (when (eq (cadr specialized) combination-name)
-                                 (cddr specialized))))))
-       (when (and specialized
+            (specialization
+             (or (fname-has-specialized-xep-p combination-name)
+                 (let ((specialized-name (assoc 'specialized-xep
+                                                (lexenv-user-data (node-lexenv combination)))))
+                   (when (eq (cadr specialized-name) combination-name)
+                     (cddr specialized-name))))))
+       (when (and specialization
                   (= (length (combination-args combination))
-                     (length (first specialized)))
+                     (length (first specialization)))
                   (not (fun-lexically-notinline-p combination-name (node-lexenv combination))))
-         (change-full-call combination `(sb-impl::specialized-xep ,combination-name ,@specialized)))))))
+         (change-full-call combination
+                           `(specialized-xep ,combination-name ,@specialization)))))))
 
 ;;; The %other-pointer-subtype-p optimizer in ir2opt combines multiple
 ;;; checks for other-pointer into a single widetag load.

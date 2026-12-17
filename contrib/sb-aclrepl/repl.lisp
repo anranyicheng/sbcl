@@ -33,19 +33,19 @@
 (defparameter *prompt* #.*default-prompt*
   "The current prompt string or formatter function.")
 (defparameter *use-short-package-name* t
-  "when T, use the shortnest package nickname in a prompt")
+  "When T, use the shortest package nickname in a prompt.")
 (defparameter *dir-stack* nil
   "The top-level directory stack")
 (defparameter *command-char* #\:
-  "Prefix character for a top-level command")
+  "Prefix character for top-level commands.")
 (defvar *max-history* 100
-  "Maximum number of history commands to remember")
+  "Maximum number of history commands to remember.")
 (defvar *exit-on-eof* t
   "If T, then exit when the EOF character is entered.")
 (defparameter *history* nil
   "History list")
 (defparameter *cmd-number* 1
-  "Number of the next command")
+  "Number of the next command.")
 
 (defvar *input*)
 (defvar *output*)
@@ -89,7 +89,7 @@
         cmd)))
 
 (defun dispatch-command-line (input-stream)
-  "Processes an input line that starts with *command-char*"
+  "Process an input line that starts with *command-char*"
   (let* ((line (string-trim-whitespace (read-line input-stream)))
          (first-space-pos (position #\space line))
          (cmd-string (subseq line 1 first-space-pos))
@@ -172,7 +172,7 @@
 
 
 (defun process-cmd-text (cmd-string line cmd-args-string)
-  "Process a text cmd, such as ':ld a b c'"
+  "Process a text cmd, such as `:ld a b c`."
   (flet ((parse-args (parsing args-string)
            (case parsing
              (:string
@@ -226,7 +226,7 @@
   (gethash (string-downcase cmdstr) *cmd-table-hash*))
 
 (defun user-cmd= (c1 c2)
-  "Returns T if two user commands are equal"
+  "Return T if two user commands are equal."
   (and (eq (user-cmd-func c1) (user-cmd-func c2))
        (equal (user-cmd-args c1) (user-cmd-args c2))
        (equal (user-cmd-input c1) (user-cmd-input c2))))
@@ -307,7 +307,7 @@
 
 #+sb-thread
 (defun other-threads ()
-  "Returns a list of all threads except the current one"
+  "Return a list of all threads except the current one."
   (delete sb-thread:*current-thread* (all-threads)))
 
 (defun exit-cmd (&optional (status 0))
@@ -328,8 +328,7 @@
               (map nil #'sb-thread:terminate-thread threads)
               (sleep 0.2))
             (return-from exit-cmd)))))
-  (sb-ext:exit :code status)
-  (values))
+  (sb-ext:exit :code status))
 
 (defun package-cmd (&optional pkg)
   (cond
@@ -378,12 +377,12 @@
   (and (numberp x) (numberp y) (> x y)))
 
 (defun newer-file-p (file1 file2)
-  "Is file1 newer (written later than) file2?"
+  "Is FILE1 newer (written later than) FILE2?"
   (>-num (if (probe-file file1) (file-write-date file1))
          (if (probe-file file2) (file-write-date file2))))
 
 (defun compile-file-as-needed (src-path)
-  "Compiles a file if needed, returns path."
+  "Compile a file if needed. Returns SRC-PATH."
   (let ((dest-path (compile-file-pathname src-path)))
     (when (or (not (probe-file dest-path))
               (newer-file-p src-path dest-path))
@@ -659,13 +658,42 @@
 
 ;;;; machinery for aliases
 
+;;; FIXME: Probably,
+;;;
+;;;   (alias ("abc" 2 :string) (x) (1+x))
+;;;
+;;; should be equivalent to
+;;;
+;;;   (setf (alias "abc" 2 :string) (lambda (x) (1+ x)))
+;;;
+;;; In any case, this is missing support for :STRING and
+;;; :CASE-SENSITIVE.
 (defsetf alias (name &key abbr-len description) (user-func)
   `(progn
-    (%add-entry
-     (make-cte (quote ,name) ,user-func ,description nil :alias ,abbr-len))
-    (quote ,name)))
+     (%add-entry
+      (make-cte (string ,name) ,user-func ,description nil :alias ,abbr-len))
+     (string ,name)))
 
 (defmacro alias (name-param args &rest body)
+  "Define a top-level REPL alias (a user-defined command).
+
+  NAME-PARAM may be a symbol or string naming the
+  alias (case-insensitive), or a list of the form `(NAME &REST
+  OPTIONS)`, where `OPTIONS` may include:
+
+    - A positive integer: minimum prefix length for command abbreviation.
+
+    - A string: short description displayed by :ALIASES.
+
+    - :STRING: pass the trimmed remainder of the command line as a
+      single string argument (or no arguments if empty), instead of
+      reading whitespace-separated Lisp forms.
+
+    - :CASE-SENSITIVE is also accepted for Allegro CL compatibility
+      but currently has no effect.
+
+  ARGS is a lambda list receiving the parsed command arguments, and
+  BODY forms are evaluated when the alias is invoked. Returns NAME."
   (let ((parsing nil)
         (desc "")
         (abbr-index nil)
@@ -673,9 +701,10 @@
                   name-param
                   (car name-param))))
     (when (consp name-param)
-     (dolist (param (cdr name-param))
+      (dolist (param (cdr name-param))
         (cond
           ((or
+            ;; FIXME: :CASE-SENSITIVE is not used anywhere
             (eq param :case-sensitive)
             (eq param :string))
            (setq parsing param))
@@ -692,10 +721,15 @@
 
 
 (defun remove-alias (&rest aliases)
+  "Delete the definition of ALIASES (established by ALIAS) or all aliases
+  if :ALL is among ALIASES.
+
+  ALIASES is a list of STRINGs and SYMBOLs denoting strings. They are
+  compared case-insensitively to the names of existing aliases."
   (declare (list aliases))
   (let ((keys '())
         (remove-all (not (null (find :all aliases)))))
-    (unless remove-all  ;; ensure all alias are strings
+    (unless remove-all  ;; ensure all ALIASES are strings
       (setq aliases
             (loop for alias in aliases
                   collect
@@ -704,6 +738,10 @@
                      alias)
                     (symbol
                      (symbol-name alias))))))
+    ;; FIXME: (REMOVE-ALIAS "ABC") deletes the "A", "AB", and "ABC".
+    ;; This is slightly wrong if the actual alias was "AB". More, if
+    ;; there are two aliases "AB" and "AC", deleting "AC" should make
+    ;; "A" invoke "AB".
     (maphash
      (lambda (key cmd)
        (when (eq (cmd-table-entry-group cmd) :alias)
@@ -713,8 +751,7 @@
                     (lambda (alias)
                       (let ((klen (length key)))
                         (and (>= (length alias) klen)
-                             (string-equal (subseq alias 0 klen)
-                                           (subseq key 0 klen)))))
+                             (string-equal alias key :end1 klen))))
                     aliases)
                (push key keys)))))
      *cmd-table-hash*)
@@ -834,6 +871,12 @@
                         vars gvars))))))))
 
 (defun make-repl-fun ()
+  "Return a function of one argument, NOPRINT, that runs a
+  top-level REPL loop with local dynamic bindings for sb-aclrepl state
+  variables (*HISTORY*, *CMD-NUMBER*, *DIR-STACK*, *PROMPT*, etc).
+
+  When this contrib is loaded, it sets SB-IMPL::*REPL-FUN-GENERATOR*
+  to this function, so new REPL sessions will be sb-aclrepls."
   (with-new-repl-state (*break-level* *inspect-break* *continuable-break*
                         *dir-stack* *command-char* *prompt*
                         *use-short-package-name* *max-history* *exit-on-eof*

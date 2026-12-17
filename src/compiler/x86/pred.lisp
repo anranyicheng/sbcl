@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -71,86 +71,7 @@
                                     :index index :scale (if fixnump 1 4))))))))
 
 (defun convert-conditional-move-p (dst-tn)
-  (when (memq :cmov *backend-subfeatures*)
-    (sc-case dst-tn
-      ((descriptor-reg any-reg)
-       'move-if/t)
-      ((unsigned-reg signed-reg)
-       'move-if/word)
-      ;; FIXME: Can't use CMOV with byte registers, and characters live
-      ;; in such outside of unicode builds. A better solution then just
-      ;; disabling MOVE-IF/CHAR should be possible, though.
-      #+sb-unicode
-      (character-reg
-       'move-if/char)
-      (sap-reg
-       'move-if/sap)
-      (t))))
-
-(define-vop (move-if)
-  (:args (then) (else))
-  (:results (res))
-  (:info flags)
-  (:temporary (:sc unsigned-reg) temp)
-  (:generator 0
-    (let* ((flags (conditional-flags-flags flags))
-           (not-p (eq (first flags) 'not)))
-      (when not-p (pop flags))
-      (when (location= res then)
-        (rotatef then else)
-        (setf not-p (not not-p)))
-      (flet ((load-immediate (dst constant-tn &optional (sc-reg dst))
-               (let ((val (tn-value constant-tn)))
-                 ;; Shouldn't this just be ENCODE-VALUE-IF-IMMEDIATE ?
-                 ;; (at least for a boxed SC ?)
-                 (etypecase val
-                   (integer
-                    (if (sc-is sc-reg any-reg descriptor-reg)
-                        (inst mov dst (fixnumize val))
-                        (inst mov dst val)))
-                   (symbol
-                    (load-symbol dst val))
-                   (character
-                    (sc-case sc-reg
-                      ((any-reg descriptor-reg)
-                       (inst mov dst
-                             (logior (ash (char-code val) n-widetag-bits)
-                                     character-widetag)))
-                      (character-reg
-                       (inst mov sc-reg (char-code val)))))
-                   (structure-object
-                    (aver (eq val sb-lockless:+tail+))
-                    (+ nil-value lflist-tail-value-nil-offset))))))
-        (aver (null (rest flags)))
-        (if (sc-is else immediate)
-            (load-immediate res else)
-            (move res else))
-        (when (sc-is then immediate)
-          (load-immediate temp then res)
-          (setf then temp))
-        (inst cmov (if not-p
-                       (negate-condition (first flags))
-                       (first flags))
-              res
-              then)))))
-
-(macrolet ((def-move-if (name type reg stack)
-             `(define-vop (,name move-if)
-                (:args (then :scs (immediate ,@(ensure-list reg) ,@stack) :to :eval
-                             :load-if (not (or (sc-is then immediate)
-                                               (and (sc-is then ,@stack)
-                                                    (not (location= else res))))))
-                       (else :scs (immediate ,@(ensure-list reg) ,@stack) :target res
-                             :load-if (not (sc-is else immediate ,@stack))))
-                (:arg-types ,type ,type)
-                (:results (res :scs ,(ensure-list reg)))
-                (:result-types ,type))))
-  (def-move-if move-if/t t (descriptor-reg any-reg) (control-stack))
-  (def-move-if move-if/word (:or unsigned-num signed-num) (unsigned-reg signed-reg) (unsigned-stack signed-stack))
-  ;; FIXME: See convert-conditional-move-p above.
-  #+sb-unicode
-  (def-move-if move-if/char character character-reg (character-stack))
-  (def-move-if move-if/sap system-area-pointer sap-reg (sap-stack)))
+  (declare (ignore dst-tn)))
 
 
 ;;;; conditional VOPs
@@ -167,7 +88,6 @@
                                (sc-is y control-stack constant)))))
   (:conditional :e)
   (:info)
-  (:policy :fast-safe)
   (:translate eq)
   (:generator 6
     (let ((x-val (encode-value-if-immediate x))
@@ -186,11 +106,11 @@
              `(define-vop (,eq-name ,eql-name)
                 (:translate eq)
                 (:variant-cost ,cost))))
-  (def fast-if-eq-character fast-char=/character 3)
-  (def fast-if-eq-character/c fast-char=/character/c 2)
-  (def fast-if-eq-fixnum fast-eql/fixnum 3)
-  (def fast-if-eq-fixnum/c fast-eql-c/fixnum 2)
-  (def fast-if-eq-signed fast-if-eql/signed 5)
-  (def fast-if-eq-signed/c fast-if-eql-c/signed 4)
-  (def fast-if-eq-unsigned fast-if-eql/unsigned 5)
-  (def fast-if-eq-unsigned/c fast-if-eql-c/unsigned 4))
+  (def if-eq-character char=/character 3)
+  (def if-eq-character/c char=/character/c 2)
+  (def if-eq-fixnum eql/fixnum 3)
+  (def if-eq-fixnum/c eql-c/fixnum 2)
+  (def if-eq-signed if-eql/signed 5)
+  (def if-eq-signed/c if-eql-c/signed 4)
+  (def if-eq-unsigned if-eql/unsigned 5)
+  (def if-eq-unsigned/c if-eql-c/unsigned 4))

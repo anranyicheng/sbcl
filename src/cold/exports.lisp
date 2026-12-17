@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -31,6 +31,12 @@
 ;;;; and then warm load would intern them as internals, not externals.
 ;;;; This list of exceptional packages can be found in the
 ;;;; definition of the FINISH-SYMBOLS function.
+
+;;;; Packages are either "private" (whose exports are SBCL internal,
+;;;; not for users) or "public" (whose exports are for users). There
+;;;; are also semi-public abominations. Do not make the situation
+;;;; worse than it already is (SB-MANUAL's tests helps in this by
+;;;; catching new, undocumented exports in public packages).
 
 (in-package "SB-COLD")
 
@@ -66,6 +72,7 @@
    "ATOMIC-PUSH"
    "ATOMIC-POP"
    "WORD"
+   "SIGNED-WORD"
    "MOST-POSITIVE-WORD"
 
    ;; Not an atomic operation, but should be used with them
@@ -199,7 +206,7 @@
    "PACKAGE-LOCAL-NICKNAMES"
    "PACKAGE-LOCALLY-NICKNAMED-BY-LIST"
 
-   "PACKAGE-DOES-NOT-EXIST" "READER-PACKAGE-DOES-NOT-EXIST"
+   "PACKAGE-DOES-NOT-EXIST"
    ;; behaviour on DEFPACKAGE variance
 
    "*ON-PACKAGE-VARIANCE*"
@@ -212,8 +219,7 @@
    "IMPLICIT-GENERIC-FUNCTION-WARNING"
    "INVALID-FASL"
 
-   "NAME-CONFLICT" "NAME-CONFLICT-FUNCTION"
-   "NAME-CONFLICT-DATUM" "NAME-CONFLICT-SYMBOLS"
+   "NAME-CONFLICT" "NAME-CONFLICT-DATUM" "NAME-CONFLICT-SYMBOLS"
    "RESOLVE-CONFLICT"
 
    ;; Deprecation stuff
@@ -299,8 +305,6 @@
    "WEAK-POINTER"
    "WEAK-POINTER-P"
    "WEAK-POINTER-VALUE"
-   "MAKE-WEAK-VECTOR"
-   "WEAK-VECTOR-P"
    ;; todo: add WEAK-VECTOR-REF here once it's actually not the same as SVREF
    ;; (currently WEAK-VECTOR-REF is in SB-INT:)
 
@@ -362,6 +366,7 @@
    "*PRINT-VECTOR-LENGTH*"
    "*PRINT-CIRCLE-NOT-SHARED*"
    "DECIMAL-WITH-GROUPED-DIGITS-WIDTH"
+   "UNENCAPSULATED-FUNCTION"
    ;;"OBJECT-SIZE"
 
    ;; stepping interface
@@ -383,9 +388,9 @@
    "RUN-PROGRAM"
    "PROCESS-ALIVE-P" "PROCESS-CLOSE"
    "PROCESS-CORE-DUMPED" "PROCESS-ERROR" "PROCESS-EXIT-CODE"
-   "PROCESS-INPUT" "PROCESS-KILL" "PROCESS-OUTPUT" "PROCESS-P"
-   "PROCESS-PID" "PROCESS-PLIST" "PROCESS-PTY" "PROCESS-STATUS"
-   "PROCESS-STATUS-HOOK" "PROCESS-WAIT"
+   "PROCESS-INPUT" "PROCESS-KILL" "PROCESS-OUTPUT"
+   "PROCESS" "PROCESS-P" "PROCESS-PID" "PROCESS-PLIST" "PROCESS-PTY"
+   "PROCESS-STATUS" "PROCESS-STATUS-HOOK" "PROCESS-WAIT"
 
    ;; pathnames
 
@@ -396,6 +401,7 @@
    ;; external-format support
 
    "OCTETS-TO-STRING" "STRING-TO-OCTETS"
+   "UTF8-DECODE-FROM-OCTETS" "UTF8-DECODE-FROM-SAP"
 
    ;; Whether to use the interpreter or the compiler for EVAL
 
@@ -419,17 +425,7 @@
    "%MAKE-SIMD-PACK-UB32"
    "%MAKE-SIMD-PACK-UB64"
    "%MAKE-SIMD-PACK-DOUBLE"
-   "%MAKE-SIMD-PACK-SINGLE"
-   "%SIMD-PACK-UB8S"
-   "%SIMD-PACK-UB16S"
-   "%SIMD-PACK-UB32S"
-   "%SIMD-PACK-UB64S"
-   "%SIMD-PACK-SB8S"
-   "%SIMD-PACK-SB16S"
-   "%SIMD-PACK-SB32S"
-   "%SIMD-PACK-SB64S"
-   "%SIMD-PACK-DOUBLES"
-   "%SIMD-PACK-SINGLES")
+   "%MAKE-SIMD-PACK-SINGLE")
   #+sb-simd-pack-256
   (:export
    "SIMD-PACK-256"
@@ -437,22 +433,23 @@
    "%MAKE-SIMD-PACK-256-UB32"
    "%MAKE-SIMD-PACK-256-UB64"
    "%MAKE-SIMD-PACK-256-DOUBLE"
-   "%MAKE-SIMD-PACK-256-SINGLE"
-   "%SIMD-PACK-256-UB8S"
-   "%SIMD-PACK-256-UB16S"
-   "%SIMD-PACK-256-UB32S"
-   "%SIMD-PACK-256-UB64S"
-   "%SIMD-PACK-256-SB8S"
-   "%SIMD-PACK-256-SB16S"
-   "%SIMD-PACK-256-SB32S"
-   "%SIMD-PACK-256-SB64S"
-   "%SIMD-PACK-256-DOUBLES"
-   "%SIMD-PACK-256-SINGLES"))
+   "%MAKE-SIMD-PACK-256-SINGLE")
+  #+sb-simd-pack-512
+  (:export
+   "SIMD-PACK-512"
+   "SIMD-PACK-512-P"
+   "SIMD-PACK-512-MASK"
+   "SIMD-PACK-512-MASK-P"
+   "%MAKE-SIMD-PACK-512-MASK"
+   "%MAKE-SIMD-PACK-512-UB32"
+   "%MAKE-SIMD-PACK-512-UB64"
+   "%MAKE-SIMD-PACK-512-DOUBLE"
+   "%MAKE-SIMD-PACK-512-SINGLE"))
 
 (defpackage "SB-INT"
   (:documentation
    "private: miscellaneous unsupported extensions to the ANSI spec. Much of
-the stuff in here originated in CMU CL's EXTENSIONS package and is retained,
+the stuff in here originated in CMUCL's EXTENSIONS package and is retained,
 possibly temporarily, because it might be used internally.")
   (:use "CL")
   (:export ;; lambda list keyword extensions
@@ -494,7 +491,7 @@ possibly temporarily, because it might be used internally.")
    "MAKE-SSET"
    "SSET" "SSET-ELEMENT"
    "SSET-ADJOIN" "SSET-DELETE" "SSET-EMPTY" "SSET-COUNT"
-   "SSET-MEMBER"
+   "SSET-MEMBER" "SSET-DIFFERENCE"
 
    ;; key-only hash lookup which saves space over a hash-table
    "MAKE-HASHSET" "HASHSET-INSERT" "HASHSET-REMOVE" "HASHSET-FIND"
@@ -504,11 +501,13 @@ possibly temporarily, because it might be used internally.")
    "ENSURE-HEAP-LIST"
    "SYS-COPY-STRUCT"
    "SYS-TLAB-ADJOIN-EQ"
-   "SYS-TLAB-APPEND"
+   "SYS-TLAB-APPEND2"
+   "SYS-TLAB-COPY-LIST"
 
    ;; communication between the runtime and Lisp
 
    "*CORE-STRING*"
+   "*RUNTIME-STRING*"
 
    ;; INFO stuff doesn't belong in a user-visible package, we
    ;; should be able to change it without apology.
@@ -575,9 +574,7 @@ possibly temporarily, because it might be used internally.")
    "%MACROEXPAND"
    "%MACROEXPAND-1"
 
-   "*SETF-COMPILER-MACRO-FUNCTION-HOOK*"
    "*SETF-FDEFINITION-HOOK*"
-   "*SETF-MACRO-FUNCTION-HOOK*"
 
    ;; error-reporting facilities
 
@@ -870,6 +867,8 @@ possibly temporarily, because it might be used internally.")
    "ADDRESS-BASED-COUNTER-VAL"
    "DEFINE-FUNCTION-NAME-SYNTAX" "VALID-FUNCTION-NAME-P" ; should be SB-EXT?
    "PERMANENT-FNAME-P" "FSET"
+   "SPECIALIZED-XEP" ; a particular subspecies of extended function name
+   "FNAME-HAS-SPECIALIZED-XEP-P" "SET-FNAME-SPECIALIZED-XEP-NAME"
 
    "LEGAL-VARIABLE-NAME-P"
    "LEGAL-FUN-NAME-P" "LEGAL-FUN-NAME-OR-TYPE-ERROR"
@@ -913,6 +912,8 @@ possibly temporarily, because it might be used internally.")
    "WEAK-VECTOR"
    "WEAK-VECTOR-LEN"
    "WEAK-VECTOR-REF"
+   "MAKE-WEAK-VECTOR"
+   "WEAK-VECTOR-P"
 
    ;; These could be moved back into SB-EXT if someone has
    ;; compelling reasons, but hopefully we can get by
@@ -936,7 +937,6 @@ possibly temporarily, because it might be used internally.")
    "FAST-READ-CHAR-REFILL"
    "FAST-READ-S-INTEGER"
    "FAST-READ-U-INTEGER"
-   "FAST-READ-VAR-U-INTEGER"
    "FILE-NAME"
    "FORM-TRACKING-STREAM"
    "FORM-TRACKING-STREAM-OBSERVER"
@@ -956,6 +956,10 @@ possibly temporarily, because it might be used internally.")
    "!BEGIN-COLLECTING-COLD-INIT-FORMS"
    "!COLD-INIT-FORMS"
    "!DEFUN-FROM-COLLECTED-COLD-INIT-FORMS"
+
+   ;; tree shaker exceptions
+
+   "!DONT-SHAKE"
 
    ;; catch tags
 
@@ -1011,7 +1015,7 @@ Lisp extension proposal by David N. Gray")
            "%CAST"
            "%DEREF-ADDR" "%HEAP-ALIEN" "%HEAP-ALIEN-ADDR"
            "%LOCAL-ALIEN-ADDR" "%LOCAL-ALIEN-FORCED-TO-MEMORY-P" "%SAP-ALIEN"
-           "%NATURALIZE-C-STRING"
+           "%NATURALIZE-C-STRING" "%NATURALIZE-BASE-STRING/WORD"
            "%SET-DEREF" "%SET-HEAP-ALIEN" "%SET-LOCAL-ALIEN" "%SET-SLOT"
            "%SLOT-ADDR" "*SAVED-FP*" "*VALUES-TYPE-OKAY*"
            "*ALIEN-TYPE-HASHSETS*"
@@ -1060,15 +1064,22 @@ Lisp extension proposal by David N. Gray")
            "NOTE-LOCAL-ALIEN-TYPE"
            "PARSE-ALIEN-TYPE" "UNPARSE-ALIEN-TYPE"))
 
+;;; DON'T ADD MORE PRIVATE STUFF TO THIS MESS. This package is
+;;; effectively public, as too many publicly documented things live in
+;;; it. Unfortunately, it also has many private things. We can't move
+;;; the public things without breaking compatibility, but maybe we
+;;; should remove private stuff. -- MG, 2026-10-10
 (defpackage "SB-SYS"
   (:documentation
-   "private: In theory, this \"contains functions and information
-necessary for system interfacing\" (said cmu-user.tex at the time
-of the SBCL code fork). That probably was and is a good idea, but in
-practice, the distinctions between this package and SB-KERNEL
-and even SB-VM seem to have become somewhat blurred over the years.
-Some anomalies (e.g. FIND-IF-IN-CLOSURE being in SB-SYS instead of
-SB-KERNEL) have been undone, but probably more remain.")
+   "semi-public: private except for things documented in the user manual
+
+In theory, this \"contains functions and information
+necessary for system interfacing\" (said cmu-user.tex at the time of
+the SBCL code fork). That probably was and is a good idea, but in
+practice, the distinctions between this package and `SB-KERNEL` and even
+`SB-VM` seem to have become somewhat blurred over the years. Some
+anomalies (e.g. SB-IMPL::FIND-IF-IN-CLOSURE being in `SB-IMPL` instead
+of `SB-KERNEL`) have been undone, but probably more remain.")
   (:use "CL" "SB-EXT" "SB-INT")
   (:export
    ;; FIXME: %PRIMITIVE shouldn't be here. (I now know that %SYS
@@ -1111,6 +1122,7 @@ SB-KERNEL) have been undone, but probably more remain.")
    "FD-STREAM" "FD-STREAM-FD" "FD-STREAM-P"
    "FIND-DYNAMIC-FOREIGN-SYMBOL-ADDRESS"
    "FIND-FOREIGN-SYMBOL-ADDRESS"
+   "FINISH-INITIALIZATION-WARNINGS"
    #+(and win32 x86-64) "FOREIGN-HEAP-CORRUPTION"
    "FOREIGN-SYMBOL-SAP"
    "FOREIGN-SYMBOL-ADDRESS"
@@ -1140,6 +1152,11 @@ SB-KERNEL) have been undone, but probably more remain.")
    "SAP-REF-8"
    "SAP-REF-DOUBLE" "SAP-REF-LISPOBJ" "SAP-REF-LONG"
    "SAP-REF-SAP" "SAP-REF-SINGLE"
+   ;; The "internal" sap ref accessors are only to aid compiling DEREF
+   ;; and not for users.
+   "%SAP-REF-16-INDEXED" "%SIGNED-SAP-REF-16-INDEXED"
+   "%SAP-REF-32-INDEXED" "%SIGNED-SAP-REF-32-INDEXED"
+   "%SAP-REF-64-INDEXED" "%SIGNED-SAP-REF-64-INDEXED"
    "SAP<" "SAP<=" "SAP=" "SAP>" "SAP>="
    "SCRUB-CONTROL-STACK" "SERVE-ALL-EVENTS"
    "SIGNAL-DEADLINE"
@@ -1158,8 +1175,7 @@ SB-KERNEL) have been undone, but probably more remain.")
    "WITH-FD-HANDLER"
    "WITH-INTERRUPTS" "WITH-LOCAL-INTERRUPTS"
    "WITH-PINNED-OBJECTS" "WITHOUT-GCING"
-   "WITHOUT-INTERRUPTS"
-   "WITH-INTERRUPT-BINDINGS"))
+   "WITHOUT-INTERRUPTS"))
 
 (defpackage "SB-ASSEM"
   (:documentation "private: the assembler, used by the compiler")
@@ -1180,7 +1196,7 @@ SB-KERNEL) have been undone, but probably more remain.")
            "ASMSTREAM-CONSTANT-TABLE"
            "ASMSTREAM-CONSTANT-VECTOR"
            "APPEND-SECTIONS" "ASSEMBLE-SECTIONS"
-           "EMIT" ".ALIGN" ".BYTE" ".LISPWORD" ".SKIP"
+           "EMIT" ".ALIGN" ".BYTE" ".BYTES" ".LISPWORDS" ".SKIP"
            ".COMMENT"
            "EMIT-ALIGNMENT" "EMIT-BYTE" "EMIT-BACK-PATCH"
            "EMIT-CHOOSER" "DEFINE-BITFIELD-EMITTER"
@@ -1201,30 +1217,32 @@ SB-KERNEL) have been undone, but probably more remain.")
            "VARIABLE-LENGTH"
            "SEGMENT-COLLECT-DYNAMIC-STATISTICS"
            "SECTION-START"
-           "STMT-LABELS" "STMT-MNEMONIC" "STMT-OPERANDS"
+           "STMT-LABELS" "STMT-PREFIX" "STMT-OP" "STMT-OPERANDS"
            "STMT-PLIST"
            "STMT-PREV" "STMT-NEXT"
            "ADD-STMT-LABELS" "DELETE-STMT"
+           "REPLACE-PREFIXED" "REPLACE-STMT" "REPLACE-OPERANDS"
            "LABELED-STATEMENT-P"
            "DEFPATTERN"))
 
 (defpackage "SB-ALIEN"
   ;; FIXME: This nickname is a deprecated hack for backwards
-  ;; compatibility with code which assumed the CMU-CL-style
+  ;; compatibility with code which assumed the CMUCL-style
   ;; SB-ALIEN/SB-C-CALL split. That split went away and was deprecated
   ;; in 0.7.0, so we should get rid of this nickname after a while.
   (:nicknames "SB-C-CALL")
-  (:documentation "public: the ALIEN foreign function interface (If you're
-porting CMU CL code, note that this package corresponds roughly to a union
-of the packages ALIEN and C-CALL at the time of the SBCL fork. SB-C-CALL
+  (:documentation "public: the `ALIEN` foreign function interface (If you're
+porting CMUCL code, note that this package corresponds roughly to a union
+of the packages `ALIEN` and `C-CALL` at the time of the SBCL fork. `SB-C-CALL`
 is a deprecated nickname to help ease the transition from older versions
-of SBCL which maintained the CMU-CL-style split into two packages.)")
+of SBCL which maintained the CMUCL-style split into two packages.)")
   (:use "CL" "SB-EXT" "SB-INT" "SB-SYS" "SB-ALIEN-INTERNALS")
   (:import-from "CL" "*" "ARRAY" "CHAR" "DOUBLE-FLOAT" "FLOAT" "FUNCTION"
                 "BOOLEAN" "INTEGER" "LONG-FLOAT" "SINGLE-FLOAT" "UNION" "VALUES")
   (:import-from "SB-SYS" "SYSTEM-AREA-POINTER")
   (:export "*" "ADDR" "ALIEN" "ALIEN-FUNCALL" "ALIEN-FUNCALL-INTO" "ALIEN-SAP"
-           "ALIEN-SIZE" "ARRAY" "BOOLEAN" "CAST" "CHAR" "C-STRING"
+           "ALIEN-SIZE" "ALIEN-TYPE"
+           "ARRAY" "BOOLEAN" "CAST" "CHAR" "C-STRING"
            "DEFINE-ALIEN-ROUTINE" "DEFINE-ALIEN-TYPE" "DEFINE-ALIEN-VARIABLE"
            "DEREF" "DOUBLE-FLOAT" "DOUBLE" "ENUM" "EXTERN-ALIEN"
            "FLOAT" "FREE-ALIEN" "FUNCTION"
@@ -1257,7 +1275,7 @@ of SBCL which maintained the CMU-CL-style split into two packages.)")
   (:documentation
    "private: a wrapper layer for SBCL itself to use when talking with
 an underlying Unix-y operating system.  This was a public package in
-CMU CL, but that was different.  CMU CL's UNIX package tried to
+CMUCL, but that was different.  CMUCL's UNIX package tried to
 provide a comprehensive, stable Unix interface suitable for the end
 user.  This package only tries to implement what happens to be needed
 by the current implementation of SBCL, and makes no guarantees of
@@ -1280,9 +1298,8 @@ interface stability.")
 
    ;; stuff with a one-to-one mapping to Unix constructs
 
-   "DEV-T"
-   "F_OK" "GID-T"
-   "INO-T" "UNIX-ACCESS" "UNIX-SETITIMER" "UNIX-GETITIMER"
+   "F_OK"
+   "UNIX-ACCESS" "UNIX-SETITIMER" "UNIX-GETITIMER"
    "L_INCR" "L_SET" "L_XTND" "O_APPEND" "O_CREAT" "O_NOCTTY" "O_EXCL"
    "O_RDONLY" "O_RDWR" "O_TRUNC" "O_WRONLY" "POSIX-GETCWD"
    "POSIX-GETCWD/"
@@ -1296,15 +1313,13 @@ interface stability.")
    "ST-CTIME" "ST-DEV" "ST-GID" "ST-MODE" "ST-MTIME" "ST-NLINK"
    "ST-RDEV" "ST-SIZE" "ST-UID" "STAT" "TIME-T"
    "TIMEVAL"
-   "TIOCGPGRP"
    "CLOCK-GETTIME" "TV-SEC" "TV-USEC"
-   "UID-T" "UNIX-CLOSE"
+   "UNIX-CLOSE"
    "UNIX-CLOSEDIR" "UNIX-DIRENT-NAME" "UNIX-DUP" "UNIX-FCLOSE"
    "UNIX-FILE-MODE" "UNIX-FSTAT"
    "UNIX-GETHOSTNAME" "UNIX-GETPID" "UNIX-GETRUSAGE"
    "UNIX-GETTIMEOFDAY" "UNIX-GETUID" "UNIX-GID"
    "UNIX-EXIT"
-   "UNIX-IOCTL"
    "UNIX-ISATTY" "UNIX-LSEEK" "UNIX-LSTAT" "UNIX-MKDIR"
    "UNIX-OPEN" "UNIX-OPENDIR" "UNIX-PATHNAME" "UNIX-PID"
    "UNIX-PIPE" "UNIX-POLL" "UNIX-SIMPLE-POLL"
@@ -1457,7 +1472,7 @@ SBCL itself")
 (defpackage "SB-KERNEL"
   (:documentation
    "private: Theoretically this 'hides state and types used for package
-integration' (said CMU CL architecture.tex) and that probably was and
+integration' (said CMUCL architecture.tex) and that probably was and
 is a good idea, but see SB-SYS re. blurring of boundaries.")
   (:use "CL" "SB-ALIEN" "SB-ALIEN-INTERNALS" "SB-BIGNUM"
         "SB-EXT" "SB-INT" "SB-SYS" "SB-GRAY")
@@ -1468,11 +1483,7 @@ is a good idea, but see SB-SYS re. blurring of boundaries.")
                 "%MAKE-SIMD-PACK-UB32"
                 "%MAKE-SIMD-PACK-UB64"
                 "%MAKE-SIMD-PACK-DOUBLE"
-                "%MAKE-SIMD-PACK-SINGLE"
-                "%SIMD-PACK-UB32S"
-                "%SIMD-PACK-UB64S"
-                "%SIMD-PACK-DOUBLES"
-                "%SIMD-PACK-SINGLES")
+                "%MAKE-SIMD-PACK-SINGLE")
   (:export "%%DATA-VECTOR-REFFERS%%"
            "%%DATA-VECTOR-SETTERS%%"
            "%ACOS" "%ACOSH"
@@ -1553,8 +1564,8 @@ is a good idea, but see SB-SYS re. blurring of boundaries.")
            "%HYPOT" "%HYPOTF"
            "%INSTANCE-CAS"
            "%LDB"
-           "%LOG" "%LOGB" "%LOG10"
-           "%LOGF" "%LOGBF" "%LOG10F"
+           "%LOG" "%LOG10"
+           "%LOGF" "%LOG10F"
            "%LAST0"
            "%LAST1"
            "%LASTN/FIXNUM"
@@ -1575,6 +1586,8 @@ is a good idea, but see SB-SYS re. blurring of boundaries.")
            "%MAKE-RATIO"
            #+sb-simd-pack "%MAKE-SIMD-PACK"
            #+sb-simd-pack-256 "%MAKE-SIMD-PACK-256"
+           #+sb-simd-pack-512 "%MAKE-SIMD-PACK-512"
+           #+sb-simd-pack-512 "%MAKE-SIMD-PACK-512-MASK"
            "%MAKE-STRUCTURE-INSTANCE"
            "%MAKE-STRUCTURE-INSTANCE-ALLOCATOR"
            "%MAP" "%MAP-FOR-EFFECT-ARITY-1"
@@ -1613,7 +1626,6 @@ is a good idea, but see SB-SYS re. blurring of boundaries.")
            "%RASSOC-TEST"
            "%RASSOC-TEST-NOT"
            "%VECTOR-RAW-BITS"
-           "%SCALB" "%SCALBN"
            "%RAW-INSTANCE-ATOMIC-INCF/WORD"
            "%RAW-INSTANCE-CAS/WORD" "%RAW-INSTANCE-XCHG/WORD"
            "%RAW-INSTANCE-REF/WORD" "%RAW-INSTANCE-SET/WORD"
@@ -1707,7 +1719,7 @@ is a good idea, but see SB-SYS re. blurring of boundaries.")
            "COERCE-SYMBOL-TO-FUN"
            "COERCE-TO-EXTENDED-SEQUENCE"
            "COERCE-TO-FUN" "COERCE-TO-LEXENV" "COERCE-TO-LIST"
-           "COERCE-TO-VALUES" "COERCE-TO-VECTOR"
+           "COERCE-TO-VALUES"
            "COMPLEX-DOUBLE-FLOAT" "COMPLEX-DOUBLE-FLOAT-P"
            "COMPLEX-FLOAT-P"
            #+long-float ("COMPLEX-LONG-FLOAT" "COMPLEX-LONG-FLOAT-P")
@@ -1817,7 +1829,7 @@ is a good idea, but see SB-SYS re. blurring of boundaries.")
            "LAYOUT-EQUALP-IMPL"
            "BITMAP-NWORDS"
            "LAYOUT-DEPTHOID"
-           "LAYOUT-ID"
+           "LAYOUT-ID" "ENSURE-LAYOUT-ID"
            "LAYOUT-FOR-PCL-OBJ-P"
            #+(or x86-64 x86) "%LEA"
            "LEXENV" "LEXENV-DESIGNATOR" "LINE-LENGTH"
@@ -1898,10 +1910,10 @@ is a good idea, but see SB-SYS re. blurring of boundaries.")
            "OBJECT-NOT-SIMPLE-ARRAY-COMPLEX-DOUBLE-FLOAT-ERROR"
            #+long-float
            "OBJECT-NOT-SIMPLE-ARRAY-COMPLEX-LONG-FLOAT-ERROR"
-           #+sb-simd-pack
-           "OBJECT-NOT-SIMD-PACK-ERROR"
-           #+sb-simd-pack-256
-           "OBJECT-NOT-SIMD-PACK-256-ERROR"
+           #+sb-simd-pack     "OBJECT-NOT-SIMD-PACK-ERROR"
+           #+sb-simd-pack-256 "OBJECT-NOT-SIMD-PACK-256-ERROR"
+           #+sb-simd-pack-512 "OBJECT-NOT-SIMD-PACK-512-ERROR"
+           #+sb-simd-pack-512 "OBJECT-NOT-SIMD-PACK-512-MASK-ERROR"
            "OBJECT-NOT-SIMPLE-ARRAY-COMPLEX-SINGLE-FLOAT-ERROR"
            "OBJECT-NOT-SIMPLE-ARRAY-DOUBLE-FLOAT-ERROR"
            "OBJECT-NOT-SIMPLE-ARRAY-ERROR"
@@ -2029,6 +2041,7 @@ is a good idea, but see SB-SYS re. blurring of boundaries.")
            "%INSTANCE-SET"
            "TESTABLE-TYPE-P"
            "TLS-EXHAUSTED-ERROR"
+           "TOO-MANY-RETURN-VALUES-ERROR"
            "*TOP-LEVEL-FORM-P*"
            "TWO-ARG-*" "TWO-ARG-+" "TWO-ARG--" "TWO-ARG-/"
            "TWO-ARG-/=" "TWO-ARG-<" "TWO-ARG-<=" "TWO-ARG-="
@@ -2344,13 +2357,13 @@ is a good idea, but see SB-SYS re. blurring of boundaries.")
            "PROFILE-DEINIT"
 
            ;; Note: These are out of lexicographical order
-           ;; because in CMU CL they were defined as
+           ;; because in CMUCL they were defined as
            ;; internal symbols in package "CL" imported
            ;; into package "C", as opposed to what we're
            ;; doing here, defining them as external symbols
            ;; in a package which is used by both "SB-C" and
            ;; "SB-IMPL". (SBCL's "SB-C" is directly
-           ;; analogous to CMU CL's "C"; and for this
+           ;; analogous to CMUCL's "C"; and for this
            ;; purpose, SBCL's "SB-IMPL" is analogous to CMU
            ;; CL's "CL".) As far as I know there's nothing
            ;; special about them, so they could be merged
@@ -2362,7 +2375,9 @@ is a good idea, but see SB-SYS re. blurring of boundaries.")
            "SIMPLE-BASE-STRING="
            #+sb-unicode "SIMPLE-CHARACTER-STRING="
            "%SP-STRING-COMPARE" "%SP-STRING="
-           "%SETNTH" "%SETELT"
+           "%SETNTH"
+           "%SETELT" "%SETELT-LIST"
+           "ELT-LIST"
            "%SET-ROW-MAJOR-AREF" "%SET-FILL-POINTER"
            "%SET-FDEFINITION" "%SCHARSET"
            "%RPLACD" "%RPLACA" "%PUT" "%CHARSET"
@@ -2370,18 +2385,15 @@ is a good idea, but see SB-SYS re. blurring of boundaries.")
            "INLINE-VOP"
            "WRAP-IF" "COND-DISPATCH"
            "MAKE-DEFS"
-           "COPY-REMOVE" "COPY-REMOVE-IF" "COPY-REMOVE-IF-NOT")
+           "COPY-REMOVE" "COPY-REMOVE-IF" "COPY-REMOVE-IF-NOT"
+           "QUIET=" "QUIET<")
   #+sb-simd-pack
   (:export "SIMD-PACK"
            "SIMD-PACK-P"
            "%MAKE-SIMD-PACK-UB32"
            "%MAKE-SIMD-PACK-UB64"
            "%MAKE-SIMD-PACK-DOUBLE"
-           "%MAKE-SIMD-PACK-SINGLE"
-           "%SIMD-PACK-UB32S"
-           "%SIMD-PACK-UB64S"
-           "%SIMD-PACK-DOUBLES"
-           "%SIMD-PACK-SINGLES")
+           "%MAKE-SIMD-PACK-SINGLE")
   #+sb-simd-pack
   (:export "%SIMD-PACK-TAG"
            "%SIMD-PACK-LOW"
@@ -2390,6 +2402,13 @@ is a good idea, but see SB-SYS re. blurring of boundaries.")
   (:export "%SIMD-PACK-256-TAG"
            "%SIMD-PACK-256-0" "%SIMD-PACK-256-1"
            "%SIMD-PACK-256-2" "%SIMD-PACK-256-3")
+  #+sb-simd-pack-512
+  (:export "%SIMD-PACK-512-TAG"
+           "%SIMD-PACK-512-MASK-VALUE"
+           "%SIMD-PACK-512-0" "%SIMD-PACK-512-1"
+           "%SIMD-PACK-512-2" "%SIMD-PACK-512-3"
+           "%SIMD-PACK-512-4" "%SIMD-PACK-512-5"
+           "%SIMD-PACK-512-6" "%SIMD-PACK-512-7")
   #+sb-simd-pack
   (:export "SIMD-PACK-SINGLE"
            "SIMD-PACK-DOUBLE"
@@ -2403,14 +2422,19 @@ is a good idea, but see SB-SYS re. blurring of boundaries.")
            "SIMD-PACK-256-INT"
            "SIMD-PACK-256-TYPE"
            "SIMD-PACK-256-TYPE-TAG-MASK")
+  #+sb-simd-pack-512
+  (:export "SIMD-PACK-512-SINGLE"
+           "SIMD-PACK-512-DOUBLE"
+           "SIMD-PACK-512-INT"
+           "SIMD-PACK-512-TYPE"
+           "SIMD-PACK-512-TYPE-TAG-MASK")
   #+long-float
   (:export "LONG-FLOAT-EXPONENT" "LONG-FLOAT-EXP-BITS"
            "LONG-FLOAT-HIGH-BITS" "LONG-FLOAT-LOW-BITS"
            "LONG-FLOAT-MID-BITS"))
 
 (defpackage "SB-SEQUENCE"
-  (:documentation "semi-public: implements something which might eventually
-be submitted as a CDR")
+  (:documentation "public: this might eventually be submitted as a \\CDR")
   (:use)
   (:export "PROTOCOL-UNIMPLEMENTED"
            "PROTOCOL-UNIMPLEMENTED-OPERATION"
@@ -2473,6 +2497,11 @@ be submitted as a CDR")
            "ANSI-STREAM-UNREAD-CHAR"
            "DISPATCH-TABLES" "CHARACTER-MACRO-HASH-TABLE" "CHARACTER-MACRO-ARRAY"
            "TOKEN-DELIMITERP" "WHITESPACE[2]P" "WITH-READ-BUFFER"
+           ;; Early DOCUMENTATION
+
+           "RANDOM-DOCUMENTATION"
+           "CANONICAL-DOCSTRING"
+
            ;; other
 
            "+INTERNAL-FEATURES+"
@@ -2484,7 +2513,7 @@ be submitted as a CDR")
 
 #+sb-eval
 (defpackage "SB-EVAL"
-  (:documentation "internal: the evaluator implementation used to execute code without compiling it.")
+  (:documentation "private: the evaluator implementation used to execute code without compiling it.")
   (:use "CL" "SB-KERNEL" "SB-EXT" "SB-INT")
   (:export "INTERPRETED-FUNCTION-NAME"
            "INTERPRETED-FUNCTION-DEBUG-NAME"
@@ -2543,6 +2572,7 @@ be submitted as a CDR")
   (:use "CL" "SB-ALIEN-INTERNALS" "SB-ALIEN" "SB-ASSEM" "SB-BIGNUM"
         #+sb-dyncount "SB-DYNCOUNT" "SB-EXT" "SB-FASL" "SB-INT"
         "SB-KERNEL" "SB-SYS")
+  (:shadow "EXIT")
   (:import-from "SB-FASL" "+FIXUP-KINDS+")
   (:import-from "SB-ASSEM" "BRANCH" "FLUSHABLE")
   ;; These are for SB-DEBUG.
@@ -2562,7 +2592,6 @@ be submitted as a CDR")
            "FINITE-SB-WIRED-MAP" "FINITE-SB-CONFLICTS"
            "FINITE-SB-CURRENT-SIZE" "FINITE-SB-LAST-BLOCK-COUNT"
            "FINITE-SB-LAST-OFFSET" "FINITE-SB-LIVE-TNS"
-           "FINITE-SB-SIZE-ALIGNMENT" "FINITE-SB-SIZE-INCREMENT"
            "GET-OPERAND-INFO" "GLOBAL-CONFLICTS-BLOCK"
            "GLOBAL-CONFLICTS-CONFLICTS" "GLOBAL-CONFLICTS-KIND"
            "GLOBAL-CONFLICTS-NEXT-TNWISE" "GLOBAL-CONFLICTS-NUMBER"
@@ -2582,14 +2611,14 @@ be submitted as a CDR")
            "LOOP-DEPTH" "MAKE-TN" "MOVE-OPERAND" "NODE" "NODE-LEXENV"
            "OPERAND-PARSE-NAME" "POSITION-IN"
            "PRIMITIVE-TYPE-SCS" "PRINT-TN-GUTS"
-           "SB-KIND" "SB-SIZE"
+           "SB-KIND" "SB-SIZE" "SB-SIZE-ALIGNMENT" "SB-SIZE-INCREMENT"
            "SC-LOCATIONS" "MAKE-SC-LOCATIONS" "SC-OFFSET-TO-SC-LOCATIONS"
            "SC-LOCATIONS-COUNT" "SC-LOCATIONS-FIRST" "SC-LOCATIONS-MEMBER"
            "DO-SC-LOCATIONS"
            "SC-ALIGNMENT" "SC-ALLOWED-BY-PRIMITIVE-TYPE"
            "SC-ALTERNATE-SCS" "SC-CONSTANT-SCS" "SC-ELEMENT-SIZE"
            "SC-LOCATIONS" "SC-MOVE-FUNS" "SC-RESERVE-LOCATIONS"
-           "SC-SAVE-P" "SC-VECTOR"
+           "SC-SAVE-P" "SC-VECTOR" "SC-UNBOUNDED-ALTERNATE-SC"
            "SET-BIT-VECTOR"
            "TEMPLATE-NAME"
            "TN-COST" "TN-GLOBAL-CONFLICTS" "TN-LEAF"
@@ -2621,15 +2650,23 @@ be submitted as a CDR")
            "*COMPILATION*"
            "*COMPILE-TO-MEMORY-SPACE*"
            "*LEXENV*"
-           "*SUPPRESS-VALUES-DECLARATION*"
 
            #+x86 "SET-FPU-WORD-FOR-C"
            #+x86 "SET-FPU-WORD-FOR-LISP"
-           "ALIGN-STACK-POINTER"
            "ALIEN-FUNCALL-SAVES-FP-AND-PC"
            "ALLOC-ALIEN-STACK-SPACE" "ALLOC-NUMBER-STACK-SPACE"
            "ALLOCATE-CODE-OBJECT" "ALLOCATE-FRAME"
            "ALLOCATE-FULL-CALL-FRAME"
+           #+tls-based-mv-return
+           "ALLOCATE-DIRECT-MV-CALL-FRAME"
+           #+tls-based-mv-return
+           "CALL-DIRECT"
+           #+tls-based-mv-return
+           "CALL-DIRECT-NAMED"
+           #+tls-based-mv-return
+           "MV-CALL-DIRECT"
+           #+tls-based-mv-return
+           "MV-CALL-DIRECT-NAMED"
            "ALWAYS-TRANSLATABLE"
            "ANCESTOR-FRAME-REF" "ANCESTOR-FRAME-SET"
            "ANY"
@@ -2682,6 +2719,7 @@ be submitted as a CDR")
            "DO-FORMS-FROM-INFO"
            "EMIT-BLOCK-HEADER"
            "ENVIRONMENT-DEBUG-LIVE-TN" "ENVIRONMENT-LIVE-TN"
+           "EVAL-WITH-COMPILE-IN-LEXENV"
            "FAST-SYMBOL-VALUE"
            "FAST-SYMBOL-GLOBAL-VALUE"
            "FIXUP-NOTE-KIND"
@@ -2769,7 +2807,7 @@ be submitted as a CDR")
            "TYPE-CHECK-ERROR" "UNBIND" "UNBIND-N" "UNBIND-TO-HERE"
            "UNSAFE" "UNSAFELY-FLUSHABLE" "UNWIND" "UWP-ENTRY"
            "UNPACK-CODE-FIXUP-LOCS"
-           "VERIFY-ARG-COUNT" "WRITE-PACKED-BIT-VECTOR"
+           "VERIFY-ARG-COUNT" "WITH-PARSED-KEYWORDS" "WRITE-PACKED-BIT-VECTOR"
            "WRITE-VAR-INTEGER" "WRITE-VAR-STRING" "XEP-ALLOCATE-FRAME"
            "XEP-SETUP-SP"
            "LABEL-ID" "FIXUP" "FIXUP-FLAVOR" "FIXUP-NAME" "FIXUP-OFFSET"
@@ -2829,6 +2867,16 @@ be submitted as a CDR")
 
            "MAP-PACKED-XREF-DATA" "MAP-SIMPLE-FUNS"))
 
+#+adaptive-conset
+(defpackage "SB-INTEGER-SPARSE-SET"
+  (:use "CL" "SB-INT" "SB-EXT")
+  (:import-from "SB-C" "INSERT-ARRAY-BOUNDS-CHECKS")
+  (:export "MAKE-INT-SSET" "COPY-INT-SSET"
+           "DO-INT-SSET-ELEMENTS" "INT-SSET="
+           "INT-SSET-ADJOIN" "INT-SSET-DELETE" "INT-SSET-MEMBER"
+           "INT-SSET-UNION" "INT-SSET-INTERSECTION" "INT-SSET-DIFFERENCE"
+           "INT-SSET-EMPTY" "INT-SSET-COUNT"))
+
 (defpackage "SB-REGALLOC"
   (:documentation "private: implementation of the compiler's register allocator")
   (:use "CL" "SB-EXT" "SB-INT" "SB-KERNEL" "SB-SYS" "SB-C")
@@ -2841,7 +2889,6 @@ be submitted as a CDR")
                 "FINITE-SB-WIRED-MAP" "FINITE-SB-CONFLICTS"
                 "FINITE-SB-CURRENT-SIZE" "FINITE-SB-LAST-BLOCK-COUNT"
                 "FINITE-SB-LAST-OFFSET" "FINITE-SB-LIVE-TNS"
-                "FINITE-SB-SIZE-ALIGNMENT" "FINITE-SB-SIZE-INCREMENT"
                 "GET-OPERAND-INFO" "GLOBAL-CONFLICTS-BLOCK"
                 "GLOBAL-CONFLICTS-CONFLICTS" "GLOBAL-CONFLICTS-KIND"
                 "GLOBAL-CONFLICTS-NEXT-TNWISE" "GLOBAL-CONFLICTS-NUMBER"
@@ -2861,13 +2908,14 @@ be submitted as a CDR")
                 "LOOP-DEPTH" "MAKE-TN" "MOVE-OPERAND" "NODE" "NODE-LEXENV"
                 "OPERAND-PARSE-NAME" "POSITION-IN"
                 "PRIMITIVE-TYPE-SCS" "PRINT-TN-GUTS"
-                "SB-KIND" "SB-SIZE"
+                "SB-KIND" "SB-SIZE" "SB-SIZE-ALIGNMENT" "SB-SIZE-INCREMENT"
                 "SC-LOCATIONS" "MAKE-SC-LOCATIONS" "SC-OFFSET-TO-SC-LOCATIONS"
                 "SC-LOCATIONS-COUNT" "SC-LOCATIONS-FIRST" "SC-LOCATIONS-MEMBER"
                 "DO-SC-LOCATIONS"
                 "SC-ALIGNMENT" "SC-ALLOWED-BY-PRIMITIVE-TYPE"
                 "SC-ALTERNATE-SCS" "SC-CONSTANT-SCS" "SC-ELEMENT-SIZE"
-                "SC-LOCATIONS" "SC-MOVE-FUNS" "SC-RESERVE-LOCATIONS"
+                "SC-UNBOUNDED-ALTERNATE-SC" "SC-LOCATIONS"
+                "SC-MOVE-FUNS" "SC-RESERVE-LOCATIONS"
                 "SC-SAVE-P" "SC-VECTOR"
                 "SET-BIT-VECTOR"
                 "TEMPLATE-NAME"
@@ -2890,7 +2938,7 @@ be submitted as a CDR")
 
 (defpackage "SB-VM"
   (:documentation
-   "internal: the default place to hide information about the hardware and data
+   "private: the default place to hide information about the hardware and data
 structure representations")
   (:use "CL" "SB-ALIEN" "SB-ALIEN-INTERNALS" "SB-ASSEM" "SB-C"
         "SB-EXT" "SB-INT" "SB-KERNEL" "SB-SYS" "SB-UNIX")
@@ -2953,13 +3001,13 @@ structure representations")
            "COMPLEX-RATIONAL-WIDETAG"
            "COMPLEX-VECTOR-WIDETAG" "CONS-CAR-SLOT" "CONS-CDR-SLOT"
            "CONS-SIZE" "CONSTANT-SC-NUMBER"
+           "CONTEXT-CALL-SITE-TARGET"
            "CONTEXT-FLOATING-POINT-MODES" "CONTEXT-FLOAT-REGISTER"
            "CONTEXT-PC" "CONTEXT-REGISTER" "BOXED-CONTEXT-REGISTER"
            "CONTROL-STACK-SC-NUMBER"
            "COPY-NUMBER-TO-HEAP"
            #+sb-safepoint "CSP-SAFEPOINT-TRAP"
            "*CURRENT-CATCH-BLOCK*"
-           "CURRENT-FLOAT-TRAP"
            "DESCRIPTOR-REG-SC-NUMBER"
            "DO-REFERENCED-OBJECT"
            "DOUBLE-FLOAT-BIAS"
@@ -2988,7 +3036,6 @@ structure representations")
            "FLOAT-STICKY-BITS"
            "FLOAT-TRAPS-BYTE"
            "FP-CONSTANT-SC-NUMBER"
-           "FP-DOUBLE-ZERO-SC-NUMBER" "FP-SINGLE-ZERO-SC-NUMBER"
            "FUNCALLABLE-INSTANCE-TRAMPOLINE-SLOT"
            "FUNCALLABLE-INSTANCE-WIDETAG"
            "FUNCALLABLE-INSTANCE-INFO-OFFSET"
@@ -3135,7 +3182,7 @@ structure representations")
            "SLOT-NAME" "SLOT-OFFSET"
            "SLOT-SPECIAL"
            "+STATIC-FDEFNS+" "STATIC-FUN-OFFSET"
-           "%SPACE-BOUNDS" "SPACE-BYTES"
+           "%SPACE-BOUNDS"
            "STABLE-HASH-REQUIRED-FLAG"
            "HASH-SLOT-PRESENT-FLAG"
            "STATIC-SYMBOL-OFFSET" "STATIC-SYMBOL-P"
@@ -3212,7 +3259,23 @@ structure representations")
    "SIMD-PACK-256-P2-SLOT"
    "SIMD-PACK-256-P3-SLOT"
    "SIMD-PACK-256-SIZE"
-   "SIMD-PACK-256-WIDETAG"))
+   "SIMD-PACK-256-WIDETAG")
+  #+sb-simd-pack-512
+  (:export
+   "SIMD-PACK-512-TAG-SLOT"
+   "SIMD-PACK-512-P0-SLOT"
+   "SIMD-PACK-512-P1-SLOT"
+   "SIMD-PACK-512-P2-SLOT"
+   "SIMD-PACK-512-P3-SLOT"
+   "SIMD-PACK-512-P4-SLOT"
+   "SIMD-PACK-512-P5-SLOT"
+   "SIMD-PACK-512-P6-SLOT"
+   "SIMD-PACK-512-P7-SLOT"
+   "SIMD-PACK-512-SIZE"
+   "SIMD-PACK-512-WIDETAG"
+   "SIMD-PACK-512-MASK-WIDETAG"
+   "SIMD-PACK-512-MASK-SIZE"
+   "SIMD-PACK-512-MASK-VALUE-SLOT"))
 
 (defpackage "SB-DISASSEM"
   (:documentation "private: stuff related to the implementation of the disassembler")
@@ -3271,9 +3334,10 @@ structure representations")
 (defpackage "SB-DEBUG"
   (:documentation
    "sorta public: Eventually this should become the debugger interface, with
-basic stuff like BACKTRACE and ARG. For now, the actual supported interface
-is still mixed indiscriminately with low-level internal implementation stuff
-like *STACK-TOP-HINT* and unsupported stuff like *TRACED-FUN-LIST*.")
+basic stuff like BACKTRACE and ARG. For now, the actual supported
+interface is still mixed indiscriminately with low-level internal
+implementation stuff like SB-DEBUG:*STACK-TOP-HINT* and unsupported
+stuff like SB-DEBUG::*TRACED-FUNS*.")
   (:use "CL" "SB-EXT" "SB-INT" "SB-SYS" "SB-KERNEL")
   (:export "*BACKTRACE-FRAME-COUNT*"
            "*DEBUG-BEGINNER-HELP-P*"
@@ -3333,7 +3397,7 @@ like *STACK-TOP-HINT* and unsupported stuff like *TRACED-FUN-LIST*.")
            "DO-DEBUG-FUN-VARS"
            "ERROR-CONTEXT"
            "FORM-NUMBER-TRANSLATIONS"
-           "FRAME" "FRAME-CATCHES" "FRAME-CODE-LOCATION"
+           "FRAME" "FRAME-CALL-SITE-TARGET" "FRAME-CATCHES" "FRAME-CODE-LOCATION"
            "FRAME-DEBUG-FUN" "FRAME-DOWN"
            "FRAME-FUN-MISMATCH" "FRAME-NUMBER" "FRAME-P" "FRAME-UP"
            "GET-TOPLEVEL-FORM"
@@ -3377,9 +3441,7 @@ like *STACK-TOP-HINT* and unsupported stuff like *TRACED-FUN-LIST*.")
 (defpackage "SB-THREAD"
   (:documentation "public (but low-level): native thread support")
   (:use "CL" "SB-ALIEN" "SB-INT" "SB-SYS" "SB-KERNEL")
-  (:export "%DISPOSE-THREAD-STRUCTS"
-           "*CURRENT-THREAD*"
-           "CURRENT-THREAD-SAP"
+  (:export "*CURRENT-THREAD*"
            "DESTROY-THREAD"
            "INTERRUPT-THREAD"
            "INTERRUPT-THREAD-ERROR"
@@ -3460,7 +3522,7 @@ like *STACK-TOP-HINT* and unsupported stuff like *TRACED-FUN-LIST*.")
            "SEMAPHORE-NOTIFICATION-STATUS"))
 
 (defpackage "SB-WALKER"
-  (:documentation "internal: a code walker used by PCL")
+  (:documentation "private: a code walker used by PCL")
   (:use "CL" "SB-INT" "SB-EXT")
   (:shadow "RECONS")
   (:export "DEFINE-WALKER-TEMPLATE"
@@ -3602,8 +3664,9 @@ ISBN 0-262-61074-4, with exceptions as noted in the User Manual.")
 extensions, but even they are not guaranteed to be present in later
 versions of SBCL, and the other stuff in here is definitely not
 guaranteed to be present in later versions of SBCL.  Use of this
-package is deprecated in favour of SB-MOP.")
+package is deprecated in favor of SB-MOP.")
   (:use "CL" "SB-MOP" "SB-INT" "SB-EXT" "SB-WALKER" "SB-KERNEL")
+  (:import-from "SB-IMPL" "RANDOM-DOCUMENTATION" "CANONICAL-DOCSTRING")
   ;; experimental SBCL-only (for now) symbols
   (:export "SYSTEM-CLASS"
 
@@ -3636,12 +3699,12 @@ package is deprecated in favour of SB-MOP.")
 
 (defpackage "SB-BROTHERTREE"
   (:use "CL" "SB-EXT" "SB-INT")
-  (:documentation "internal: 1-2-Brother tree")
+  (:documentation "private: 1-2-Brother tree")
   (:shadow "DELETE")
   (:export "INSERT" "DELETE" "FIND<=" "FIND>=" "FIND="))
 
 (defpackage "SB-LOCKLESS"
-  (:documentation "internal: lockfree lists")
+  (:documentation "private: lockfree lists")
   (:use "CL" "SB-INT" "SB-EXT" "SB-SYS" "SB-KERNEL")
   (:export "+TAIL+" "%NODE-NEXT" "GET-NEXT"
            "MAKE-SO-SET/STRING" "MAKE-SO-SET/FIXNUM" "MAKE-SO-SET/ADDR"
@@ -3655,7 +3718,7 @@ package is deprecated in favour of SB-MOP.")
 
 #+sb-fasteval
 (defpackage "SB-INTERPRETER"
-  (:documentation "internal: a new EVAL implementation with semantic preprocessing.")
+  (:documentation "private: a new EVAL implementation with semantic preprocessing.")
   (:use "CL" "SB-KERNEL" "SB-EXT" "SB-INT")
   (:import-from "SB-C"
                 "PARSE-EVAL-WHEN-SITUATIONS"

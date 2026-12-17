@@ -654,6 +654,20 @@
                                         (dolist (x (the integer x))))
                                       :allow-warnings 'sb-int:type-warning))))
 
+(with-test (:name :flushed-annotated-value-mismatch)
+  (assert (nth-value 2
+                     (checked-compile '(lambda (x)
+                                        (let ((y (sb-kernel:the* (list :use-annotations t)
+                                                                 (the integer x))))
+                                          (atom y)))
+                                      :allow-warnings 'sb-int:type-warning)))
+  (checked-compile '(lambda (x)
+                     (when x
+                       (unless x
+                         (let ((y (sb-kernel:the* (list :use-annotations t)
+                                                  (the integer x))))
+                           (atom y)))))))
+
 (with-test (:name :loop-list-mismatch)
   (assert (nth-value 2
                      (checked-compile '(lambda (x)
@@ -743,6 +757,18 @@
                       `(lambda (x)
                          (declare (string x))
                          (replace x #(1 2 3)))
+                      :allow-warnings 'warning)))
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (x)
+                         (declare (simple-base-string x))
+                         (replace x '(#\a 1)))
+                      :allow-warnings 'warning)))
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (x)
+                         (declare (simple-base-string x))
+                         (replace x #(#\b 2)))
                       :allow-warnings 'warning)))
   (checked-compile
    `(lambda (n)
@@ -882,6 +908,11 @@
                      (checked-compile
                       '(lambda (n)
                         (setf (car (aref #((1) (2)) n)) 10))
+                      :allow-warnings t)))
+  (assert (nth-value 2
+                     (checked-compile
+                      '(lambda (x)
+                        (sort (if x (aref #((1) (4)) x)) #'>))
                       :allow-warnings t))))
 
 (with-test (:name :constant-modification-nil)
@@ -1100,4 +1131,223 @@
                                         (member x l :key key))
                                       #'list)
                                   1 #'eq))
+                      :allow-style-warnings t))))
+
+(with-test (:name :concatenate-mismatch)
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (m)
+                         (concatenate 'string '(1 #\a) m))
+                      :allow-warnings t))))
+
+(with-test (:name :dont-stop-on-bad-type-declarations)
+  (multiple-value-bind (fun fail warn)
+      (checked-compile
+       `(lambda () (declare (list 1)) 2)
+       :allow-warnings t)
+    (assert (and fail warn))
+    (assert (eql (funcall fun) 2))))
+
+(with-test (:name :macro-argument-modification)
+  (assert (nth-value 2
+                     (checked-compile
+                      '(lambda ()
+                        (macrolet ((a (a)
+                                     (delete 2 (list* '- a))))
+                          (a (* 2 3))))
+                      :allow-warnings 'sb-kernel::macro-arg-modified))))
+
+(with-test (:name :constant-modification-partial-result)
+  (checked-compile
+   '(lambda (b n)
+     (delete 10 (nth n (list* b '(a b a))))))
+  (checked-compile
+   '(lambda (v)
+     (let ((x (cons v "b")))
+       (setf (car x) 10)
+       x))))
+
+(with-test (:name :bad-make-array-dimensions)
+  (assert (nth-value 2
+                     (checked-compile
+                      '(lambda (x)
+                        (declare (integer x))
+                        (make-array (list* 1 x)))
+                      :allow-warnings t)))
+  (assert (nth-value 2
+                     (checked-compile
+                      '(lambda (x)
+                        (make-array (list* -1 x)))
+                      :allow-warnings t)))
+  (assert (nth-value 2
+                     (checked-compile
+                      '(lambda (x)
+                        (make-array (cons x 1)))
+                      :allow-warnings t)))
+  (assert (nth-value 2
+                     (checked-compile
+                      '(lambda (x)
+                        (make-array (list 'a x)))
+                      :allow-warnings t))))
+
+(with-test (:name :improper-list*)
+  (assert (nth-value 2
+                     (checked-compile
+                      '(lambda (x)
+                        (declare (integer x))
+                        (remove 0 (list* 1 x)))
+                      :allow-warnings t)))
+  (assert (nth-value 2
+                     (checked-compile
+                      '(lambda (x)
+                        (declare (integer x))
+                        (remove 2 (cons x 1)))
+                      :allow-warnings t))))
+
+(with-test (:name :check-type-constants)
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (&optional (a nil p))
+                         (when p
+                           (check-type p cons)
+                           a))
+                      :allow-warnings t))))
+
+(with-test (:name :truncate-by-0)
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (a)
+                         (truncate a 0))
+                      :allow-warnings t))))
+
+(with-test (:name :ftype-or-null)
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (f)
+                         (car (funcall (the (or null (function * float)) f))))
+                      :allow-warnings t))))
+
+(with-test (:name :ftype-or-null)
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda ()
+                         (make-sequence '(not t) 10))
+                      :allow-warnings t)))
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (a)
+                         (concatenate '(not t) a))
+                      :allow-warnings t)))
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (a b)
+                         (map '(not t) a b))
+                      :allow-warnings t)))
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (a b)
+                         (merge '(not t) a b c))
+                      :allow-warnings t)))
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda ()
+                         (make-sequence '(not t) 10))
+                      :allow-warnings t)))
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (a)
+                         (concatenate '(not t) a))
+                      :allow-warnings t)))
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (a b)
+                         (map '(not t) a b))
+                      :allow-warnings t)))
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (a b)
+                         (merge '(not t) a b c))
+                      :allow-warnings t))))
+
+(with-test (:name :sequence-key-mismatch)
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (x)
+                         (position x '(1 2) :key #'car))
+                      :allow-warnings t)))
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (x)
+                         (declare ((or (array double-float) (array single-float)) x))
+                         (remove 10 x :key #'car))
+                      :allow-warnings t))))
+
+(with-test (:name :handler-bind-args)
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (x y)
+                         (handler-case (/ x y)
+                           (arithmetic-error (c)
+                             (1+ c))))
+                      :allow-warnings t))))
+
+(with-test (:name :progv-symbol-check)
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (v)
+                         (progv '(2) v))
+                      :allow-warnings t)))
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (v)
+                         (declare (optimize (safety 0)))
+                         (progv '(2) v))
+                      :allow-warnings t))))
+
+(with-test (:name :make-array-bad-arguments)
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda ()
+                         (make-array 1 :displaced-to "a"))
+                      :allow-warnings t)))
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (d)
+                         (make-array 1 :displaced-to d
+                                       :initial-contents 10))
+                      :allow-warnings t)))
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (d)
+                         (make-array 5 :displaced-to d
+                                       :initial-contents '(10)))
+                      :allow-warnings t)))
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (d)
+                         (make-array 5 :displaced-to d
+                                       :element-type 'character
+                                       :initial-element 2))
+                      :allow-warnings t)))
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (d)
+                         (declare ((integer 5 9) n))
+                         (make-array d :initial-contents '(1)))
+                      :allow-warnings t)))
+  (assert (nth-value 2
+                     (checked-compile
+                      `(lambda (d)
+                         (declare ((integer 5 9) n))
+                         (make-array d :initial-contents #(1 2)))
+                      :allow-warnings t))))
+
+(with-test (:name :unused-set-variable)
+  (assert (nth-value 3
+                     (checked-compile
+                      `(lambda ()
+                         (declare (optimize debug))
+                         (let (x)
+                           (setf x #())
+                           1))
                       :allow-style-warnings t))))

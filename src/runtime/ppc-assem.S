@@ -5,7 +5,7 @@
 
 #include "genesis/sbcl.h"
 #include "lispregs.h"
-#include "validate.h"
+#include "thread.h"
 #include "genesis/closure.h"
 #include "genesis/static-symbols.h"
 #include "genesis/thread.h"
@@ -596,7 +596,7 @@ x:
 
 	/* We are receiving unknown multiple values, thus must deal
 	with the single-value and multiple-value cases separately. */
-	b fun_end_breakpoint_multiple_values
+	bf	2, fun_end_breakpoint_multiple_values
 	nop
 
 	/* Multiple values are stored relative to reg_OCFP, which we

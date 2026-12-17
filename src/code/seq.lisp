@@ -1,6 +1,6 @@
 ;;;; generic SEQUENCEs
 ;;;;
-;;;; KLUDGE: comment from original CMU CL source:
+;;;; KLUDGE: comment from original CMUCL source:
 ;;;;   Be careful when modifying code. A lot of the structure of the
 ;;;;   code is affected by the fact that compiler transforms use the
 ;;;;   lower level support functions. If transforms are written for
@@ -10,7 +10,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -292,18 +292,23 @@
              (and (csubtypep type (specifier-type 'vector))
                   (not (csubtypep type (specifier-type '(and vector (not simple-array))))))))))
 
-(declaim (ftype (function (sequence index) nil) signal-index-too-large-error))
-(define-error-wrapper signal-index-too-large-error (sequence index)
-  (let* ((length (length sequence))
-         (max-index (and (plusp length)
-                         (1- length))))
-    (error 'index-too-large-error
-           :datum index
-           :sequence sequence
-           :expected-type (if max-index
-                              `(integer 0 ,max-index)
-                              ;; This seems silly, is there something better?
-                              '(integer 0 (0))))))
+(declaim (ftype (function (sequence index &optional t) nil) signal-index-too-large-error))
+(define-error-wrapper signal-index-too-large-error (sequence index &optional rest)
+  (if rest
+      (error 'index-too-large-error
+             :datum index
+             :sequence rest
+             :expected-type `(integer 0 (,rest)))
+      (let* ((length (length sequence))
+             (max-index (and (plusp length)
+                             (1- length))))
+        (error 'index-too-large-error
+               :datum index
+               :sequence sequence
+               :expected-type (if max-index
+                                  `(integer 0 ,max-index)
+                                  ;; This seems silly, is there something better?
+                                  '(integer 0 (0)))))))
 
 (declaim (ftype (function (t t t) nil) sequence-bounding-indices-bad-error))
 (define-error-wrapper sequence-bounding-indices-bad-error (sequence start end)
@@ -329,12 +334,12 @@
          :format-control "List is circular:~%  ~S"
          :format-arguments (list list)
          :datum list
-         :type '(and list (satisfies list-length))))
+         :expected-type '(and list (satisfies list-length))))
 
 
 
 (defun emptyp (sequence)
-  "Returns T if SEQUENCE is an empty sequence and NIL
+  "Return T if SEQUENCE is an empty sequence and NIL
    otherwise. Signals an error if SEQUENCE is not a sequence."
   (declare (explicit-check sequence))
   (seq-dispatch-checking sequence
@@ -342,17 +347,33 @@
                 (zerop (length sequence))
                 (sb-sequence:emptyp sequence)))
 
+(declaim (maybe-inline elt-list %setelt-list))
+(defun elt-list (list index)
+  (declare (explicit-check)
+           (optimize speed))
+  (prog ((result list)
+         (i index))
+     (when (typep index '(and unsigned-byte fixnum))
+       (go loop))
+   bad
+     (signal-index-too-large-error list index)
+   loop
+     (unless (listp result)
+       (go bad))
+     (if (plusp (truly-the fixnum i))
+         (psetq i (1- i)
+                result (cdr result))
+         (if (atom result)
+             (go bad)
+             (return (car result))))
+     (go loop)))
+
 (defun elt (sequence index)
   "Return the element of SEQUENCE specified by INDEX."
-  (declare (explicit-check sequence))
+  (declare (explicit-check sequence)
+           (inline elt-list))
   (seq-dispatch-checking sequence
-      (do ((count index (1- count))
-           (list sequence (cdr list)))
-          ((= count 0)
-           (if (atom list)
-               (signal-index-too-large-error sequence index)
-               (car list)))
-        (declare (type index count)))
+      (elt-list sequence index)
       (locally
           (declare (optimize (sb-c:insert-array-bounds-checks 0)))
         (when (>= index (length sequence))
@@ -360,18 +381,31 @@
         (aref sequence index))
       (sb-sequence:elt sequence index)))
 
+(defun %setelt-list (list index newval)
+  (declare (explicit-check)
+           (optimize speed))
+  (prog ((result list)
+         (i index))
+     (when (typep index '(and unsigned-byte fixnum))
+       (go loop))
+   bad
+     (signal-index-too-large-error list index)
+   loop
+     (unless (listp result)
+       (go bad))
+     (if (plusp (truly-the fixnum i))
+         (psetq i (1- i)
+                result (cdr result))
+         (if (atom result)
+             (go bad)
+             (return (setf (car result) newval))))
+     (go loop)))
+
 (defun %setelt (sequence index newval)
   "Store NEWVAL as the component of SEQUENCE specified by INDEX."
   (declare (explicit-check sequence))
   (seq-dispatch-checking sequence
-      (do ((count index (1- count))
-           (seq sequence))
-          ((= count 0) (rplaca seq newval) newval)
-        (declare (fixnum count))
-        (let ((cdr (cdr seq)))
-          (if (atom cdr)
-              (signal-index-too-large-error sequence index)
-              (setq seq cdr))))
+      (%setelt-list sequence index newval)
       (if (>= index (length sequence))
           (signal-index-too-large-error sequence index)
           (locally
@@ -383,9 +417,9 @@
   "Return an integer that is the length of SEQUENCE."
   (declare (explicit-check))
   (seq-dispatch-checking sequence
-                (length sequence)
-                (length sequence)
-                (sb-sequence:length sequence)))
+      (length sequence)
+      (length sequence)
+      (sb-sequence:length sequence)))
 
 (defun make-sequence (result-type length &key (initial-element nil iep))
   "Return a sequence of the given RESULT-TYPE and LENGTH, with
@@ -407,7 +441,7 @@
                 (if iep
                     (make-array length :element-type 'character :initial-element initial-element)
                     (make-array length :element-type 'character))))
-             ((and (consp result-type)
+             ((and (consp type)
                    (let ((element-type
                            (case (car type)
                              (vector
@@ -415,9 +449,12 @@
                                 (when (consp et-cdr)
                                   (let ((et-car (car et-cdr))
                                         (d-cdr (cdr et-cdr)))
-                                    (when (and (consp d-cdr)
-                                               (or (cdr d-cdr)
-                                                   (not (eql (car d-cdr) length))))
+                                    (when (cond ((null d-cdr)
+                                                 nil)
+                                                ((listp d-cdr)
+                                                 (or (cdr d-cdr)
+                                                     (not (eql (car d-cdr) length))))
+                                                (t))
                                       (return-from try))
                                     (case et-car
                                       (* t)
@@ -589,35 +626,34 @@
         (if pointer
             (pop pointer)
             (oops)))
-      (if end
-          (let ((n (- end start)))
-            (when (minusp n)
-              (oops))
-            (when (plusp n)
-              (let* ((head (list nil))
-                     (tail head))
-                (declare (dynamic-extent head))
-                (macrolet ((pop-one ()
-                             `(let ((tmp (list (pop pointer))))
-                                (setf (cdr tail) tmp
-                                      tail tmp))))
-                  ;; Bignum case
-                  (loop until (fixnump n)
-                        do (pop-one)
-                           (decf n))
-                  ;; Fixnum case, but leave last element, so we should
-                  ;; still have something left in the sequence.
-                  (let ((m (1- n)))
-                    (declare (fixnum m))
-                    (loop repeat m
-                          do (pop-one)))
-                  (unless pointer
-                    (oops))
-                  ;; OK, pop the last one.
-                  (pop-one)
-                  (cdr head)))))
-            (loop while pointer
-                  collect (pop pointer))))))
+      (unless end
+        (return-from list-subseq (list-copy-seq pointer)))
+      (let ((n (- end start)))
+        (when (minusp n)
+          (oops))
+        (when (plusp n)
+          (let* ((head (list nil))
+                 (tail head))
+            (declare (dynamic-extent head))
+            (macrolet ((pop-one ()
+                         `(let ((tmp (list (pop pointer))))
+                            (setf (cdr tail) tmp
+                                  tail tmp))))
+              ;; Bignum case
+              (loop until (fixnump n)
+                    do (pop-one)
+                       (decf n))
+              ;; Fixnum case, but leave last element, so we should
+              ;; still have something left in the sequence.
+              (let ((m (1- n)))
+                (declare (fixnum m))
+                (loop repeat m
+                      do (pop-one)))
+              (unless pointer
+                (oops))
+              ;; OK, pop the last one.
+              (pop-one)
+              (cdr head))))))))
 
 (defun subseq (sequence start &optional end)
   "Return a copy of a subsequence of SEQUENCE starting with element number
@@ -641,6 +677,10 @@
     (the extended-sequence (values (sb-sequence:copy-seq sequence)))))
 
 (defun list-copy-seq (sequence)
+  #+(or arm64 x86-64)
+  (when sequence ; never call fast-list-copier-macro on NIL
+    (fast-list-copier-macro sequence (the list (cdr new-tail)))) ; for effect
+  #-(or arm64 x86-64)
   (copy-list-macro sequence :check-proper-list t))
 
 ;;;; FILL
@@ -733,15 +773,15 @@
         (let* ((widetag (%other-pointer-widetag vector))
                (bashers (svref %%fill-bashers%% widetag)))
           (macrolet ((fill-float (type)
-                       `(locally
-                            (declare (optimize (speed 3) (safety 0))
-                                     (type ,type item)
-                                     (type (simple-array ,type (*))
-                                           vector))
-                          (do ((index start (1+ index)))
-                              ((= index end))
-                            (declare (index index))
-                            (setf (aref vector index) item)))))
+                       `(progn
+                          (the ,type item)
+                          (locally
+                              (declare (optimize speed (safety 0))
+                                       (type (simple-array ,type (*)) vector))
+                            (do ((index start (1+ index)))
+                                ((= index end))
+                              (declare (index index))
+                              (setf (aref vector index) item))))))
             (cond ((neq bashers 0)
                    (funcall (truly-the function (car (truly-the cons bashers)))
                             (funcall (truly-the function (cdr bashers)) item)
@@ -757,24 +797,24 @@
   vector)
 
 (defun string-fill (sequence item start end)
-  (declare (string sequence))
+  (declare (explicit-check))
   (with-array-data ((data sequence)
                     (start start)
                     (end end)
                     :force-inline t
-                    :check-fill-pointer t)
+                    :check-fill-pointer t
+                    :vector-type string)
     ;; DEFTRANSFORM for FILL will turn these into
     ;; calls to UB*-BASH-FILL.
     (etypecase data
       #+sb-unicode
       ((simple-array character (*))
-       (let ((item (locally (declare (optimize (safety 3)))
-                     (the character item))))
+       (locally (declare (optimize (sb-c:insert-array-bounds-checks 0)))
          (fill data item :start start :end end)))
       ((simple-array base-char (*))
-       (let ((item (locally (declare (optimize (safety 3)))
-                     (the base-char item))))
-         (fill data item :start start :end end))))))
+       (locally (declare (optimize (sb-c:insert-array-bounds-checks 0)))
+         (fill data item :start start :end end)))))
+  sequence)
 
 (defun fill (sequence item &key (start 0) end)
   "Replace the specified elements of SEQUENCE with ITEM."
@@ -946,7 +986,7 @@ many elements are copied."
   "Return a new sequence containing the same elements but in reverse order."
   (declare (explicit-check))
   (seq-dispatch-checking sequence
-    (list-reverse sequence)
+    (truly-the list (revappend sequence nil))
     (vector-reverse sequence)
     ;; The type deriver says that LIST => LIST and VECTOR => VECTOR
     ;; but does not claim to know anything about extended-sequences.
@@ -958,9 +998,7 @@ many elements are copied."
     (the consed-sequence (values (sb-sequence:reverse sequence)))))
 
 (defun list-reverse (list)
-  (do ((new-list ()))
-      ((endp list) new-list)
-    (push (pop list) new-list)))
+  (truly-the list (revappend list nil)))
 
 (defun list-reverse-into-vector (list)
   (declare (explicit-check))
@@ -1165,7 +1203,7 @@ many elements are copied."
 
 
 (defmacro sb-sequence:dosequence ((element sequence &optional return) &body body)
-  "Executes BODY with ELEMENT subsequently bound to each element of
+  "Execute BODY with ELEMENT subsequently bound to each element of
   SEQUENCE, then returns RETURN."
   (multiple-value-bind (forms decls) (parse-body body nil)
     (once-only ((sequence sequence))
@@ -1207,7 +1245,7 @@ many elements are copied."
                (tagbody ,@forms))))))))
 
 (defmacro do-subsequence ((element sequence start end) &body body)
-  "Executes BODY with ELEMENT subsequently bound to each element of
+  "Execute BODY with ELEMENT subsequently bound to each element of
   SEQUENCE, then returns RETURN."
   (multiple-value-bind (forms decls) (parse-body body nil)
     (once-only ((sequence sequence)
@@ -1878,7 +1916,7 @@ many elements are copied."
            (type (or null index) end))
   (let ((key (and key (%coerce-callable-to-fun key))))
    (seq-dispatch-checking sequence
-       (let ((sequence (nthcdr-check-bounds start sequence
+       (let ((list (nthcdr-check-bounds start sequence
                                             start end sequence)))
          (if end
              (cond ((> start end)
@@ -1888,7 +1926,7 @@ many elements are copied."
                         initial-value))
                    (t
                     (let ((count (the index (- end start))))
-                      (let* ((l sequence)
+                      (let* ((l list)
                              (head (list nil))
                              (tail head))
                         (declare (dynamic-extent head))
@@ -1899,21 +1937,24 @@ many elements are copied."
                               (let ((e (apply-key key (pop l))))
                                 (when (<= i 1)
                                   (cond ((not ivp)
+                                         (the list (cdr (truly-the cons tail)))
                                          (setf (cdr tail) e))
                                         (from-end
                                          (setq tail (copy-list-to e tail))
+                                         (the list (cdr (truly-the cons tail)))
                                          (setf (cdr tail) initial-value))
                                         (t
+                                         (the list (cdr (truly-the cons tail)))
                                          (setf (cdr tail) e)
                                          (return-from reduce-append (append initial-value (cdr head)))))
                                   (return))
                                 (setq tail (copy-list-to e tail)))
                               (decf i))
                         (cdr head)))))
-             (if (endp sequence)
+             (if (endp list)
                  (if ivp
                      initial-value)
-                 (let* ((l sequence)
+                 (let* ((l list)
                         (head (list nil))
                         (tail head))
                    (declare (dynamic-extent head))
@@ -1921,11 +1962,14 @@ many elements are copied."
                     (let ((e (apply-key key (pop l))))
                       (when (endp l)
                         (cond ((not ivp)
+                               (the list (cdr (truly-the cons tail)))
                                (setf (cdr tail) e))
                               (from-end
                                (setq tail (copy-list-to e tail))
+                               (the list (cdr (truly-the cons tail)))
                                (setf (cdr tail) initial-value))
                               (t
+                               (the list (cdr (truly-the cons tail)))
                                (setf (cdr tail) e)
                                (return-from reduce-append (append initial-value (cdr head)))))
                         (return))
@@ -1948,16 +1992,19 @@ many elements are copied."
                            (incf i)
                            (when (= i end)
                              (cond ((not ivp)
+                                    (the list (cdr (truly-the cons tail)))
                                     (setf (cdr tail) e))
                                    (from-end
                                     (setq tail (copy-list-to e tail))
+                                    (the list (cdr (truly-the cons tail)))
                                     (setf (cdr tail) initial-value))
                                    (t
+                                    (the list (cdr (truly-the cons tail)))
                                     (setf (cdr tail) e)
                                     (return-from reduce-append (append initial-value (cdr head)))))
                              (return))
                            (setq tail (copy-list-to e tail))))))
-               (truly-the list (cdr head)))))
+               (cdr head))))
        (apply #'sb-sequence:reduce function sequence args))))
 
 (defun reduce (function sequence &rest args
@@ -1972,14 +2019,13 @@ many elements are copied."
              (type index start)
              (type (or null index) end))
     (seq-dispatch-checking sequence
-        (let ((sequence (nthcdr-check-bounds start sequence
-                                             start end sequence)))
+        (let ((list (nthcdr-check-bounds start sequence
+                                         start end sequence)))
           (declare (optimize (sb-c:insert-array-bounds-checks 0)))
           (if end
               (cond ((> start end)
                      (sequence-bounding-indices-bad-error sequence start end))
                     ((= end start)
-
                      (if ivp
                          initial-value
                          (funcall function)))
@@ -1988,7 +2034,7 @@ many elements are copied."
                        (let ((count (the index (- end start))))
                          (if from-end
                              (let ((vector (reverse-into-vector-to-nthcdr-check-bounds
-                                            count sequence start end sequence))
+                                            count list start end sequence))
                                    (end count)
                                    (start 0))
                                (when (not ivp)
@@ -2002,24 +2048,26 @@ many elements are copied."
                                              count
                                              (1- count))
                                          (1- count))
-                                  (sequence (if ivp
-                                                sequence
-                                                (cdr sequence))
-                                            (cdr sequence))
+                                  (list (if ivp
+                                            list
+                                            (if (endp list)
+                                                (sequence-bounding-indices-bad-error sequence start end)
+                                                (cdr list)))
+                                        (cdr list))
                                   (value (if ivp
                                              initial-value
-                                             (apply-key key (car sequence)))
-                                         (funcall function value (apply-key key (car sequence)))))
+                                             (apply-key key (car list)))
+                                         (funcall function value (apply-key key (car list)))))
                                  ((<= count 0) value)
-                               (when (endp sequence)
+                               (when (endp list)
                                  (sequence-bounding-indices-bad-error sequence start end))))))))
-              (if (endp sequence)
+              (if (endp list)
                   (if ivp
                       initial-value
                       (funcall function))
                   (cond-dispatch key
                     (if from-end
-                        (let* ((vector (list-reverse-into-vector sequence))
+                        (let* ((vector (list-reverse-into-vector list))
                                (end (length vector))
                                (start 0))
                           (when (not ivp)
@@ -2029,15 +2077,15 @@ many elements are copied."
                                (value initial-value))
                               ((>= index end) value)
                             (setq value (funcall function (apply-key key (aref vector index)) value))))
-                        (do ((sequence (if ivp
-                                           sequence
-                                           (cdr sequence))
-                                       (cdr sequence))
+                        (do ((list (if ivp
+                                       list
+                                       (cdr list))
+                                   (cdr list))
                              (value (if ivp
                                         initial-value
-                                        (apply-key key (car sequence)))
-                                    (funcall function value (apply-key key (car sequence)))))
-                            ((endp sequence) value)))))))
+                                        (apply-key key (car list)))
+                                    (funcall function value (apply-key key (car list)))))
+                            ((endp list) value)))))))
         (with-array-data ((vector sequence) (start start) (end end) :check-fill-pointer t
                           :force-inline t)
           (declare (optimize (sb-c:insert-array-bounds-checks 0)))
@@ -2342,8 +2390,7 @@ many elements are copied."
                                  sequence remaining)))
                        splice)))
             (declare (dynamic-extent splice))
-            (do ((this-element)
-                 (number-zapped 0))
+            (do ((number-zapped 0))
                 ((cond ((eq tail sequence)
                         (rplacd splice tail)
                         t)
@@ -2352,10 +2399,12 @@ many elements are copied."
                         t))
                  (nreverse (the list (cdr results))))
               (declare (index number-zapped))
-              (setf this-element (pop sequence))
-              (if ,pred
-                  (incf number-zapped)
-                  (setf splice (cdr (rplacd splice (list this-element))))))))
+              (let* ((cons sequence)
+                     (this-element (pop sequence)))
+                (if ,pred
+                    (incf number-zapped)
+                    (setf (cdr splice) cons
+                          splice cons))))))
         (always-copy
          `(let ((list sequence))
             (collect (((result)))
@@ -2716,9 +2765,9 @@ many elements are copied."
                   do (if (gethash elt hash)
                          (decf count)
                          (setf (gethash elt hash) t)))
-            (loop for e in current
+            (loop for i from start below end
+                  for e in current
                   for elt = (apply-key key e)
-                  for i from start below end
                   do (if (gethash elt hash)
                          (decf count)
                          (setf (gethash elt hash) t))))
@@ -2742,8 +2791,7 @@ many elements are copied."
                                         (declare (ignore key))
                                         (funcall (truly-the function test) x y))))))
             (do ((tail (and (not whole)
-                            (nthcdr end list)))
-                 (copied current))
+                            (nthcdr end list))))
                 ((eq current tail))
               (let ((elt (pop current)))
                 (when (cond (whole
@@ -3785,3 +3833,9 @@ many elements are copied."
               (frob 0 initial-contents)
               (frob (1+ axis) content))))
     array))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (dolist (s '(array-underlying-widetag))
+    (clear-info :function :inlining-data s)
+    (clear-info :function :inlinep s)
+    (clear-info :source-location :declaration s)))

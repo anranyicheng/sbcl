@@ -14,7 +14,7 @@ export LANG LC_ALL
 # This software is part of the SBCL system. See the README file for
 # more information.
 #
-# This software is derived from the CMU CL system, which was
+# This software is derived from the CMUCL system, which was
 # written at Carnegie Mellon University and released into the
 # public domain. The software is in the public domain and is
 # provided with absolutely no warranty. See the COPYING and CREDITS
@@ -28,11 +28,6 @@ sh make-config.sh "$@" --check-host-lisp || exit $?
 
 . output/prefix.def
 . output/build-config
-
-echo //building host tools
-# Build the perfect-hash-generator. It's actually OK if this fails,
-# as long as xperfecthash.lisp-expr is up-to-date
-$GNUMAKE -C tools-for-build perfecthash || true
 
 build_started=`date`
 echo "//Starting build: $build_started"

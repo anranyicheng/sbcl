@@ -77,14 +77,14 @@
 ;;; ENVIRONMENT-MACRO, which are used to access the bindings of
 ;;; existing environments
 
-;;; In SBCL, as in CMU CL before it, the environment is represented
+;;; In SBCL, as in CMUCL before it, the environment is represented
 ;;; with a structure that holds alists for the functional things,
 ;;; variables, blocks, etc. Except for SYMBOL-MACROLET, only the
 ;;; SB-C::LEXENV-FUNS slot is relevant. It holds: Alist (Name . What),
 ;;; where What is either a functional (a local function) or a list
 ;;; (MACRO . <function>) (a local macro, with the specifier expander.)
 ;;; Note that Name may be a (SETF <name>) function. Accessors are
-;;; defined below, eg (ENV-WALK-FUNCTION ENV).
+;;; defined below, e.g. (ENV-WALK-FUNCTION ENV).
 ;;;
 ;;; If WITH-AUGMENTED-ENVIRONMENT is called from WALKER-ENVIRONMENT-BIND
 ;;; this code hides the WALKER version of an environment
@@ -453,6 +453,8 @@
 ;;; NAMED-LAMBDA now expands into (FUNCTION (NAMED-LAMBDA ...))?
 (define-walker-template named-lambda walk-named-lambda)
 (define-walker-template sb-c::jump-table (nil eval repeat (quote repeat eval)))
+(define-walker-template or (nil repeat eval))
+(define-walker-template sb-c::%primitive (nil quote repeat (eval)))
 #|
 ;;; To find templateized symbols that aren't special operators:
 (do-all-symbols (s)

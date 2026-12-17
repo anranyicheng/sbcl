@@ -5,7 +5,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -194,7 +194,7 @@ condition."
 
 ;;;; HANDLER-CASE and IGNORE-ERRORS.
 (sb-xc:defmacro handler-case (form &rest cases)
-  "(HANDLER-CASE form { (type ([var]) body) }* )
+  "(HANDLER-CASE form { (type ([var]) body) }*)
 
 Execute FORM in a context with handlers established for the condition types. A
 peculiar property allows type to be :NO-ERROR. If such a clause occurs, and
@@ -305,8 +305,12 @@ specification."
            ;; find the slot definition or else signal an error
            (let* ((slot (or (find-condition-class-slot classoid name)
                             (return-from %get
-                              (values (slot-missing (classoid-pcl-class classoid)
-                                                    condition name 'slot-value)))))
+                              (let ((r (slot-missing (classoid-pcl-class classoid)
+                                                     condition name operation)))
+                                (if (eq operation 'slot-boundp)
+                                    (or r
+                                        (make-unbound-marker))
+                                    r)))))
                   (val (initval condition slot classoid operation)))
              (loop
                (let ((old (atomic-acons condition name val alist)))

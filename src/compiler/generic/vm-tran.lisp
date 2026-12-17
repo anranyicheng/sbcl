@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -24,12 +24,12 @@
 (define-source-transform char-int (x)
   `(char-code ,x))
 
-(deftransform abs ((x) (rational) * :node node)
-  (delay-ir1-transform node :constraint)
-  '(if (< x 0) (- x) x))
-
 (deftransform make-symbol ((string) (simple-string))
   `(%make-symbol 0 string))
+
+(defoptimizer (%make-symbol derive-type) ((kind name))
+  (when (lvar-type= kind (eql 0))
+    (specifier-type '(and symbol (not null)))))
 
 ;;; We don't want to clutter the bignum code.
 #+(and (or x86 x86-64) (not bignum-assertions))
@@ -168,7 +168,7 @@
         (dd-length (layout-dd (sb-kernel::compiler-layout-or-lose (classoid-name classoid))))
         (give-up-ir1-transform))))
 
-;;; This doesn't help a whole lot, but it does fire during compilation of 'info-vector'
+;;; This doesn't help a whole lot, but it does fire during compilation of 'packed-info'
 ;;; which uses variable-length instances of PACKED-INFO, having no slot transforms.
 (define-source-transform (setf %instance-ref) (newval instance index)
   `(let ((.newval. ,newval)
@@ -239,8 +239,8 @@
          vector-t)
     (unless simple
       (if-vop-existsp (:named %data-vector-and-index)
-                      (delay-ir1-transform node :ir1-phases)
-                      (give-up-ir1-transform "Not a simple array")))
+        (delay-ir1-transform node :ir1-phases)
+        (give-up-ir1-transform "Not a simple array")))
     (when (and (eq *wild-type* element-ctype)
                (not (and (not simple)
                          (setf stringp (csubtypep type (specifier-type 'string))))))
@@ -259,19 +259,22 @@
                 (t
                  (values (the-unwild declared-element-ctype 'new-value)
                          (truly-the-unwild declared-element-ctype 'new-value))))
-        `(multiple-value-bind (data index) (,accessor array index)
-           (declare ,@(unless stringp
-                        `((type ,element-type-specifier new-value))))
-           ,@(when vector-t
-               `((unless (simple-vector-p data)
-                   (sb-c::%type-check-error/c array 'sb-kernel::object-not-vector-t-error nil))))
-           (let ((data (truly-the (simple-array ,element-type-specifier 1) data)))
-             ,(if stringp
-                  `(if (simple-base-string-p data)
-                       (data-vector-set (truly-the (simple-array base-char (*)) data) index (the base-char ,new-value))
-                       (data-vector-set (truly-the (simple-array character (*)) data) index (the character ,new-value)))
-                  `(data-vector-set data index ,new-value))
-             ,truly-new-value))))))
+        `(multiple-value-bind (data index)
+             (,accessor ,(wrap-if vector-t
+                                  `(the (array t))
+                                  'array)
+                        index)
+           ,@(unless (or stringp
+                         (eq element-type-specifier t))
+             `((declare (type ,element-type-specifier new-value))))
+           ,(if stringp
+                `(let ((data (truly-the (simple-array ,element-type-specifier 1) data)))
+                   (if (simple-base-string-p data)
+                       (data-vector-set (truly-the (simple-array base-char (*)) data) index (the* (base-char :silent-conflict t) ,new-value))
+                       (data-vector-set (truly-the (simple-array character (*)) data) index (the character ,new-value))))
+                `(data-vector-set (truly-the (simple-array ,element-type-specifier 1) data)
+                                  index ,new-value))
+           ,truly-new-value)))))
 
 (deftransform hairy-data-vector-ref ((array index) * * :node node)
   "avoid runtime dispatch on array element type"
@@ -327,6 +330,16 @@
                                                    (,total-size))
                                      (%array-data array))
                           index)))))
+
+(deftransform #-(or x86 x86-64) data-vector-ref
+              #+(or x86 x86-64) data-vector-ref-with-offset
+  ((array index #+(or x86 x86-64) offset)
+   (vector (constant-arg t) #+(or x86 x86-64) (constant-arg t)) * :node node)
+  (let ((index (+ (lvar-value index) #+(or x86 x86-64) (lvar-value offset))))
+    (cmatch (node)
+      ((:* (initialize-vector * &rest args) &rest)
+       (when (< index (length args))
+         (elt args index))))))
 
 ;;; Transform data vector access to a form that opens up optimization
 ;;; opportunities. On platforms that support DATA-VECTOR-REF-WITH-OFFSET
@@ -592,82 +605,10 @@
                        (zerop (shift-towards-end (logxor (%vector-raw-bits x words)
                                                          (%vector-raw-bits y words))
                                                  (- remainder))))))))))
-
-;;; This transform has to deal with unused bits in the
-;;; last data word of a simple-bit-vector can be random.
-(deftransform count ((item sequence &key (start 0) end)
-                     (bit bit-vector &key (:start index) (:end (or index null)))
-                     * :policy (>= speed space) :important nil)
-  (if (and (or (not start) (lvar-value-is start 0))
-           (eq end nil)
-           (lvar-csubtypep sequence simple-bit-vector))
-      `(let* ((length (vector-length sequence))
-              (count 0)
-              (words (floor length sb-vm:n-word-bits)))
-         (declare (index count))
-         (declare (optimize (speed 3) (safety 0)))
-         (dotimes (i words)
-           (incf count (logcount (%vector-raw-bits sequence i))))
-         (let ((remainder (mod length sb-vm:n-word-bits)))
-           (unless (zerop remainder)
-             (incf count (logcount (shift-towards-end (%vector-raw-bits sequence words)
-                                                      (- sb-vm:n-word-bits remainder))))))
-         ,(if (constant-lvar-p item)
-              (if (zerop (lvar-value item)) '(- length count) 'count)
-              '(if (zerop item) (- length count) count)))
-      `(let ((count 0))
-         (declare (index count))
-         (with-array-data ((raw-bv sequence) (real-start start) (real-end end) :check-fill-pointer t)
-           (multiple-value-bind (start-words start-remainder)
-               (floor real-start sb-vm:n-word-bits)
-             (multiple-value-bind (end-words end-remainder)
-                 (floor real-end sb-vm:n-word-bits)
-               (cond
-                 ((= start-words end-words)
-                  ;; Less than a word.  Careful that SHL/SHR are masked to 5 bits, so
-                  ;; (count 1 #*111 :start 0 :end 0) would generate a shift of 64 here,
-                  ;; which is a NOP, so catch that first and avoid it!
-                  (unless (= start-remainder end-remainder)
-                    (incf count
-                          (logcount
-                           (shift-towards-end
-                            (shift-towards-start (%vector-raw-bits raw-bv start-words)
-                                                 start-remainder)
-                            (+ start-remainder (- sb-vm:n-word-bits end-remainder)))))))
-                 (t
-                  (unless (zerop start-remainder)
-                    (incf count (logcount (shift-towards-start
-                                           (%vector-raw-bits raw-bv start-words)
-                                           start-remainder)))
-                    (incf start-words))
-                  (loop for word-offset of-type index from start-words below end-words
-                        do (incf count (logcount (%vector-raw-bits raw-bv word-offset))))
-                  (unless (zerop end-remainder)
-                    (let ((num-1s (logcount (shift-towards-end
-                                             (%vector-raw-bits raw-bv end-words)
-                                             (- sb-vm:n-word-bits end-remainder)))))
-                      (incf count num-1s)))))
-               ,(if (constant-lvar-p item)
-                    (if (zerop (lvar-value item)) '(- real-end real-start count) 'count)
-                    '(if (zerop item) (- real-end real-start count) count))))))))
-
-(deftransform count ((item sequence &key (start 0) end key test) (t (not bit-vector)) *
-                     :important nil)
-  (when (not (types-equal-or-intersect (lvar-type item) (sequence-element-type sequence key)))
-    ;; When array cannot store the thing we are searching for, punt, user gets an
-    ;; Item of type X can't be found in a sequence of type Y message in later count transforms
-    (give-up-ir1-transform))
-  `(let ((count 0))
-     (declare (index count))
-     (flet ((counter (x) (when (eql x item) (incf count))))
-       (declare (dynamic-extent #'counter))
-       (map nil #'counter sequence))
-     count))
-
 
 ;;;; %BYTE-BLT
 
-;;; FIXME: The old CMU CL code used various COPY-TO/FROM-SYSTEM-AREA
+;;; FIXME: The old CMUCL code used various COPY-TO/FROM-SYSTEM-AREA
 ;;; stuff (with all the associated bit-index cruft and overflow
 ;;; issues) even for byte moves. In SBCL, we're converting to byte
 ;;; moves as problems are discovered with the old code, and this is
@@ -680,7 +621,7 @@
                           (or (simple-unboxed-array (*)) system-area-pointer)
                           index
                           index))
-  ;; FIXME: CMU CL had a hairier implementation of this (back when it
+  ;; FIXME: CMUCL had a hairier implementation of this (back when it
   ;; was still called (%PRIMITIVE BYTE-BLT). It had the small problem
   ;; that it didn't work for large (>16M) values of SRC-START or
   ;; DST-START. However, it might have been more efficient. In

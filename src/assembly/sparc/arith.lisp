@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -209,7 +209,6 @@
                                   (:note ,note)
                                   (:cost ,cost)
                                   (:translate *)
-                                  (:policy :fast-safe)
                                   (:arg-types ,type ,type)
                                   (:result-types ,type))
                                  ((:arg x ,sc nl0-offset)
@@ -274,7 +273,6 @@
                           (:note "unsigned fixnum truncate")
                           (:cost 45)
                           (:translate truncate)
-                          (:policy :fast-safe)
                           (:arg-types positive-fixnum positive-fixnum)
                           (:result-types positive-fixnum positive-fixnum))
                          ((:arg dividend any-reg nl0-offset)
@@ -294,7 +292,6 @@
 (define-assembly-routine (fixnum-truncate
                           (:note "fixnum truncate")
                           (:cost 50)
-                          (:policy :fast-safe)
                           (:translate truncate)
                           (:arg-types tagged-num tagged-num)
                           (:result-types tagged-num tagged-num))
@@ -342,7 +339,6 @@
 (define-assembly-routine (signed-truncate
                           (:note "(signed-byte 32) truncate")
                           (:cost 60)
-                          (:policy :fast-safe)
                           (:translate truncate)
                           (:arg-types signed-num signed-num)
                           (:result-types signed-num signed-num))
@@ -503,39 +499,3 @@
 
   RETURN-T
   (load-symbol res t))
-
-(define-assembly-routine (generic-/=
-                          (:cost 10)
-                          (:return-style :full-call)
-                          (:policy :safe)
-                          (:translate /=)
-                          (:save-p t))
-                         ((:arg x (descriptor-reg any-reg) a0-offset)
-                          (:arg y (descriptor-reg any-reg) a1-offset)
-
-                          (:res res descriptor-reg a0-offset)
-
-                          (:temp lra descriptor-reg lra-offset)
-                          (:temp nargs any-reg nargs-offset)
-                          (:temp ocfp any-reg ocfp-offset))
-  (inst cmp x y)
-  (inst b :eq RETURN-NIL)
-  (inst andcc zero-tn x fixnum-tag-mask)
-  (inst b :ne DO-STATIC-FN)
-  (inst andcc zero-tn y fixnum-tag-mask)
-  (inst b :ne DO-STATIC-FN)
-  (inst nop)
-
-  (load-symbol res t)
-  (lisp-return lra :offset 2)
-
-  DO-STATIC-FN
-  (inst ld lip-tn null-tn (static-fun-offset 'two-arg-/=))
-  (inst li nargs (fixnumize 2))
-  (inst move ocfp cfp-tn)
-  (inst j lip-tn
-        (- (* simple-fun-insts-offset n-word-bytes) fun-pointer-lowtag))
-  (inst move cfp-tn csp-tn)
-
-  RETURN-NIL
-  (inst move res null-tn))

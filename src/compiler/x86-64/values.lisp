@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -85,7 +85,6 @@
 (define-vop (values-list)
   (:args (arg :scs (descriptor-reg) :target list))
   (:arg-refs arg-ref)
-  (:policy :fast-safe)
   (:results (start :scs (any-reg))
             (count :scs (any-reg)))
   (:temporary (:sc descriptor-reg :from (:argument 0) :to (:result 1)) list)
@@ -119,7 +118,6 @@
     (unless (eq (tn-kind count) :unused)
       (inst mov count start)            ; start is high address
       (inst sub count rsp-tn)           ; stackp is low address
-      #-#.(cl:if (cl:= sb-vm:word-shift sb-vm:n-fixnum-tag-bits) '(and) '(or))
       (inst shr count (- word-shift n-fixnum-tag-bits)))))
 
 ;;; Copy the more arg block to the top of the stack so we can use them
@@ -173,21 +171,27 @@
             (count :scs (any-reg) :from :eval))
   (:generator 20
     (move loop-index num)
-    (unless (eq (tn-kind count) :unused)
-      (zeroize count))
-    (sc-case skip
-      (immediate
-       (inst lea src (ea (- (* (tn-value skip) n-word-bytes)) context))
-       (inst sub loop-index (fixnumize (tn-value skip))))
-      (any-reg
-       (inst neg skip)
-       (inst lea src (ea context skip (ash 1 (- word-shift n-fixnum-tag-bits))))
-       (inst neg skip)
-       (inst sub loop-index skip)))
-    (unless (eq (tn-kind start) :unused)
-      (inst mov start rsp-tn))
-    (unless (eq (tn-kind count) :unused)
-      (inst cmov :g count loop-index))
+    (let (zero-count)
+      (unless (eq (tn-kind count) :unused)
+        (if (or (location= count skip)
+                (location= count context))
+            (setf zero-count t)
+            (zeroize count))) ;; XOR affects flags
+      (sc-case skip
+        (immediate
+         (inst lea src (ea (- (* (tn-value skip) n-word-bytes)) context))
+         (inst sub loop-index (fixnumize (tn-value skip))))
+        (any-reg
+         (inst neg skip)
+         (inst lea src (ea context skip (ash 1 (- word-shift n-fixnum-tag-bits))))
+         (inst neg skip)
+         (inst sub loop-index skip)))
+      (unless (eq (tn-kind start) :unused)
+        (inst mov start rsp-tn))
+      (unless (eq (tn-kind count) :unused)
+        (when zero-count
+          (inst mov count 0))
+        (inst cmov :g count loop-index)))
     (inst jmp :le DONE)
     (inst shl loop-index (- word-shift n-fixnum-tag-bits))
 

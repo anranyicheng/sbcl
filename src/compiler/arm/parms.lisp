@@ -5,7 +5,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -19,7 +19,11 @@
 (defconstant sb-fasl:+backend-fasl-file-implementation+ :arm)
 
   ;; Minumum observed value, not authoritative.
-(defconstant +backend-page-bytes+ #-netbsd 4096 #+netbsd 8192)
+(defconstant +backend-page-bytes+
+  ;; normally, it's 4K, but running on a 64-bit kernel may require
+  ;; using 64K pages
+  #-netbsd 65536
+  #+netbsd 8192)
 
 ;;; The size in bytes of GENCGC cards, i.e. the granularity at which
 ;;; writes to old generations are logged.  With mprotect-based write
@@ -90,8 +94,6 @@
   cerror-trap
   breakpoint-trap
   fun-end-breakpoint-trap
-  single-step-around-trap
-  single-step-before-trap
   error-trap)
 
 ;;;; Static symbols.

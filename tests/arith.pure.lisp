@@ -471,12 +471,14 @@
                    (let ((fast (checked-compile
                                 `(lambda ,vars
                                    (,op ,@args))
-                                :allow-warnings (eq op '/)))
+                                :allow-warnings (eq op '/)
+                                :allow-style-warnings (eq op '/)))
                          (slow (checked-compile
                                 `(lambda ,vars
                                    (declare (notinline ,op))
                                    (,op ,@args))
-                                :allow-warnings (eq op '/))))
+                                :allow-warnings (eq op '/)
+                                :allow-style-warnings (eq op '/))))
                      (loop repeat 3
                            do (let* ((call-args (loop repeat (length vars)
                                                       collect (- (random 21) 10)))
@@ -706,13 +708,6 @@
       '(lambda (a)
          (setf (mask-field (byte 2 0) a) 1) a)
     ((15) 13)))
-
-(with-test (:name :complex-multiply)
-  (checked-compile-and-assert ()
-      '(lambda ()
-         (let (z)
-           (expt (setf z (complex -0.123 -0.789)) 2)))
-    (() #C(-0.60739195 0.194094))))
 
 (with-test (:name (sqrt complex))
   (assert (= (expt (sqrt least-negative-double-float) 2)

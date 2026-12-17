@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -61,23 +61,11 @@
   (:generator 1
     (move val cfp-tn)))
 
-;;; Used for computing the caller's NFP for use in known-values return.  Only
-;;; works assuming there is no variable size stuff on the nstack.
-(define-vop (compute-old-nfp)
-  (:results (val :scs (any-reg)))
-  (:vop-var vop)
-  (:generator 1
-    (let ((nfp (current-nfp-tn vop)))
-      (when nfp
-        ;; FIXME-ARM: taken form MIPS is this correct? (phs)
-        (inst add val nfp (bytes-needed-for-non-descriptor-stack-frame))))))
-
 ;;; Accessing a slot from an earlier stack frame is definite hackery.
 (define-vop (ancestor-frame-ref)
   (:args (frame-pointer :scs (descriptor-reg))
          (variable-home-tn :load-if nil))
   (:results (value :scs (descriptor-reg any-reg)))
-  (:policy :fast-safe)
   (:generator 4
     (aver (sc-is variable-home-tn control-stack))
     (load-stack-offset value frame-pointer variable-home-tn)))
@@ -86,7 +74,6 @@
   (:args (frame-pointer :scs (descriptor-reg))
          (value :scs (descriptor-reg any-reg)))
   (:results (variable-home-tn :load-if nil))
-  (:policy :fast-safe)
   (:generator 4
     (aver (sc-is variable-home-tn control-stack))
     (store-stack-offset value frame-pointer variable-home-tn)))
@@ -420,7 +407,6 @@
 ;;; typed, so the lowtag is 0.
 (define-vop (more-arg)
   (:translate %more-arg)
-  (:policy :fast-safe)
   (:args (context :scs (descriptor-reg))
          (index :scs (any-reg)))
   (:arg-types * tagged-num)
@@ -432,7 +418,6 @@
     (loadw value temp)))
 
 (define-vop (more-arg-or-nil)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg) :to (:result 1))
          (count :scs (any-reg) :to (:result 1)))
   (:arg-types * tagged-num)
@@ -467,7 +452,6 @@
   (:temporary (:sc non-descriptor-reg :offset ocfp-offset) pa-flag)
   (:results (result :scs (descriptor-reg)))
   (:translate %listify-rest-args)
-  (:policy :safe)
   (:node-var node)
   (:generator 20
     (move context context-arg)
@@ -526,7 +510,6 @@
 ;;; below the current stack top.
 (define-vop ()
   (:translate sb-c::%more-arg-context)
-  (:policy :fast-safe)
   (:args (supplied :scs (any-reg)))
   (:arg-types tagged-num (:constant fixnum))
   (:info fixed)
@@ -539,16 +522,13 @@
     (inst sub context csp-tn count)))
 
 (define-vop (verify-arg-count)
-  (:policy :fast-safe)
   (:args (nargs :scs (any-reg)))
   (:arg-types positive-fixnum (:constant t) (:constant t))
   (:temporary (:sc unsigned-reg :offset nl2-offset) temp)
   (:info min max)
-  (:vop-var vop)
-  (:save-p :compute-only)
   (:generator 3
     (let ((err-lab
-           (generate-error-code vop 'invalid-arg-count-error nargs)))
+           (generate-error-code nil 'invalid-arg-count-error nargs)))
       (flet ((maybe-load-immediate (x)
                (let ((x (fixnumize x)))
                 (cond ((encodable-immediate x)
@@ -610,7 +590,7 @@
         (when callee-nfp
           (maybe-load-stack-tn callee-nfp nfp)))
       (maybe-load-stack-tn cfp-tn fp)
-      (note-this-location vop :call-site)
+      (note-this-location vop :local-call-site)
       (inst bl target)
       (default-unknown-values vop values nvals move-temp temp)
       (when cur-nfp
@@ -642,7 +622,7 @@
         (when callee-nfp
           (maybe-load-stack-tn callee-nfp nfp)))
       (maybe-load-stack-tn cfp-tn fp)
-      (note-this-location vop :call-site)
+      (note-this-location vop :local-call-site)
       (inst bl target)
       (note-this-location vop :unknown-return)
       (receive-unknown-values values-start nvals start count)
@@ -676,7 +656,7 @@
         (when callee-nfp
           (maybe-load-stack-tn callee-nfp nfp)))
       (maybe-load-stack-tn cfp-tn fp)
-      (note-this-location vop :call-site)
+      (note-this-location vop :local-call-site)
       (inst bl target)
       (note-this-location vop :known-return)
       (when cur-nfp
@@ -782,8 +762,7 @@
      (:info ,@(unless (or variable (eq return :tail)) '(arg-locs))
             ,@(unless variable '(nargs))
             ,@(when (eq named :direct) '(fun))
-            ,@(when (eq return :fixed) '(nvals))
-            step-instrumenting)
+            ,@(when (eq return :fixed) '(nvals)))
 
      (:ignore
       ,@(when (eq return :fixed) '(ocfp-temp))
@@ -865,34 +844,7 @@
                                (store-stack-tn nfp-save cur-nfp))
                               (:load-fp
                                (move cfp-tn new-fp))))
-                      ((nil)))))
-                (insert-step-instrumenting (callable-tn)
-                  ;; Conditionally insert a conditional trap:
-                  (when step-instrumenting
-                    (assemble ()
-                      ;; Get the symbol-value of SB-IMPL::*STEPPING*
-                      ;; KLUDGE: ... into LIP.  Either it's zero or it
-                      ;; isn't, and even taking a stray interrupt and
-                      ;; GC can't screw that up.
-                      (load-symbol-value lip sb-impl::*stepping*)
-                      (inst cmp lip 0)
-                      ;; If it's not 0, trap.
-                      (inst b :eq step-done-label)
-                      ;; CONTEXT-PC will be pointing here when the
-                      ;; interrupt is handled, not after the
-                      ;; DEBUG-TRAP.
-                      (note-this-location vop :internal-error)
-                      ;; Best-guess at a usable trap.  x86oids don't
-                      ;; have much more than this, SPARC, MIPS, PPC
-                      ;; and HPPA encode (TN-OFFSET CALLABLE-TN),
-                      ;; Alpha ignores stepping entirely.
-                      (inst debug-trap)
-                      (inst byte single-step-around-trap)
-                      (inst byte (tn-offset callable-tn))
-                      (emit-alignment 2)
-
-                      STEP-DONE-LABEL))))
-           (declare (ignorable #'insert-step-instrumenting))
+                      ((nil))))))
            ,@(case named
                ((t)
                 `((sc-case name
@@ -903,7 +855,6 @@
                     (constant
                      (load-constant vop name name-pass)
                      (do-next-filler)))
-                  (insert-step-instrumenting name-pass)
                   (loadw function name-pass fdefn-raw-addr-slot
                       other-pointer-lowtag)
                   (do-next-filler)))
@@ -918,8 +869,7 @@
                      (do-next-filler)))
                   (loadw function lexenv closure-fun-slot
                       fun-pointer-lowtag)
-                  (do-next-filler)
-                  (insert-step-instrumenting function)))
+                  (do-next-filler)))
                (:direct
                 `((inst ldr function (@ null-tn (static-fun-offset fun))))))
            (loop
@@ -927,11 +877,14 @@
                  (do-next-filler)
                  (return)))
 
-           (note-this-location vop :call-site)
            ,@(if (eq return :tail)
                  '((loadw lip cfp-tn lra-save-offset)
+                   ;; Note the call site at the jump, which a
+                   ;; breakpoint can decode the callee of.
+                   (note-this-location vop :tail-call-site)
                    (lisp-jump function))
-                 '((inst add lip function
+                 '((note-this-location vop :call-site)
+                   (inst add lip function
                     (- (ash simple-fun-insts-offset word-shift) fun-pointer-lowtag))
                    (inst blx lip))))
 
@@ -1115,24 +1068,3 @@
     (inst ldr pc-tn (@ fixup))
     FIXUP
     (inst word (make-fixup 'return-multiple :assembly-routine))))
-
-;;; Single-stepping
-
-(define-vop (step-instrument-before-vop)
-  (:temporary (:scs (descriptor-reg)) stepping)
-  (:policy :fast-safe)
-  (:vop-var vop)
-  (:generator 3
-    (load-symbol-value stepping sb-impl::*stepping*)
-    ;; If it's not zero, trap.
-    (inst cmp stepping 0)
-    (inst b :eq DONE)
-    ;; CONTEXT-PC will be pointing here when the interrupt is handled,
-    ;; not after the BREAK.
-    (note-this-location vop :internal-error)
-    ;; A best-guess effort at a debug trap suitable for a
-    ;; single-step-before-trap.
-    (inst debug-trap)
-    (inst byte single-step-before-trap)
-    (emit-alignment 2)
-    DONE))

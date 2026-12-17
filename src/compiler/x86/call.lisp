@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -52,19 +52,11 @@
   (:generator 1
     (move val ebp-tn)))
 
-;;; We don't have a separate NFP, so we don't need to do anything here.
-(define-vop (compute-old-nfp)
-  (:results (val))
-  (:ignore val)
-  (:generator 1
-    nil))
-
 ;;; Accessing a slot from an earlier stack frame is definite hackery.
 (define-vop (ancestor-frame-ref)
   (:args (frame-pointer :scs (descriptor-reg))
          (variable-home-tn :load-if nil))
   (:results (value :scs (descriptor-reg any-reg)))
-  (:policy :fast-safe)
   (:generator 4
     (aver (sc-is variable-home-tn control-stack))
     (loadw value frame-pointer
@@ -73,7 +65,6 @@
   (:args (frame-pointer :scs (descriptor-reg))
          (value :scs (descriptor-reg any-reg)))
   (:results (variable-home-tn :load-if nil))
-  (:policy :fast-safe)
   (:generator 4
     (aver (sc-is variable-home-tn control-stack))
     (storew value frame-pointer
@@ -601,7 +592,7 @@
   (:node-var node)
   (:generator 5
     (move ebp-tn fp)
-    (note-this-location vop :call-site)
+    (note-this-location vop :local-call-site)
     (inst call target)
     (default-unknown-values vop values nvals node)))
 
@@ -620,7 +611,7 @@
   (:node-var node)
   (:generator 20
     (move ebp-tn fp)
-    (note-this-location vop :call-site)
+    (note-this-location vop :local-call-site)
     (inst call target)
     (note-this-location vop :unknown-return)
     (receive-unknown-values values-start nvals start count node)))
@@ -645,7 +636,7 @@
   (:vop-var vop)
   (:generator 5
     (move ebp-tn fp)
-    (note-this-location vop :call-site)
+    (note-this-location vop :local-call-site)
     (inst call target)
     (note-this-location vop :known-return)))
 
@@ -733,12 +724,10 @@
      (:info    ,@(unless (or variable (eq return :tail)) '(arg-locs))
                ,@(unless variable '(nargs))
                ,@(when (eq named :direct) '(fun))
-               ,@(when (eq return :fixed) '(nvals))
-               step-instrumenting)
+               ,@(when (eq return :fixed) '(nvals)))
 
      (:ignore  ,@(unless (or variable (eq return :tail)) '(arg-locs))
-               ,@(unless variable '(args))
-               ,@(when (eq named :direct) '(step-instrumenting)))
+               ,@(unless variable '(args)))
 
                ;; We pass either the fdefn object (for named call) or
                ;; the actual function object (for unnamed call) in
@@ -818,13 +807,13 @@
                                       ;; FIXME: FORMAT T for stale
                                       ;; diagnostic output (several of
                                       ;; them around here), ick
-                                      (error "** tail-call old-fp not S0~%")
+                                      (error "** tail-call old-fp not S0")
                                       (move old-fp-tmp old-fp)
                                       (storew old-fp-tmp
                                               ebp-tn
                                               (frame-word-offset ocfp-save-offset))))
                                    ((any-reg descriptor-reg)
-                                    (error "** tail-call old-fp in reg not S0~%")
+                                    (error "** tail-call old-fp in reg not S0")
                                     (storew old-fp
                                             ebp-tn
                                             (frame-word-offset ocfp-save-offset))))
@@ -860,14 +849,10 @@
                                   (frame-word-offset ocfp-save-offset))
 
                           (move ebp-tn new-fp))))  ; NB - now on new stack frame.
-       ,@(unless (eq named :direct)  ;; handle-single-step-around-trap can't handle it
-           `((when step-instrumenting
-               (emit-single-step-test)
-               (inst jmp :e DONE)
-               (inst break single-step-around-trap))))
-       DONE
 
-       (note-this-location vop :call-site)
+       (note-this-location vop ,(if (eq return :tail)
+                                    :tail-call-site
+                                    :call-site))
 
        (inst ,(if (eq return :tail) 'jmp 'call)
          ,(case named
@@ -1234,7 +1219,6 @@
 
 (define-vop ()
   (:translate sb-c::%more-kw-arg)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg) :to (:result 1))
          (index :scs (any-reg immediate) :to (:result 1) :target keyword))
   (:arg-types * tagged-num)
@@ -1254,7 +1238,6 @@
 
 (define-vop (more-arg/c)
   (:translate sb-c:%more-arg)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg) :to (:result 1)))
   (:info index)
   (:arg-types * (:constant (signed-byte 32)))
@@ -1266,7 +1249,6 @@
 
 (define-vop (more-arg)
   (:translate sb-c:%more-arg)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg) :to (:result 1))
          (index :scs (any-reg) :to (:result 1) :target value))
   (:arg-types * tagged-num)
@@ -1278,7 +1260,6 @@
     (inst mov value (make-ea :dword :base object :index value))))
 
 (define-vop (more-arg-or-nil)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg) :to (:result 1))
          (count :scs (any-reg) :to (:result 1)))
   (:arg-types * tagged-num)
@@ -1296,7 +1277,6 @@
 ;;; Turn more arg (context, count) into a list.
 (define-vop ()
   (:translate %listify-rest-args)
-  (:policy :safe)
   ;; CONTEXT is used throughout the copying loop
   (:args (context :scs (descriptor-reg) :to :save)
          (count :scs (any-reg) :target ecx))
@@ -1360,7 +1340,6 @@
 ;;; compute supplied - fixed, and return a pointer that many words
 ;;; below the current stack top.
 (define-vop ()
-  (:policy :fast-safe)
   (:translate sb-c::%more-arg-context)
   (:args (supplied :scs (any-reg) :target count))
   (:arg-types positive-fixnum (:constant fixnum))
@@ -1380,15 +1359,12 @@
 
 ;;; Signal wrong argument count error if NARGS isn't equal to COUNT.
 (define-vop (verify-arg-count)
-  (:policy :fast-safe)
   (:args (nargs :scs (any-reg)))
   (:arg-types positive-fixnum (:constant t) (:constant t))
   (:info min max)
-  (:vop-var vop)
-  (:save-p :compute-only)
   (:generator 3
     (let ((err-lab
-            (generate-error-code vop 'invalid-arg-count-error nargs)))
+            (generate-error-code nil 'invalid-arg-count-error nargs)))
       (flet ((check-min ()
                (cond ((= min 1)
                       (inst test nargs nargs)
@@ -1408,32 +1384,3 @@
               (t
                (check-min)))))))
 
-;;; Single-stepping
-(defun emit-single-step-test ()
-  ;; We use different ways of representing whether stepping is on on
-  ;; +SB-THREAD / -SB-THREAD: on +SB-THREAD, we use a slot in the
-  ;; thread structure. On -SB-THREAD we use the value of a static
-  ;; symbol. Things are done this way, since reading a thread-local
-  ;; slot from a symbol would require an extra register on +SB-THREAD,
-  ;; and reading a slot from a thread structure would require an extra
-  ;; register on -SB-THREAD.
-  #+sb-thread
-  (progn
-    #+win32 (inst push eax-tn)
-    (with-tls-ea (EA :base #+win32 eax-tn #-win32 :unused
-                     :disp-type :constant
-                     :disp (* thread-stepping-slot n-word-bytes))
-      (inst cmp EA 0 :maybe-fs))
-    #+win32 (inst pop eax-tn))
-  #-sb-thread
-  (inst cmp (make-ea-for-symbol-value sb-impl::*stepping*) 0))
-
-(define-vop (step-instrument-before-vop)
-  (:policy :fast-safe)
-  (:vop-var vop)
-  (:generator 3
-     (emit-single-step-test)
-     (inst jmp :e DONE)
-     (inst break single-step-before-trap)
-     DONE
-     (note-this-location vop :internal-error)))

@@ -1,7 +1,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -22,6 +22,54 @@
     (&key (external-format :default)
           (element-type 'character)
           (not-null nil))
+  "Similar to `(* CHAR)` but is interpreted as a null-terminated
+  string, and is automatically converted into a Lisp string when
+  accessed; or if the pointer is C `\\\\NULL` or 0, then accessing it
+  gives Lisp NIL unless NOT-NULL is true, in which case a TYPE-ERROR
+  is signalled.
+
+  External format (see SB-MANUAL:@EXTERNAL-FORMATS) conversion is
+  automatically done when Lisp strings are passed to foreign code, or
+  when foreign strings are passed to Lisp code. If the type specifier
+  has an explicit EXTERNAL-FORMAT, that external format will be used.
+  Otherwise SB-EXT:*DEFAULT-C-STRING-EXTERNAL-FORMAT* will be used.
+  For example, when the following alien routine is called, the Lisp
+  string given as argument is converted to an \\EBCDIC octet
+  representation.
+
+      (define-alien-routine test int (str (c-string :external-format :ebcdic-us)))
+
+  Lisp strings of type BASE-STRING are stored with a trailing
+  `\\\\NULL` termination, so no copying (either by the user or the
+  implementation) is necessary when passing them to foreign code,
+  assuming that the EXTERNAL-FORMAT and ELEMENT-TYPE of the C-STRING
+  type are compatible with the internal representation of the string.
+  For an SBCL built with Unicode support that means an EXTERNAL-FORMAT
+  of :ASCII and an ELEMENT-TYPE of BASE-CHAR. Without Unicode support
+  the EXTERNAL-FORMAT can also be :ISO-8859-1, and the ELEMENT-TYPE
+  can also be CHARACTER. If EXTERNAL-FORMAT and ELEMENT-TYPE are not
+  compatible, or the string is a `(SIMPLE-ARRAY CHARACTER (*))`, this
+  data is copied by the implementation as required.
+
+  Assigning a Lisp string to a C-STRING structure field or variable
+  stores the contents of the string to the memory already pointed to
+  by that variable. When a foreign object of type
+  `(* CHAR)` is assigned to a C-STRING, then the C-STRING pointer
+  is assigned to. This allows C-STRING pointers to be initialized.
+  For example:
+
+      (cl:in-package \"CL-USER\") ; which USEs package \"SB-ALIEN\"
+
+      (define-alien-type nil (struct foo (str c-string)))
+
+      (defun make-foo (str)
+        (let ((my-foo (make-alien (struct foo))))
+          (setf (slot my-foo 'str) (make-alien char (length str))
+                (slot my-foo 'str) str)
+          my-foo))
+
+  Storing Lisp NIL in a C-STRING writes C `\\\\NULL` to the
+  variable."
   (load-alien-c-string-type element-type external-format not-null))
 
 (defun c-string-external-format (type)
@@ -83,6 +131,8 @@
          :datum nil))
 
 (define-alien-type-method (c-string :naturalize-gen) (type alien)
+  ;; Potentially the SAFETY policy could influence whether to elide
+  ;; the null check on strings whose alien type says non-nullable.
   `(if (zerop (sap-int ,alien))
        ,(if (alien-c-string-type-not-null type)
             `(null-error ',type)
@@ -91,19 +141,34 @@
        ;; conversion, or whether we can just do a cheap byte-by-byte
        ;; copy of the c-string data.
        ;;
-       ;; On SB-UNICODE we can never do the cheap copy, even if the
-       ;; external format and element-type are suitable, since
+       ;; On SB-UNICODE the cheap copy is possible for external-format :ASCII
+       ;; and copying to a base-string. Otherwise it isn't since
        ;; simple-base-strings may not contain ISO-8859-1 characters.
        ;; If we need to check for non-ascii data in the input, we
        ;; might as well go through the usual external-format machinery
        ;; instead of rewriting another version of it.
-       ,(if #+sb-unicode t
-            #-sb-unicode (c-string-needs-conversion-p type)
-            `(c-string-to-string ,alien
-                                 (c-string-external-format ,type)
-                                 (alien-c-string-type-element-type
-                                  ,type))
-            `(%naturalize-c-string ,alien))))
+       ,(let ((conv `(,(if (sb-c::compiling-p)
+                           'c-string-to-string
+                           'c-string-to-string-boxed-sap)
+                      ,alien
+                      (c-string-external-format ,type)
+                      ',(alien-c-string-type-element-type type))))
+          #-sb-unicode
+          (if (c-string-needs-conversion-p type) conv `(%naturalize-c-string ,alien))
+          #+sb-unicode
+          (if (or (neq (alien-c-string-type-external-format type) :ascii)
+                  (neq (alien-c-string-type-element-type type) 'base-char)
+                   ;; this test might be unnecessary but if you're asking for maximum
+                   ;; safety then we should check for non-ASCII characters
+                   (sb-c::policy sb-c::*policy* (= safety 3)))
+              conv
+              ;; else "cheap byte-by-byte copy"
+              #-64-bit `(%naturalize-c-string ,alien)
+              ;; even better: avoid SAP consing. The CPU and OS assure that us that
+              ;; userspace can't have bit 63 on for two popular architectures.
+              #+64-bit
+              `(%naturalize-base-string/word #+(or arm64 x86-64) (the fixnum (sap-int ,alien))
+                                             #-(or arm64 x86-64) (sap-int ,alien))))))
 
 (define-alien-type-method (c-string :deport-gen) (type value)
   ;; This SAP taking is safe as DEPORT callers pin the VALUE when
@@ -178,14 +243,13 @@
    Returns (values in-registers-p register-slots size) or (values nil nil nil) for non-structs."
   (declare (ignorable alien-type))
   #+(and (or arm64 x86-64) (not sb-xc-host))
-  (progn
-    (unless (alien-record-type-p alien-type)
-      (return-from struct-return-info (values nil nil nil)))
-    (let ((classification (sb-vm::classify-struct alien-type)))
-      (when classification
+  (let (classification)
+    (if (and (alien-record-type-p alien-type)
+             (setf classification (sb-vm::classify-struct alien-type)))
         (values (not (struct-classification-memory-p classification))
                 (struct-classification-register-slots classification)
-                (struct-classification-size classification))))))
+                (struct-classification-size classification))
+        (values nil nil nil))))
 
 ;;; Methods for struct by value - platform-specific implementations in
 ;;; compiler/{arch}/c-call.lisp define record-arg-tn and record-result-tn.

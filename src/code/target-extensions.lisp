@@ -9,7 +9,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -47,26 +47,26 @@ and return the modified LIST."
 (declaim (type list *save-hooks* *init-hooks* *exit-hooks*))
 
 (define-load-time-global *save-hooks* nil
-  "A list of function designators which are called in an unspecified
+  "A list of function designators called in an unspecified
 order before creating a saved core image.
 
-Unused by SBCL itself: reserved for user and applications.")
+Unused by SBCL itself; reserved for the user and applications.")
 
 (define-load-time-global *init-hooks* nil
-  "A list of function designators which are called in an unspecified
+  "A list of function designators called in an unspecified
 order when a saved core image starts up, after the system itself has
 been initialized, but before non-user threads such as the finalizer
 thread have been started.
 
-Unused by SBCL itself: reserved for user and applications.")
+Unused by SBCL itself; reserved for the user, contribs and applications.")
 
 (define-load-time-global *exit-hooks* nil
-  "A list of function designators which are called in an unspecified
+  "A list of function designators called in an unspecified
 order when SBCL process exits.
 
-Unused by SBCL itself: reserved for user and applications.
+Unused by SBCL itself; reserved for the user, contribs and applications.
 
-Using (SB-EXT:EXIT :ABORT T), or calling exit(3) directly circumvents
+Using (SB-EXT:EXIT :ABORT T), or calling `exit(3)` directly circumvents
 these hooks.")
 
 (defun call-hooks (kind hooks &key (on-error :error))
@@ -158,7 +158,7 @@ these hooks.")
          ,@body))))
 
 (defmacro with-locked-hash-table ((hash-table) &body body)
-  "Limits concurrent accesses to HASH-TABLE for the duration of BODY.
+  "Limit concurrent accesses to HASH-TABLE for the duration of BODY.
 If HASH-TABLE is synchronized, BODY will execute with exclusive
 ownership of the table. If HASH-TABLE is not synchronized, BODY will
 execute with other WITH-LOCKED-HASH-TABLE bodies excluded -- exclusion
@@ -167,14 +167,13 @@ unspecified."
   `(sb-thread:with-recursive-lock ((hash-table-lock ,hash-table))
      ,@body))
 
-(defmacro find-package-restarts ((package-designator &optional reader)
-                                 &body body)
+(defmacro find-package-restarts ((package-designator &optional reader) form)
   (let ((package `(or ,(if reader
                            '*reader-package*
                            '*package*)
                       (sane-package))))
     `(locally
-       (restart-case ,@body
+       (restart-case ,form
          (continue ()
            :report (lambda (stream)
                      (format stream "Use the current package, ~a."
@@ -203,7 +202,7 @@ unspecified."
                        :interactive
                        (lambda ()
                          (read-evaluated-form-of-type 'symbol))
-                       (values value :symbol)))))
+                       (return (values value :symbol))))))
        (go retry))))
 
 ;;;; Deprecating stuff

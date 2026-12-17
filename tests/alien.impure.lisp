@@ -22,8 +22,8 @@
 ;;; was messed up so badly that trying to execute expressions like
 ;;; this signalled an error.
 (with-test (:name (setf extern-alien))
-  (setf (sb-alien:extern-alien "thread_control_stack_size" sb-alien:unsigned)
-        (sb-alien:extern-alien "thread_control_stack_size" sb-alien:unsigned)))
+  (setf (sb-alien:extern-alien "thread_control_stack_size" sb-alien:unsigned-int)
+        (sb-alien:extern-alien "thread_control_stack_size" sb-alien:unsigned-int)))
 
 ;;; bug 133, fixed in 0.7.0.5: Somewhere in 0.pre7.*, C void returns
 ;;; were broken ("unable to use values types here") when
@@ -278,29 +278,23 @@
 
 ;;; Bug #316325: "return values of alien calls assumed truncated to
 ;;; correct width on x86"
-#+x86-64
-(define-alien-callable truncation-test (unsigned 64)
-    ((foo (unsigned 64)))
-  foo)
-#+x86
-(define-alien-callable truncation-test (unsigned 32)
-    ((foo (unsigned 32)))
+(define-alien-callable truncation-test unsigned
+    ((foo unsigned))
   foo)
 
-(with-test (:name :bug-316325 :skipped-on (not (or :x86-64 :x86))
-                  :fails-on :interpreter)
+(with-test (:name :bug-316325
+                  :fails-on (or (not (or :arm64 :x86 :x86-64))
+                                :interpreter))
   ;; This test works by defining a callback function that provides an
   ;; identity transform over a full-width machine word, then calling
   ;; it as if it returned a narrower type and checking to see if any
   ;; noise in the high bits of the result are properly ignored.
   (macrolet ((verify (type input output)
-               `(with-alien ((fun (* (function ,type
-                                               #+x86-64 (unsigned 64)
-                                               #+x86 (unsigned 32)))
+               `(with-alien ((fun (* (function ,type unsigned))
                                   :local (alien-sap (alien-callable-function 'truncation-test))))
                   (let ((result (alien-funcall fun ,input)))
                     (assert (= result ,output))))))
-    #+x86-64
+    #+64-bit
     (progn
       (verify (unsigned 64) #x8000000000000000 #x8000000000000000)
       (verify (signed 64)   #x8000000000000000 #x-8000000000000000)
@@ -308,7 +302,7 @@
       (verify (unsigned 32) #x0000000180000042 #x80000042)
       (verify (signed 32)   #x0000000180000042 #x-7fffffbe)
       (verify (signed 32)   #xffffffff7fffffff #x7fffffff))
-    #+x86
+    #-64-bit
     (progn
       (verify (unsigned 32) #x80000042 #x80000042)
       (verify (signed 32)   #x80000042 #x-7fffffbe)
@@ -373,8 +367,8 @@
            (let ((c-string (coerce #(70 111 195 182 0)
                                    '(vector (unsigned-byte 8)))))
              (sb-sys:with-pinned-objects (c-string)
-               (sb-alien::c-string-to-string (sb-sys:vector-sap c-string)
-                                             :ascii 'character)))
+               (sb-alien::c-string-to-string-boxed-sap (sb-sys:vector-sap c-string)
+                                                       :ascii 'character)))
          (sb-int:c-string-decoding-error (e)
            (assert (equalp #(195) (sb-int:character-decoding-error-octets e)))
            :unibyte))))
@@ -390,8 +384,8 @@
            (let ((c-string (coerce #(70 111 246 0 0 0)
                                    '(vector (unsigned-byte 8)))))
              (sb-sys:with-pinned-objects (c-string)
-               (sb-alien::c-string-to-string (sb-sys:vector-sap c-string)
-                                             :utf-8 'character)))
+               (sb-alien::c-string-to-string-boxed-sap (sb-sys:vector-sap c-string)
+                                                       :utf-8 'character)))
          (sb-int:c-string-decoding-error (e)
            (assert (equalp #(246 0 0 0)
                            (sb-int:character-decoding-error-octets e)))
@@ -401,8 +395,8 @@
        (handler-case
            (let ((c-string (coerce #(70 195 1 182 195 182 0) '(vector (unsigned-byte 8)))))
              (sb-sys:with-pinned-objects (c-string)
-               (sb-alien::c-string-to-string (sb-sys:vector-sap c-string)
-                                             :utf-8 'character)))
+               (sb-alien::c-string-to-string-boxed-sap (sb-sys:vector-sap c-string)
+                                                       :utf-8 'character)))
          (sb-int:c-string-decoding-error (e)
            (assert (equalp #(195 1)
                            (sb-int:character-decoding-error-octets e)))
@@ -427,7 +421,7 @@
                                      (let ((c-string (coerce #(70 195 1 182 195 182 0)
                                                              '(vector (unsigned-byte 8)))))
                                        (sb-sys:with-pinned-objects (c-string)
-                                         (sb-alien::c-string-to-string
+                                         (sb-alien::c-string-to-string-boxed-sap
                                           (sb-sys:vector-sap c-string)
                                           :utf-8 'character)))))))
                   (let ((namestring (scratch-file-name)))

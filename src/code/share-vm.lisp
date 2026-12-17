@@ -2,7 +2,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -13,6 +13,8 @@
 (declaim (ftype (function (integer) (or symbol (eql 0))) symbol-from-tls-index))
 
 (sb-impl:define-thread-local *current-internal-error-context*)
+(sb-impl:define-thread-local sb-kernel::*current-internal-error-args*)
+(sb-impl:define-thread-local sb-di::*current-internal-error* nil)
 
 (defmacro with-pinned-context-code-object
     ((&optional (context '*current-internal-error-context*))
@@ -43,7 +45,7 @@
 ;;; to do that in the FFI, so instead we just this bogus no-slots
 ;;; representation. -- WHN 20000730
 ;;;
-;;; FIXME: Since SBCL, unlike CMU CL, uses this as an opaque type,
+;;; FIXME: Since SBCL, unlike CMUCL, uses this as an opaque type,
 ;;; it's no longer architecture-dependent, and probably belongs in
 ;;; some other package, perhaps SB-KERNEL.
 (define-alien-type os-context-t (struct os-context-t-struct))
@@ -155,6 +157,9 @@
     (lispobj@baseptr sap (widetag@baseptr sap))))
 
 
+;;; DEFINE-LOAD-TIME-GLOBAL is wrong here because we need it at compile-time.
+;;; DEFGLOBAL here would error with "Unexpected (SET-SYMBOL-GLOBAL-VALUE *CPU-FEATURES* NIL)"
+;;; So DEFPARAMETER it shall be.
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defparameter *cpu-features* nil))
 
@@ -175,7 +180,7 @@
          ,@body)
        ;; Avoid STATICALLY-LINK-CORE from making it harder to redefine.
        (proclaim '(notinline ,name))
-       (let ((fun #',variant))
+       (let ((fun (symbol-function ',variant)))
          (setf (getf ,(package-symbolicate "SB-VM" '+ cpu-feature '-routines+) ',name) fun)
          ;; Redefinition at run-time.
          (when (eq (%fun-name #',name) ',variant)
@@ -203,7 +208,35 @@
 
 ;;; Unless using an arena there is really no way to get a number
 ;;; allocated off the heap
-#-(or x86-64 system-tlabs) (defun copy-number-to-heap (n) n)
+(defun copy-number-to-heap (n)
+  (declare (sb-c::tlab :system))
+  #-system-tlabs n
+  #+system-tlabs
+  (named-let copy ((n n))
+    (if (or (typep n '(or fixnum #+64-bit single-float))
+            (and (typep n '(or bignum float (complex float)))
+                 (dynamic-space-obj-p n)))
+        n
+        (typecase n
+          ;; can't use copy-bignum because that uses the active tlab
+          (bignum (let ((new (sb-bignum:%allocate-bignum (sb-bignum:%bignum-length n))))
+                    (sb-bignum::bignum-replace new n)
+                    new))
+          (double-float
+           (%make-double-float (double-float-bits n)))
+          #-64-bit
+          (single-float
+           (make-single-float (single-float-bits n)))
+          ;; ratio is dynspace-p only if both parts are. copy everything to be safe
+          (ratio (%make-ratio (truly-the integer (copy (%numerator n)))
+                              (truly-the integer (copy (%denominator n)))))
+          ;; Handle complex subtypes by hand so that a vop or IR2-converter is used
+          ((complex single-float) (complex (realpart n) (imagpart n)))
+          ((complex double-float) (complex (realpart n) (imagpart n)))
+          (complex ; same as RATIO
+           (%make-complex (truly-the rational (copy (%realpart n)))
+                          (truly-the rational (copy (%imagpart n)))))
+          (t (bug "~S is not a number" n))))))
 
 (defun hexdump (thing &optional (count 2 countp)
                             ;; pass NIL explicitly if T crashes on you

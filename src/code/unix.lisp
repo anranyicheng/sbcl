@@ -1,11 +1,11 @@
 ;;;; This file contains Unix support that SBCL needs to implement
 ;;;; itself. It's derived from Peter Van Eynde's unix-glibc2.lisp for
-;;;; CMU CL, which was derived from CMU CL unix.lisp 1.56. But those
+;;;; CMUCL, which was derived from CMUCL unix.lisp 1.56. But those
 ;;;; files aspired to be complete Unix interfaces exported to the end
 ;;;; user, while this file aims to be as simple as possible and is not
 ;;;; intended for the end user.
 ;;;;
-;;;; FIXME: The old CMU CL unix.lisp code was implemented as hand
+;;;; FIXME: The old CMUCL unix.lisp code was implemented as hand
 ;;;; transcriptions from Unix headers into Lisp. It appears that this was as
 ;;;; unmaintainable in practice as you'd expect in theory, so I really really
 ;;;; don't want to do that. It'd be good to implement the various system calls
@@ -17,7 +17,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -133,8 +133,8 @@ SYSCALL-FORM. Repeat evaluation of SYSCALL-FORM if it is interrupted."
  (declaim (ftype (function (t) (values (or simple-string null) &optional))
                  posix-getenv))
  (defun posix-getenv (name)
-  "Return the \"value\" part of the environment string \"name=value\" which
-corresponds to NAME, or NIL if there is none."
+  "Return the `value` part of the environment string `name=value` which
+corresponds to NAME, or NIL if there is none. See `getenv(3)`."
   (with-alien ((posix-getenv (function c-string (c-string :not-null t)) :extern "getenv"))
     (acond ((alien-funcall posix-getenv name) (possibly-base-stringize it))))))
 
@@ -228,7 +228,7 @@ corresponds to NAME, or NIL if there is none."
         (if (minusp fd)
             (values nil (get-errno))
             (values #-win32 fd #+win32 (sb-win32::duplicate-and-unwrap-fd fd)
-                    (octets-to-string template-buffer)))))))
+                    (octets-to-string template-buffer :end (1- (length template-buffer)))))))))
 
 ;;;; resourcebits.h
 
@@ -458,7 +458,7 @@ corresponds to NAME, or NIL if there is none."
   `(signed-byte 32))
 (defun os-exit (code &key abort)
   "Exit the process with CODE. If ABORT is true, exit is performed using _exit(2),
-avoiding atexit(3) hooks, etc. Otherwise exit(2) is called."
+avoiding `atexit(3)` hooks, etc. Otherwise `exit(2)` is called."
   (unless (typep code 'exit-code)
     (setf code (if abort 1 0)))
   (if abort
@@ -559,16 +559,6 @@ avoiding atexit(3) hooks, etc. Otherwise exit(2) is called."
 (defun unix-setsid ()
   (int-syscall ("setsid")))
 
-;;;; sys/ioctl.h
-
-;;; UNIX-IOCTL performs a variety of operations on open i/o
-;;; descriptors. See the UNIX Programmer's Manual for more
-;;; information.
-#-win32
-(defun unix-ioctl (fd cmd arg)
-  (declare (type unix-fd fd)
-           (type word cmd))
-  (void-syscall ("ioctl" int unsigned-long &optional (* char)) fd cmd arg))
 
 ;;;; sys/resource.h
 
@@ -636,11 +626,11 @@ avoiding atexit(3) hooks, etc. Otherwise exit(2) is called."
 
   (declaim (inline unix-poll))
   (defun unix-poll (pollfds nfds to-msec)
-    (declare (fixnum nfds to-msec))
+    (declare (index nfds) (fixnum to-msec))
     (when (and (minusp to-msec) (not *interrupts-enabled*))
       (note-dangerous-wait "poll(2)"))
     ;; FAST-SELECT doesn't use WITH-RESTARTED-SYSCALL so this doesn't either
-    (int-syscall ("poll" (* (struct pollfd)) int int)
+    (int-syscall ("poll" (* (struct pollfd)) nfds-t int)
                  (alien-sap pollfds) nfds to-msec))
 
   ;; "simple" poll operates on a single descriptor only
@@ -663,7 +653,7 @@ avoiding atexit(3) hooks, etc. Otherwise exit(2) is called."
             (setf (slot fds 'fd) fd
                   (slot fds 'events) events
                   (slot fds 'revents) 0)
-            (int-syscall ("poll" (* (struct pollfd)) int int)
+            (int-syscall ("poll" (* (struct pollfd)) nfds-t int)
                          (addr fds) 1 timeout))
           (if (zerop errno)
               (let ((revents (slot fds 'revents)))
@@ -674,7 +664,7 @@ avoiding atexit(3) hooks, etc. Otherwise exit(2) is called."
 ;;;; sys/select.h
 
 (defmacro with-fd-setsize ((n) &body body)
-  `(let ((,n (if (<= -1 ,n fd-setsize)
+  `(let ((,n (if (<= 0 ,n fd-setsize)
                  ,n
                  (error "Cannot select(2) on ~D: above FD_SETSIZE limit."
                         (1- ,n)))))
@@ -776,30 +766,18 @@ avoiding atexit(3) hooks, etc. Otherwise exit(2) is called."
 ;;; stat macros, and trying to keep Lisp code in correspondence with
 ;;; it is more pain than it's worth, so we just let our C runtime
 ;;; synthesize a nice consistent structure for us.
-;;;
-;;; Note that st-dev is a long, not a dev-t. This is because dev-t on
-;;; linux 32 bit archs is a 64 bit quantity, but alien doesn't support
-;;; those. We don't actually access that field anywhere, though, so
-;;; until we can get 64 bit alien support it'll do. Also note that
-;;; st_size is a long, not an off-t, because off-t is a 64-bit
-;;; quantity on Alpha. And FIXME: "No one would want a file length
-;;; longer than 32 bits anyway, right?":-|
-;;;
-;;; The comment about alien and 64-bit quantities has not been kept in
-;;; sync with the comment now in wrap.h (formerly wrap.c), but it's
-;;; not clear whether either comment is correct.  -- RMK 2007-11-14.
 (define-alien-type nil
   (struct wrapped_stat
-    (st-dev wst-dev-t)
-    (st-ino wst-ino-t)
+    (st-dev word)
+    (st-ino (unsigned 64))
     (st-mode mode-t)
-    (st-nlink wst-nlink-t)
-    (st-uid wst-uid-t)
-    (st-gid wst-gid-t)
-    (st-rdev wst-dev-t)
-    (st-size wst-off-t)
-    (st-blksize wst-blksize-t)
-    (st-blocks wst-blkcnt-t)
+    (st-nlink word)
+    (st-uid word)
+    (st-gid word)
+    (st-rdev word)
+    (st-size (signed 64))
+    (st-blksize word)
+    (st-blocks word)
     (st-atime time-t)
     (st-mtime time-t)
     (st-ctime time-t)))
@@ -977,7 +955,7 @@ avoiding atexit(3) hooks, etc. Otherwise exit(2) is called."
             (slot (slot itvn 'it-interval) 'tv-usec) int-usec
             (slot (slot itvn 'it-value   ) 'tv-sec ) val-secs
             (slot (slot itvn 'it-value   ) 'tv-usec) val-usec)
-      (syscall* ("sb_setitimer" int (* (struct timeval)) (* (struct timeval)))
+      (syscall* ("sb_setitimer" int (* (struct itimerval)) (* (struct itimerval)))
                 (values t
                         (slot (slot itvo 'it-interval) 'tv-sec)
                         (slot (slot itvo 'it-interval) 'tv-usec)
@@ -987,7 +965,7 @@ avoiding atexit(3) hooks, etc. Otherwise exit(2) is called."
 
 
 ;;; FIXME: Many Unix error code definitions were deleted from the old
-;;; CMU CL source code here, but not in the exports of SB-UNIX. I
+;;; CMUCL source code here, but not in the exports of SB-UNIX. I
 ;;; (WHN) hope that someday I'll figure out an automatic way to detect
 ;;; unused symbols in package exports, but if I don't, there are
 ;;; enough of them all in one place here that they should probably be
@@ -1002,8 +980,25 @@ avoiding atexit(3) hooks, etc. Otherwise exit(2) is called."
 ;;; Windows build.
 #+os-provides-clock-gettime
 (progn
-  (declaim (inline clock-gettime))
+  (declaim (inline !clock-gettime clock-gettime))
   (defun clock-gettime (clockid)
+    (declare (type (signed-byte 32) clockid))
+    (with-alien ((ts (struct timespec)))
+      ;; Check syscall result for users who call pthread_getcpuclockid to obtain a clockid_t
+      ;; for any thread in the process given its sb-thread::thread-os-thread. They don't want
+      ;; random uninitialized bits from stack-allocated TS if the clockid went stale.
+      (if (= 0 (alien-funcall (extern-alien #.(libc-name-for "sb_clock_gettime")
+                                            (function int int (* (struct timespec))))
+                              clockid (addr ts)))
+          ;; 'seconds' is definitely a fixnum for 64-bit, because most-positive-fixnum
+          ;; can express 1E11 years in seconds.
+          (values #+64-bit (truly-the fixnum (slot ts 'tv-sec))
+                  #-64-bit (slot ts 'tv-sec)
+                  (truly-the (integer 0 #.(expt 10 9)) (slot ts 'tv-nsec)))
+          (values nil nil))))
+  ;; This one never return NILs, and so avoids a little math in the consumers.
+  ;; A type deriver using the clockid arg could figure that out, but let's not get crazy.
+  (defun !clock-gettime (clockid) ; Can drop out of the image in tree-shaker
     (declare (type (signed-byte 32) clockid))
     (with-alien ((ts (struct timespec)))
       (alien-funcall (extern-alien #.(libc-name-for "sb_clock_gettime")
@@ -1020,7 +1015,7 @@ avoiding atexit(3) hooks, etc. Otherwise exit(2) is called."
   (declaim (inline get-time-of-day))
   (defun get-time-of-day ()
     "Return the number of seconds and microseconds since the beginning of
-the UNIX epoch (January 1st 1970.)"
+the UNIX epoch (January 1st 1970)."
     (with-alien ((tv (struct timeval)))
       (syscall* ("sb_gettimeofday" (* (struct timeval)) system-area-pointer)
                 (values (slot tv 'tv-sec)
@@ -1036,11 +1031,8 @@ the UNIX epoch (January 1st 1970.)"
   (defun get-internal-real-time ()
     (with-alien ((base (struct timespec) :extern "lisp_init_time"))
       (multiple-value-bind (c-sec c-nsec)
-          ;; By scaling down we end up with far less resolution than clock-realtime
-          ;; offers, and COARSE is about twice as fast, so use that, but only for linux.
-          ;; BSD has something similar.
           #+os-provides-clock-gettime
-          (clock-gettime #+linux clock-monotonic-coarse #-linux clock-monotonic)
+          (!clock-gettime clock-monotonic)
           #-os-provides-clock-gettime
           (multiple-value-bind (c-sec c-usec) (get-time-of-day) (values c-sec (* c-usec 1000)))
 
@@ -1096,7 +1088,7 @@ the UNIX epoch (January 1st 1970.)"
   ;; also use the same trick when clock_gettime should be avoided.
   #+(and os-provides-clock-gettime (not sunos))
   (defun system-internal-run-time ()
-    (multiple-value-bind (sec nsec) (clock-gettime clock-process-cputime-id)
+    (multiple-value-bind (sec nsec) (!clock-gettime clock-process-cputime-id)
       (+ (* sec internal-time-units-per-second)
          (floor (+ nsec (floor nanoseconds-per-internal-time-unit 2))
                 nanoseconds-per-internal-time-unit))))

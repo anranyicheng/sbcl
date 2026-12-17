@@ -3,7 +3,7 @@
 ;;;; file in the cross-compilation host, without the help of the
 ;;;; target Lisp system.
 ;;;;
-;;;; As explained by Rob MacLachlan on the CMU CL mailing list Wed, 06
+;;;; As explained by Rob MacLachlan on the CMUCL mailing list Wed, 06
 ;;;; Jan 1999 11:05:02 -0500, this cold load generator more or less
 ;;;; fakes up static function linking. I.e. it makes sure that all the
 ;;;; DEFUN-defined functions in the fasl files it reads are bound to the
@@ -14,13 +14,13 @@
 ;;;; initialized early before it transfers control to the ordinary
 ;;;; top level forms.
 ;;;;
-;;;; (In CMU CL, and in SBCL as of 0.6.9 anyway, functions not defined
+;;;; (In CMUCL, and in SBCL as of 0.6.9 anyway, functions not defined
 ;;;; by DEFUN aren't set up specially by GENESIS.)
 
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -269,7 +269,7 @@
   (defvar *immobile-space-map* nil))
 ;; Vector capacity must be adequate for the number of asm routines, but (KLUDGE)
 ;; the exact count of routines is unknown until make-host-2 is done.
-#+x86-64 (defconstant asm-jump-vect-nelems 112) ; arb
+#+x86-64 (defconstant asm-jump-vect-nelems 186) ; arb
 #-linkage-space (defvar *c-callable-syms*)
 
 (defstruct page
@@ -806,7 +806,7 @@
   pointing to them."
   (allocate-cold-descriptor gspace (ash length sb-vm:word-shift) lowtag))
 (defun allocate-otherptr (gspace length widetag)
-  "Allocate LENGTH words in GSPACE and return an ``other-pointer'' descriptor.
+  "Allocate LENGTH words in GSPACE and return an \"other-pointer\" descriptor.
    LENGTH must count the header word itself as 1 word.  The header word is
    initialized with the payload size as (1- LENGTH), and WIDETAG."
   (let* ((page-type (or (and (eq gspace *dynamic*)
@@ -850,7 +850,10 @@
 ;;; in the core for a cold layout, so that we don't have to extract
 ;;; them out of the core to compare cold layouts for validity.
 (defstruct (cold-layout (:constructor %make-cold-layout))
-  id name depthoid length bitmap flags inherits descriptor)
+  ;; ID is NIL for non-structures, and NIL is stored as 0. We want to enforce
+  ;; the constraint that that no layout has an actual ID is 0.
+  (id nil :type (or (and fixnum (not (eql 0))) null))
+  name depthoid length bitmap flags inherits descriptor)
 
 ;;; a map from name as a host symbol to the descriptor of its target layout
 (defvar *cold-layouts*)
@@ -997,7 +1000,7 @@ core and return a descriptor to it."
         (setq val (logior (ash bits (* i sb-vm:n-word-bits)) val))))))
 
 (defun number-pair-to-core (first second type)
-  "Makes a number pair of TYPE (ratio or complex) and fills it in."
+  "Make a number pair of TYPE (ratio or complex) and fill it in."
   (let ((des (allocate-otherptr *dynamic* 3 type)))
     (write-wordindexed des 1 first)
     (write-wordindexed des 2 second)
@@ -1202,17 +1205,9 @@ core and return a descriptor to it."
 ;;; Compute bits to store into the HASH slot (as opposed to what the hash is
 ;;; logically) of a symbol. For x86-64 this means XORing with some of NIL's bits
 ;;; - just the ones that overlap the hash - so that linkage index reads as 0.
-(defun symhash-bits (name descriptor)
-  ;; "why not just call sb-c::symbol-name-hash?" you ask? because: no symbol.
-  (let ((name-hash (sb-c::calc-symbol-name-hash name (length name)))
-        (salt (sb-impl::murmur3-fmix-word (descriptor-bits descriptor)))
-        (prng-byte sb-impl::symbol-hash-prng-byte))
-    ;; 64-bit: Low 4 bytes to high 4 bytes of slot
-    ;; 32-bit: name-hash to high 29 bits
-    ;; plus salt the hash any way you want as long as the build is reproducible.
-    (logxor (sb-vm::symhash-xor-constant (descriptor-bits *nil-descriptor*))
-            (logior (ash name-hash (+ (byte-size prng-byte) (byte-position prng-byte)))
-                    (mask-field prng-byte salt)))))
+(defun symhash-bits (name package-name)
+  (logxor (sb-vm::symhash-xor-constant (descriptor-bits *nil-descriptor*))
+          (sb-c::symbol-hash-bits name package-name)))
 
 (defun set-symbol-pkgid (symbol pkg &optional (nil-slots-magic 0))
   (let ((wordindex (+ #-64-bit sb-vm:symbol-package-id-slot nil-slots-magic)))
@@ -1227,7 +1222,8 @@ core and return a descriptor to it."
 ;;; Even though all symbols are the same size now, I still envision the possibility
 ;;; of reducing gensyms to 4 words, though I'm not sure what to do if information
 ;;; is later attached (function, value, plist)
-(defun allocate-symbol (size cold-package name &key (gspace (symbol-value *cold-symbol-gspace*)))
+(defun allocate-symbol (size cold-package name &key (gspace (symbol-value *cold-symbol-gspace*))
+                                                    package-name)
   (declare (simple-string name))
   (let ((symbol (allocate-otherptr gspace size sb-vm:symbol-widetag)))
     (when core-file-name
@@ -1235,7 +1231,7 @@ core and return a descriptor to it."
              (pkg-id (if cold-package
                          (descriptor-fixnum (read-slot cold-package :id))
                          sb-impl::+package-id-none+)))
-        (write-wordindexed/raw symbol sb-vm:symbol-hash-slot (symhash-bits name symbol))
+        (write-wordindexed/raw symbol sb-vm:symbol-hash-slot (symhash-bits name package-name))
         (write-wordindexed symbol sb-vm:symbol-value-slot *unbound-marker*)
         (write-wordindexed symbol sb-vm:symbol-info-slot *nil-descriptor*)
         (set-symbol-pkgid symbol pkg-id)
@@ -1383,6 +1379,10 @@ core and return a descriptor to it."
                      :inherits (cddr flags+depthoid+inherits))))))))
 
 (defvar *vacuous-slot-table*)
+(defun vacuous-slot-table ()
+  (if (boundp '*vacuous-slot-table*)
+      *vacuous-slot-table*
+      (setq *vacuous-slot-table* (host-constant-to-core '#(1 nil)))))
 (defun cold-layout-gspace ()
   (cond ((boundp '*permgen*) *permgen*)
         #+compact-instance-header ((boundp '*immobile-fixedobj*) *immobile-fixedobj*)
@@ -1437,27 +1437,19 @@ core and return a descriptor to it."
                     :clos-hash hash
                     :invalid *nil-descriptor*
                     :inherits inherits
-                    :%info *nil-descriptor*)
-
-      (when (member name '(null list symbol pathname))
-        ;; Assign an empty slot-table.  Why this is done only for four
-        ;; classoids is ... too complicated to explain here in a few words,
-        ;; but revision 18c239205d9349abc017b07e7894a710835c5205 broke it.
-        ;; Keep this in sync with MAKE-SLOT-TABLE in pcl/slots-boot.
-        (%write-slots layout-metadata result
-                      :slot-table (if (boundp '*vacuous-slot-table*)
-                                      *vacuous-slot-table*
-                                      (setq *vacuous-slot-table*
-                                            (host-constant-to-core '#(1 nil))))))
+                    :%info *nil-descriptor*
+                    :slot-table (vacuous-slot-table))
 
       (let ((byte-offset (+ (descriptor-byte-offset result) (sb-vm::id-bits-offset))))
+        (when this-id
+          (let ((disp (+ byte-offset (ash (max 0 (- depthoid 2)) 2))))
+            (setf (bvref-s32 (descriptor-mem result) disp) this-id)))
         (when (logtest flags +structure-layout-flag+)
           (loop for i from 2 below (cold-vector-len inherits)
                 do (setf (bvref-s32 (descriptor-mem result) byte-offset)
                          (cold-layout-id (gethash (descriptor-bits (cold-svref inherits i))
                                                   *cold-layout-by-addr*)))
-                   (incf byte-offset 4)))
-        (setf (bvref-s32 (descriptor-mem result) byte-offset) this-id)))
+                   (incf byte-offset 4)))))
 
     (integer-bits-to-core bitmap result (1+ fixed-words) bitmap-words)
 
@@ -1626,19 +1618,21 @@ core and return a descriptor to it."
 (declaim (type hash-table *cold-package-symbols*))
 (defvar *package-graph*)
 
+(defun package-name-id (name)
+  (position name sb-impl::*preassigned-package-ids* :test #'string=))
+
 ;; These fixed IDs have no use in lisp code, but we need known values
 ;; for C to find packages easily
-(defconstant +package-id-user+   3)
-(defconstant +package-id-kernel+ 4)
-(defconstant +package-id-sys+    5)
-(defvar *package-id-count* 5) ; pre-incremented on use
+(defvar +package-id-user+   (package-name-id "COMMON-LISP-USER"))
+(defvar +package-id-kernel+ (package-name-id "SB-KERNEL"))
+(defvar +package-id-sys+    (package-name-id "SB-SYS"))
+(defvar *package-id-count* sb-impl::+last-stable-package-id+) ; pre-incremented on use
+
 (defun package-id-generator (name)
-  (cond ((string= name "SB-KERNEL") +package-id-kernel+)
-        ((string= name "SB-SYS") +package-id-sys+)
-        ;; These were for C, but they seem unused
-        ;;((string= name "SB-INT") +package-id-int+)
-        ;;((string= name "SB-EXT") +package-id-ext+)
+  (cond ((package-name-id name))
         (t (incf *package-id-count*))))
+(assert (= +package-id-lisp+ (package-name-id "COMMON-LISP")))
+(assert (= sb-impl::+package-id-keyword+ (package-name-id "KEYWORD")))
 
 ;;; Initialize the cold package named by NAME. The information is
 ;;; usually derived from the host package of the same name, except
@@ -1669,8 +1663,9 @@ core and return a descriptor to it."
                        "SB-EXT" "SB-GRAY" "SB-PROFILE")))
             (t
              (let ((package (find-package name)))
-               (values (package-nicknames package)
-                       (documentation package t)
+               (values (sort (copy-list (package-nicknames package)) #'string<)
+                       (or (gethash name sb-cold:*package-docstrings*)
+                           (documentation package t))
                        (package-id-generator name)
                        (sort (package-shadowing-symbols package) #'string<)
                        ;; SB-COREFILE is not actually part of
@@ -1803,7 +1798,8 @@ core and return a descriptor to it."
       (let* ((pkg-info
               (when core-file-name (cold-find-package-info (sb-xc:package-name package))))
              (handle (allocate-symbol sb-vm:symbol-size
-                      (cdr pkg-info) name :gspace gspace)))
+                      (cdr pkg-info) name :gspace gspace
+                      :package-name (sb-xc:package-name package))))
         (when pkg-info
           (aver (not (zerop (descriptor-fixnum (read-slot (cdr pkg-info) :id))))))
         (setf (get symbol 'cold-intern-info) handle)
@@ -1906,7 +1902,7 @@ core and return a descriptor to it."
         (write-wordindexed nil-val 1 nil-val)
         ;; Assign HASH if and only if NIL's hash is address-insensitive
         #-64-bit ; 64-bit depends on address
-        (write-wordindexed/raw des (+ 1 sb-vm:symbol-hash-slot) (symhash-bits "NIL" des))
+        (write-wordindexed/raw des (+ 1 sb-vm:symbol-hash-slot) (symhash-bits "NIL" "COMMON-LISP"))
         (write-wordindexed des (+ 1 sb-vm:symbol-info-slot) initial-info)
         (set-symbol-pkgid des +package-id-lisp+ 1)
         (write-wordindexed des (+ 1 sb-vm:symbol-name-slot) name)))
@@ -2236,9 +2232,9 @@ core and return a descriptor to it."
                 (if (symbolp name) (cold-intern name) name))))
     (let ((existing (read-wordindexed fdefn sb-vm:fdefn-fun-slot)))
       (unless (or (cold-null existing) (descriptor= existing function))
-        (error "Function multiply defined: ~S. Was ~x is ~x" name
-                 (descriptor-bits existing)
-                 (descriptor-bits function))))
+        (cerror "Overwrite" "Function multiply defined: ~S. Was ~x is ~x" name
+                (descriptor-bits existing)
+                (descriptor-bits function))))
     (write-wordindexed fdefn sb-vm:fdefn-fun-slot function)
     (write-wordindexed/raw
      fdefn sb-vm:fdefn-raw-addr-slot
@@ -2250,6 +2246,10 @@ core and return a descriptor to it."
     fdefn)
   #+linkage-space
   (let ((fname (if (symbolp name) (cold-intern name) (ensure-cold-fdefn name))))
+    (let ((existing (read-bits-wordindexed fname sb-vm:fdefn-fun-slot)))
+      (unless (or (zerop existing) (= existing (descriptor-bits function)))
+        (cerror "Overwrite" "Function multiply defined: ~S. Was ~x is ~x" name
+                existing (descriptor-bits function))))
     (write-wordindexed fname sb-vm:fdefn-fun-slot function)
     fname))
 
@@ -2286,15 +2286,16 @@ core and return a descriptor to it."
   ;; Collect fdefinitions that go with one symbol, e.g. (SETF CAR) and (CAS CAR)
   ;; using the host's code for manipulating a packed-info.
   ;; Do not add fdefns for symbols to the info. It goes in a slot.
-  (maphash (lambda (warm-name cold-fdefn)
-             (unless (symbolp warm-name)
-               (with-globaldb-name (key1 key2) warm-name
-                 :hairy (error "Hairy fdefn name in genesis: ~S" warm-name)
-                 :simple (setf (gethash key1 hashtable)
-                               (packed-info-insert
-                                (gethash key1 hashtable +nil-packed-infos+)
-                                key2 +fdefn-info-num+ cold-fdefn)))))
-           *cold-fdefn-objects*)
+  (loop for (warm-name . cold-fdefn)
+        in (sort (%hash-table-alist *cold-fdefn-objects*) #'<
+                 :key (lambda (x) (descriptor-bits (cdr x))))
+        do (unless (symbolp warm-name)
+             (with-globaldb-name (key1 key2) warm-name
+               :hairy (error "Hairy fdefn name in genesis: ~S" warm-name)
+               :simple (setf (gethash key1 hashtable)
+                             (packed-info-insert
+                              (gethash key1 hashtable +nil-packed-infos+)
+                              key2 +fdefn-info-num+ cold-fdefn)))))
   hashtable)
 
 (defun dump-packed-info (list)
@@ -2410,8 +2411,8 @@ Legal values for OFFSET are -4, -8, -12, ..."
          (ensure-gethash (if datap (list symbol-name) symbol-name)
                          *cold-foreign-symbol-table*
                          (hash-table-count *cold-foreign-symbol-table*))))
-    #+x86-64 index
-    #-x86-64 (sb-vm::alien-linkage-index-to-addr index)))
+    #+(or arm64 x86-64) index
+    #-(or arm64 x86-64) (sb-vm::alien-linkage-index-to-addr index)))
 
 (defun foreign-symbols-to-core ()
   (flet ((to-core (list transducer target-symbol)
@@ -2816,6 +2817,7 @@ Legal values for OFFSET are -4, -8, -12, ..."
 ;;; fixups (or function headers) are applied.
 (defvar *show-pre-fixup-code-p* nil)
 
+(defvar *funaddr-range-table* nil)
 (define-cold-fop (fop-load-code (header n-code-bytes n-fixup-elts))
   (let* ((n-simple-funs (read-unsigned-byte-32-arg (fasl-input-stream)))
          (n-boxed-words (ash header -1))
@@ -2827,10 +2829,11 @@ Legal values for OFFSET are -4, -8, -12, ..."
          (aligned-n-boxed-words (align-up n-boxed-words sb-c::code-boxed-words-align))
          (stack (%fasl-input-stack (fasl-input)))
          (stack-index (fop-stack-pop-n stack stack-elts-consumed))
+         (codeblob-size (+ (ash aligned-n-boxed-words sb-vm:word-shift) n-code-bytes))
          (des (allocate-cold-descriptor
                   (or #+immobile-code (and immobile *immobile-text*)
                       *dynamic*)
-                  (+ (ash aligned-n-boxed-words sb-vm:word-shift) n-code-bytes)
+                  codeblob-size
                   sb-vm:other-pointer-lowtag :code)))
     (declare (ignorable immobile))
     (write-code-header-words des aligned-n-boxed-words n-code-bytes)
@@ -2866,6 +2869,16 @@ Legal values for OFFSET are -4, -8, -12, ..."
       (declare (type index header-index stack-index))
       (dotimes (fun-index (code-n-entries des))
         (let ((fn (%code-entry-point des fun-index)))
+          ;; append FN to *funaddr-range-table*
+          (let ((end
+                 (if (< fun-index (1- (code-n-entries des)))
+                     ;; It ends at the next function
+                     (- (descriptor-bits (%code-entry-point des (1+ fun-index)))
+                        sb-vm:fun-pointer-lowtag)
+                     ;; It goes to the end of the blob. The trailer bytes are not executable
+                     ;; but this is a good approximation.
+                     (+ (descriptor-bits des) (- sb-vm:other-pointer-lowtag) codeblob-size))))
+            (push (cons fn end) *funaddr-range-table*))
           (set-simple-fun-layout fn)
           (write-wordindexed/raw fn sb-vm:simple-fun-self-slot
            (if (or #+(or arm64 ppc64 x86 x86-64) t) ; Store a raw pointer to the function entry
@@ -3042,8 +3055,8 @@ Legal values for OFFSET are -4, -8, -12, ..."
              (:symbol-tls-index (ensure-symbol-tls-index name))
              (:layout (cold-layout-descriptor-bits name))
              (:layout-id ; SYM is a #<LAYOUT>
-              (cold-layout-id (gethash (descriptor-bits name)
-                                       *cold-layout-by-addr*)))
+              (the (and fixnum (not (eql 0)))
+                   (cold-layout-id (gethash (descriptor-bits name) *cold-layout-by-addr*))))
              ;; The machine-dependent code decides how to patch in 'nbits'
              (:card-table-index-mask sb-vm::gencgc-card-table-index-nbits)
              (:immobile-symbol
@@ -3128,7 +3141,40 @@ Legal values for OFFSET are -4, -8, -12, ..."
                                      #'string<))
     (format t "LISP_FEATURE_~A=1~%" target-feature-name)))
 
+;;; Return non-NIL if FEATURE belongs in genesis/platform.inc rather than directly
+;;; in genesis/sbcl.h. The criterion is that it describes the target environment
+;;; rather than a configurable SBCL build option:
+;;; - the CPU architecture, operating system, and OS family
+;;; - anything prefixed OS-PROVIDES-
+;;; - immutable ABI / platform facts directly implied by the target OS, CPU,
+;;;   or toolchain (word size, endianness, object format, C ABI)
+;;; If two builds for the same target arch/os/toolchain could reasonably disagree
+;;; on presence of the feature, then it must *not* go in 'platform.inc'.
+(defun platform-feature-p (feature)
+  (or (find (the symbol feature)
+            '(;; Word size and endianness
+              :64-bit :big-endian :little-endian
+              ;; Machine architecture
+              :arm :arm64 :loongarch64 :mips :ppc :ppc64 :riscv :sparc :x86 :x86-64
+              ;; Operating system and OS families
+              :android :darwin :dragonfly :freebsd :gnu-kfreebsd :haiku
+              :linux :netbsd :openbsd :sunos :win32
+              :bsd :unix
+              ;; Object file format
+              :elf :mach-o
+              ;; Immutable OS / C ABI facts
+              :64-bit-time :arm-softfp :darwin-jit :inode64 :ppc64-elfv1 :ucrt))
+      (eql (mismatch "OS-PROVIDES-" (symbol-name feature)) 12)))
+
+(defun write-c-feature-defs (stream pred)
+  (declare (stream stream) (function pred))
+  (dolist (target-feature-name
+           (sort (mapcar #'c-symbol-name (remove-if-not pred sb-xc:*features*))
+                 #'string<))
+    (format stream "#define LISP_FEATURE_~A~%" target-feature-name)))
+
 (defun write-config-h (*standard-output*)
+  (format t "#include \"platform.inc\"~%")
   ;; It's not great to have a bunch of expressions computing derived features
   ;; in random .h files, because if you forget which #include file defines a
   ;; mystery feature, then your code is wrong. These #defines were formerly in
@@ -3142,9 +3188,7 @@ Legal values for OFFSET are -4, -8, -12, ..."
     (format t "#define THREADS_USING_GCSIGNAL ~D~%" (if threads-stw-signal 1 0))
     (format t "#define GENCGC_IS_PRECISE ~D~%" (if precise 1 0)))
   ;; propagating SB-XC:*FEATURES* into C-level #define's
-  (dolist (target-feature-name (sort (mapcar #'c-symbol-name sb-xc:*features*)
-                                     #'string<))
-    (format t "#define LISP_FEATURE_~A~%" target-feature-name))
+  (write-c-feature-defs *standard-output* (complement #'platform-feature-p))
   (terpri)
   ;; and miscellaneous constants
   (format t "#define SBCL_TARGET_ARCHITECTURE_STRING ~S~%"
@@ -3343,6 +3387,7 @@ Legal values for OFFSET are -4, -8, -12, ..."
 
 (defun write-regnames-h (stream)
   (declare (ignorable stream))
+  (format stream "#define REGISTER_ARG_COUNT ~d~%" sb-vm::register-arg-count)
   #-x86 ;; too weird - "UESP" (user-mode register ESP) is only
   ;; visible in a ucontext, so not a lisp register.
   (flet ((prettify (macro list &optional trailing-slash)
@@ -3459,12 +3504,8 @@ Legal values for OFFSET are -4, -8, -12, ..."
 #define ALLOC_HISTOGRAM_WORDS ~D
 
 struct thread_state_word {
-  // - control_stack_guard_page_protected is referenced from
-  //   hand-written assembly code. (grep 'THREAD_STATE_WORD_OFFSET')
-  // - sprof_enable is referenced with SAPs.
-  //   (grep 'sb-vm:thread-state-word-slot')
   char control_stack_guard_page_protected;
-  char unused;
+  unsigned char ~:[unused~;mv_count~];
   char state;
   char user_thread_p; // opposite of lisp's ephemeral-p
   char alien_stack_guard_page_protected;
@@ -3474,7 +3515,8 @@ struct thread_state_word {
           ;; autogenerated files can use full paths to other inclusions
           ;; (in case your build system disfavors use of -I compiler options)
           (namestring (merge-pathnames "gencgc-alloc-region.h" (lispobj-dot-h)))
-          sb-thread::alloc-histogram-words))
+          sb-thread::alloc-histogram-words
+          (or #+tls-based-mv-return t)))
 
 (defun write-weak-pointer-manipulators ()
   (format t "extern struct weak_pointer *weak_pointer_chain;~%")
@@ -3539,10 +3581,13 @@ do {                                                                \\
                "length_"
                (c-name (string-downcase slot-name)))))
     (dovector (slot slots)
-      (format t "    ~A ~A~@[[1]~];~%"
-              (getf (cddr slot) :c-type "lispobj")
-              (mangle-c-slot-name (sb-vm:slot-name slot))
-              (eq slot rest-slot))))
+      (let* ((c-type (getf (cddr slot) :c-type "lispobj"))
+             (len (getf (cddr slot) :length)))
+        (format t "    ~A ~A~@[[~D]~];~%"
+                c-type
+                (mangle-c-slot-name (sb-vm:slot-name slot))
+                (cond ((and (typep len '(integer 2 *)) (string= c-type "lispobj")) len)
+                      ((eq slot rest-slot) 1))))))
   (format t "};~%"))
 
 (defun sub-write-primitive-object (obj lang)
@@ -3863,7 +3908,14 @@ III. initially undefined function references (alphabetically):
       CELL   CLASSOID  NAME
 ========== ==========  ====~%")
   (let ((dumped-classoids))
-      (dolist (x (sort (%hash-table-alist *classoid-cells*) #'string< :key #'car))
+      (dolist (x (sort (%hash-table-alist *classoid-cells*)
+                       (lambda (a b)
+                         (let ((sa (string (car a)))
+                               (sb (string (car b))))
+                           (or (string< sa sb)
+                               (and (string= sa sb)
+                                    (< (descriptor-bits (cdr a))
+                                       (descriptor-bits (cdr b)))))))))
         (destructuring-bind (name . cell) x
           (format t "~10,'0x ~:[          ~;~:*~10,'0X~]  ~S~%"
                   (descriptor-bits cell)
@@ -3988,11 +4040,36 @@ INDEX   LINK-ADDR       FNAME    FUNCTION  NAME
                     names)))
       ;; Sort by name
       (format t "~%~|~%II.A. defined functions (alphabetically):")
-      (output (sort (copy-list lines) #'string<
-                    :key (lambda (x) (fun-name-block-name (fifth x)))))
+      (output (sort (copy-list lines)
+                    (lambda (a b)
+                      (let ((na (string (fun-name-block-name (fifth a))))
+                            (nb (string (fun-name-block-name (fifth b)))))
+                        (or (string< na nb)
+                            (and (string= na nb)
+                                 (< (third a) (third b))))))))
       ;; Sort by address
       (format t "~|~%II.B. defined functions (numerically):")
-      (output (sort (copy-list lines) #'< :key (lambda (x) (fourth x)))))))
+      (let ((sorted (sort (copy-list lines)
+                          (lambda (a b)
+                            (or (< (fourth a) (fourth b))
+                                (and (= (fourth a) (fourth b))
+                                     (< (third a) (third b)))))))
+            (spans (make-hash-table)))
+        (dolist (span *funaddr-range-table*)
+          (setf (gethash (descriptor-bits (car span)) spans) (cdr span)))
+        ;; First output as s-expressions
+        (ignore-errors (delete-file "output/cold-funtable.lisp-expr"))
+        (with-open-file (f "output/cold-funtable.lisp-expr" :direction :output)
+          (format f ";;; Cold function listing (start-addr end-addr \"NAME\")~%(~%")
+          (dolist (x sorted)
+            (destructuring-bind (index linkage-cell fname-ptr entrypoint name) x
+              (declare (ignore index linkage-cell fname-ptr))
+              (when (plusp entrypoint)
+                (format f " (#x~X #x~X ~S)~%"
+                        entrypoint (gethash entrypoint spans) (write-to-string name)))))
+          (format f ")~%"))
+        ;; And then as plain text
+        (output sorted)))))
 
 ;;;; writing core file
 
@@ -4017,7 +4094,6 @@ INDEX   LINK-ADDR       FNAME    FUNCTION  NAME
       (write-bigvec-as-sequence data core-file :end n-data-bytes)
       (force-output core-file)
       (file-position core-file posn))
-    (format t "~&lisp linkage table: page=~D n-entries=~D~%" data-page n-table-entries)
     (write-words core-file
                  ;; 5 = number of words in this core header entry
                  lisp-linkage-space-core-entry-type-code 5
@@ -4142,7 +4218,7 @@ INDEX   LINK-ADDR       FNAME    FUNCTION  NAME
           ;; at this word because math is hard. Just zero the slot.
           (aref nil-slots 7) 0) ; available for use
     (setf (aref t-slots 0) (logior (ash +package-id-lisp+ 8) sb-vm:symbol-widetag)
-          (aref t-slots sb-vm:symbol-hash-slot) (symhash-bits "T" t-des)
+          (aref t-slots sb-vm:symbol-hash-slot) (symhash-bits "T" "COMMON-LISP")
           (aref t-slots sb-vm:symbol-value-slot) (descriptor-bits t-des)
           (aref t-slots sb-vm:symbol-fdefn-slot) 0
           (aref t-slots sb-vm:symbol-info-slot) (descriptor-bits *t-symbol-info*)
@@ -4564,6 +4640,9 @@ static char *event_printf_format[] = {~{~%  ~S~^,~}~%};~%#endif~2%"
             (mapcar (lambda (x) (count-printf-args (cadr x))) defs)
             (mapcar 'cadr defs))
     (dotimes (argc 7)
+      #-sb-thread
+      (format output "#define EVENT~D(id~A) { /* ignore */ }~%" argc (formals argc))
+      #+sb-thread
       (format output "#define EVENT~D(id~A) { if(should_record_event(id)) \\
  { int i_ = __sync_fetch_and_add(&n_logevents, ~A); if (i_ < EVENTBUFMAX) { \\
    eventdata[i_] = ((uword_t)pthread_self() << 2) | id;~
@@ -4582,7 +4661,7 @@ static char *event_printf_format[] = {~{~%  ~S~^,~}~%};~%#endif~2%"
           (mapcar #'get-primitive-obj
                   '(bignum ratio single-float double-float
                     complex complex-single-float complex-double-float
-                    simd-pack simd-pack-256))))
+                    simd-pack simd-pack-256 simd-pack-512 simd-pack-512-mask))))
 
 (defun write-c-headers (c-header-dir-name)
   (macrolet ((out-to (name &body body) ; write boilerplate and inclusion guard
@@ -4617,6 +4696,7 @@ static char *event_printf_format[] = {~{~%  ~S~^,~}~%};~%#endif~2%"
                     (funcall lambda stream)
                     (when inclusion-guardp
                       (format stream "#endif~%"))))))
+        (out-to "platform.inc" (write-c-feature-defs stream #'platform-feature-p))
         (out-to "sbcl" (write-config-h stream) (write-constants-h stream))
         (out-to "regnames" (write-regnames-h stream))
         (out-to "errnames" (write-errnames-h stream))

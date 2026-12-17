@@ -6,7 +6,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -49,10 +49,6 @@ int gencgc_verbose = 0;
 /*
  * GC structures and variables
  */
-
-/* the total bytes allocated. These are seen by Lisp DYNAMIC-USAGE. */
-os_vm_size_t bytes_allocated = 0;
-os_vm_size_t auto_gc_trigger = 0;
 
 /* the source and destination generations. These are set before a GC starts
  * scavenging. */
@@ -422,8 +418,9 @@ static void impart_mark_stickiness(lispobj word)
 }
 
 #if !GENCGC_IS_PRECISE || defined LISP_FEATURE_MIPS || defined LISP_FEATURE_PPC64 || defined LISP_FEATURE_PPC
-static void preserve_pointer(os_context_register_t object,
-                             __attribute__((unused)) void* arg) {
+static void NO_SANITIZE_MEMORY
+preserve_pointer(os_context_register_t object,
+                 __attribute__((unused)) void* arg) {
     /* The mark-region GC never filters based on type tags,
      * so it already covers the special case of untagged instance
      * pointers in registers. */
@@ -618,8 +615,7 @@ static void pin_call_chain_and_boxed_registers(struct thread* th) {
 #endif
 
 #if !GENCGC_IS_PRECISE
-extern void visit_context_registers(void (*proc)(os_context_register_t, void*),
-                                    os_context_t *context, void*);
+static void visit_thread_stack_ranges(struct thread*, void*);
 static void NO_SANITIZE_ADDRESS NO_SANITIZE_MEMORY
 conservative_stack_scan(struct thread* th,
                         __attribute__((unused)) generation_index_t gen,
@@ -701,32 +697,7 @@ conservative_stack_scan(struct thread* th,
     if (!esp || esp == (void*) -1)
         UNKNOWN_STACK_POINTER_ERROR("garbage_collect", th);
 
-    // Words on the stack which point into the stack are likely
-    // frame pointers or alien or DX object pointers. In any case
-    // there's no need to call preserve_pointer on them since
-    // they definitely don't point to the heap.
-    // See the picture at alloc_thread_struct() as a reminder.
-#ifdef LISP_FEATURE_UNIX
-    lispobj exclude_from = (lispobj)th->control_stack_start;
-    lispobj exclude_to = (lispobj)th + dynamic_values_bytes;
-#define potential_heap_pointer(word) !(exclude_from <= word && word < exclude_to)
-#else
-    // We can't use the heuristic of excluding words that appear to point into
-    // 'struct thread' on win32 because ... I don't know why.
-    // See https://groups.google.com/g/sbcl-devel/c/8s7mrapq56s/m/UaAjYPqKBAAJ
-#define potential_heap_pointer(word) 1
-#endif
-
-    lispobj* ptr;
-    for (ptr = esp; ptr < th->control_stack_end; ptr++) {
-        lispobj word = *ptr;
-        // Also note that we can eliminate small fixnums from consideration
-        // since there is no memory on the 0th page.
-        // (most OSes don't let users map memory there, though they used to).
-        if (word >= BACKEND_PAGE_BYTES && potential_heap_pointer(word)) {
-          preserve_pointer(word, 0);
-        }
-    }
+    visit_thread_stack_ranges(th, esp);
 }
 #endif
 
@@ -886,16 +857,16 @@ garbage_collect_generation(generation_index_t generation, int raise,
         }
     }
 
-    // Thread creation optionally no longer synchronizes the creating and
-    // created thread. When synchronized, the parent thread is responsible
-    // for pinning the start function for handoff to the created thread.
-    // When not synchronized, The startup parameters are pinned via this list
-    // which will always be NIL if the feature is not enabled.
-
-    // I think this can be removed. From a liveness perspective *STARTING-THREADS*
-    // preserves the SB-THREAD:THREAD instance and its startup function,
-    // neither of which will move.
-
+    /* A nascent thread no longer depends on its creator thread to ensure liveness
+     * of the critically important heap objects needed to start itself up, such as
+     * the initial function and arguments. We used to rely on synchronized ownership
+     * transfer of those objects, and a semaphore signaling that hand-off was complete.
+     * (The crux of the problem is that a thread prior to being linked via all_threads
+     * lacks any GC state, especially stack roots.)
+     * Currently the startup is mediated through SB-THREAD::*STARTING-THREADS* which
+     * transiently contains data for zero or more new threads. Not only must data be
+     * kept live, but objects must be pinned (not moved) until the native thread
+     * constructor and new_thread_trampoline have reached a stable state */
 #ifdef STARTING_THREADS
     lispobj pin_list = SYMBOL(STARTING_THREADS)->value;
     for ( ; pin_list != NIL ; pin_list = CONS(pin_list)->cdr ) {
@@ -975,12 +946,11 @@ garbage_collect_generation(generation_index_t generation, int raise,
     {
         struct thread *th;
         for_each_thread(th) {
-            scav_binding_stack((lispobj*)th->binding_stack_start,
-                               (lispobj*)get_binding_stack_pointer(th),
-                               mr_preserve_object);
+            bindingstack_vals_visit(th->binding_stack_start, get_binding_stack_pointer(th),
+                                    mr_preserve_object);
             /* do the tls as well */
             lispobj* from = &th->lisp_thread;
-            lispobj* to = (lispobj*)(SymbolValue(FREE_TLS_INDEX,0) + (char*)th);
+            lispobj* to = (lispobj*)(SYMBOL(FREE_TLS_INDEX)->value + (char*)th);
             sword_t nwords = to - from;
             /* FIXME: why is this "preserving" pointers in the TLS range
              * instead of just marking them as live when it's OK to move them?
@@ -989,6 +959,9 @@ garbage_collect_generation(generation_index_t generation, int raise,
              * objects which would otherwise not be pinned.
              * Could this be an incompatible use of the term "preserve"? */
             mr_preserve_range(from, nwords);
+#ifdef LISP_FEATURE_TLS_BASED_MV_RETURN
+            mr_preserve_range(th->mv_return_values, thread_mv_cell_count(th));
+#endif
         }
     }
 
@@ -1100,15 +1073,6 @@ collect_garbage(generation_index_t last_gen)
 #endif
     ensure_region_closed(code_region, PAGE_TYPE_CODE);
     if (gencgc_verbose > 2) fprintf(stderr, "[%d] BEGIN gc(%d)\n", n_lisp_gcs, last_gen);
-
-#ifdef LISP_FEATURE_IMMOBILE_SPACE
-  if (ENABLE_PAGE_PROTECTION) {
-      // Unprotect the in-use ranges. Any page could be written during scavenge
-      os_protect((os_vm_address_t)FIXEDOBJ_SPACE_START,
-                 (lispobj)fixedobj_free_pointer - FIXEDOBJ_SPACE_START,
-                 OS_VM_PROT_ALL);
-  }
-#endif
 
     lispobj* cur_thread_approx_stackptr =
         (lispobj*)ALIGN_DOWN((uword_t)&last_gen, N_WORD_BYTES);
@@ -1716,7 +1680,7 @@ static uword_t fill_table(lispobj *start, lispobj *end, __attribute__((unused)) 
     return 0;
 }
 
-static void parallel_walk_worker() {
+static void parallel_walk_worker(void) {
     /* Copy the verifier state. */
     struct verify_state *original = parallel_walk_extra, copy = *original;
     uword_t index;

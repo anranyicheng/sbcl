@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -312,7 +312,6 @@
 (define-vop (float-op)
   (:args (x) (y))
   (:results (r))
-  (:policy :fast-safe)
   (:note "inline float arithmetic")
   (:vop-var vop)
   (:save-p :compute-only))
@@ -347,7 +346,6 @@
                 (:args (x :scs (,sc)))
                 (:results (y :scs (,sc)))
                 (:translate ,translate)
-                (:policy :fast-safe)
                 (:arg-types ,type)
                 (:result-types ,type)
                 (:note "inline float arithmetic")
@@ -366,7 +364,6 @@
                 (:args (x :scs (,sc)))
                 (:results (y :scs (,sc)))
                 (:translate ,name)
-                (:policy :fast-safe)
                 (:arg-types ,ptype)
                 (:result-types ,ptype)
                 (:note "inline float arithmetic")
@@ -381,7 +378,6 @@
   (:args (x) (y))
   (:conditional)
   (:info target not-p)
-  (:policy :fast-safe)
   (:note "inline float comparison")
   (:vop-var vop)
   (:save-p :compute-only))
@@ -416,11 +412,13 @@
                     (if not-p
                         (inst bceqz 5 target)
                         (inst bcnez 5 target)))))))
-  (frob < fcmp.clt.s fcmp.clt.d nil </single-float </double-float)
-  (frob <= fcmp.cle.s fcmp.cle.d nil <=/single-float <=/double-float)
-  (frob > fcmp.clt.s fcmp.clt.d t >/single-float >/double-float)
-  (frob >= fcmp.cle.s fcmp.cle.d t >=/single-float >=/double-float)
-  (frob = fcmp.ceq.s fcmp.ceq.d nil =/single-float =/double-float))
+  (frob < fcmp.slt.s fcmp.slt.d nil </single-float </double-float)
+  (frob quiet< fcmp.clt.s fcmp.clt.d nil quiet</single-float quiet</double-float)
+  (frob <= fcmp.sle.s fcmp.sle.d nil <=/single-float <=/double-float)
+  (frob > fcmp.slt.s fcmp.slt.d t >/single-float >/double-float)
+  (frob >= fcmp.sle.s fcmp.sle.d t >=/single-float >=/double-float)
+  (frob = fcmp.ceq.s fcmp.ceq.d nil =/single-float =/double-float)
+  (frob quiet= fcmp.ceq.s fcmp.ceq.d nil quiet=/single-float quiet=/double-float))
 
 (macrolet ((frob (name translate
                        from-sc from-type from-format
@@ -430,8 +428,7 @@
                 (:results (y :scs (,to-sc)))
                 (:arg-types ,from-type)
                 (:result-types ,to-type)
-                (:policy :fast-safe)
-                (:note "inline float coercion with debug print")
+                (:note "inline float coercion")
                 (:translate ,translate)
                 (:vop-var vop)
                 (:save-p :compute-only)
@@ -463,16 +460,16 @@
                                 (symbolicate trans "/" from-type)))
                 (:args (x :scs (,from-sc)))
                 (:results (y :scs (signed-reg)))
+                (:temporary (:sc double-reg) temp)
                 (:arg-types ,from-type)
                 (:result-types signed-num)
                 (:translate ,trans)
-                (:policy :fast-safe)
                 (:note "inline float coercion")
                 (:vop-var vop)
                 (:save-p :compute-only)
                 (:generator 5
                   (note-this-location vop :internal-error)
-                  (inst fcvt :word ,from-format y x ,rm)))))
+                  (inst fcvt :word ,from-format y x ,rm temp)))))
   (frob %unary-truncate/single-float single-reg single-float :single :rz)
   (frob %unary-truncate/double-float double-reg double-float :double :rz)
   (frob %unary-floor single-reg single-float :single :rm)
@@ -488,7 +485,6 @@
   (:arg-types signed-num)
   (:result-types single-float)
   (:translate make-single-float)
-  (:policy :fast-safe)
   (:generator 1
     (inst movgr2fr :single res bits)))
 
@@ -500,7 +496,6 @@
   (:arg-types signed-num unsigned-num)
   (:result-types double-float)
   (:translate make-double-float)
-  (:policy :fast-safe)
   (:generator 2
     (inst slli.d temp hi-bits 32)
     (inst add.d temp temp lo-bits)
@@ -512,7 +507,6 @@
   (:arg-types signed-num)
   (:result-types double-float)
   (:translate %make-double-float)
-  (:policy :fast-safe)
   (:generator 2
     (inst movgr2fr :double res bits)))
 
@@ -524,7 +518,6 @@
   (:arg-types single-float)
   (:result-types signed-num)
   (:translate single-float-bits)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 1
     (sc-case float
@@ -544,7 +537,6 @@
   (:result-types signed-num)
   (:translate double-float-bits)
   (:vop-var vop)
-  (:policy :fast-safe)
   (:generator 2
     (sc-case float
       (double-reg
@@ -563,7 +555,6 @@
   (:temporary (:sc non-descriptor-reg) temp)
   (:translate double-float-high-bits)
   (:vop-var vop)
-  (:policy :fast-safe)
   (:generator 5
     (sc-case float
       (double-reg
@@ -582,7 +573,6 @@
   (:arg-types double-float)
   (:result-types unsigned-num)
   (:translate double-float-low-bits)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (sc-case float
@@ -607,7 +597,6 @@
   (:results (res :scs (unsigned-reg)))
   (:result-types unsigned-num)
   (:translate floating-point-modes)
-  (:policy :fast-safe)
   (:generator 3
     (inst movfcsr2gr res 0)))  ; FCSR0
 
@@ -617,7 +606,6 @@
   (:arg-types unsigned-num)
   (:result-types unsigned-num)
   (:translate (setf floating-point-modes))
-  (:policy :fast-safe)
   (:generator 3
     (inst movgr2fcsr 0 new)
     (move res new)))
@@ -634,7 +622,6 @@
                :load-if (not (sc-is r complex-single-stack))))
   (:result-types complex-single-float)
   (:note "inline complex single-float creation")
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (sc-case r
@@ -664,7 +651,6 @@
                :load-if (not (sc-is r complex-double-stack))))
   (:result-types complex-double-float)
   (:note "inline complex double-float creation")
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (sc-case r
@@ -690,7 +676,6 @@
   (:results (r :scs (single-reg)))
   (:result-types single-float)
   (:variant-vars slot)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 3
     (sc-case x
@@ -726,7 +711,6 @@
   (:results (r :scs (double-reg)))
   (:result-types double-float)
   (:variant-vars slot)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 3
     (sc-case x

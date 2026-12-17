@@ -46,6 +46,15 @@
           (unless (= result 0) (error "C execution failed")))))))
 
 (defparameter +genfile+ "generated-constants")
+
+(defun resolve-up-directory-components (pathname-directory)
+  (let ((result ()))
+    (dolist (c pathname-directory)
+      (if (eq c :up)
+          (pop result)
+          (push c result)))
+    (nreverse result)))
+
 (defun logicalize (path generated)
   (make-pathname :host "SYS"
                  :directory
@@ -53,8 +62,9 @@
                          (if generated
                              (list "OBJ" "FROM-SELF" "CONTRIB" *system*)
                              (list* "CONTRIB"
-                                    (append (last (pathname-directory *default-pathname-defaults*))
-                                            (cdr (pathname-directory path))))))
+                                    (resolve-up-directory-components
+                                     (append (last (pathname-directory *default-pathname-defaults*))
+                                             (cdr (pathname-directory path)))))))
                  :name (pathname-name path)
                  :type (pathname-type path)))
 
@@ -123,7 +133,15 @@
                    (flattened-sources `(t ,+genfile+)))
                  (alien-constants (cons specfile package))))))))
       (let ((fasl (sb-c:compile-form-to-file
-                   `(provide ,(string-upcase *system*))
+                   `(progn
+                      (provide ,(string-upcase *system*))
+                      (eval-when (:load-toplevel :execute)
+                        (let ((name (format nil "~A-MANUAL"
+                                            ,(string-upcase *system*))))
+                          (when (and (find-package "SB-MANUAL")
+                                     (not (member name sb-impl::*requiring*
+                                                  :test #'string=)))
+                            (ignore-errors (require name))))))
                    (merge-pathnames "module-provide" objdir))))
         (flattened-sources `(t ,fasl)))
       (when (alien-constants)
@@ -134,6 +152,8 @@
         ;; foreign-glue contains macros needed to compile the generated file
         (let ((*evaluator-mode* :compile)) (load "../sb-grovel/foreign-glue")))
       (let (wcu-warnings)
+        ;; SETQ is fine, we're going to exit this image soon enough
+        (setq sb-ext:*derive-function-types* t)
         (handler-bind (((and warning (not style-warning))
                         (lambda (c)
                           (unless (ignorable-warning-p c)
@@ -141,13 +161,15 @@
           (with-compilation-unit ()
             (loop for (generated-p stem) in (flattened-sources)
              do (let ((fasl
-                       (if (string= (pathname-type stem) "fasl")
-                           stem
-                           (multiple-value-bind (output warnings errors)
-                               (compile-file (logicalize stem generated-p)
-                                             :output-file (format nil "~A~A.fasl" objdir stem))
-                             (when (or warnings errors) (sb-sys:os-exit 1))
-                             output))))
+                        (if (string= (pathname-type stem) "fasl")
+                            stem
+                            (multiple-value-bind (output warnings errors)
+                                (compile-file
+                                 (logicalize stem generated-p)
+                                 :output-file (ensure-directories-exist
+                                               (merge-pathnames stem objdir)))
+                              (when (or warnings errors) (sb-sys:os-exit 1))
+                              output))))
                   (fasls fasl)
                   (load fasl)))))
         ;; Deferred warnings occur *after* exiting the W-C-U body.
@@ -160,12 +182,13 @@
                              :direction :output :if-exists :supersede
                              :if-does-not-exist :create)
           (format asd "(defsystem :~A :class require-system)~%" *system*))
-        (sb-sys:os-exit
-         (process-status
-          ;; for #+win32 it's probably /usr/bin/cat.exe,
-          ;; for #+unix it's supposed to be /bin/cat, but lp#1995224 says otherwise
-          (run-program "cat" outputs :search t
-                       :output joined :if-output-exists :supersede)))))))
+        (let ((process
+                ;; for #+win32 it's probably /usr/bin/cat.exe,
+                ;; for #+unix it's supposed to be /bin/cat, but lp#1995224 says otherwise
+                (run-program "cat" outputs :search t
+                             :output joined :if-output-exists :supersede)))
+          (unless (zerop (process-exit-code process))
+            (sb-sys:os-exit (process-exit-code process))))))))
 
 (compile 'perform)
 (let ((form (with-open-file (f (format nil "~A.asd" *system*))

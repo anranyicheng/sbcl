@@ -738,8 +738,8 @@ The source locations are stored in (CAR SOURCE-MAP+IDGEN)"
         (setf *current-package* package)))))
 
 (defun look-for-in-package-form-in-stream (stream start-position end-position)
-  "Scans the stream between start-position up to end-position for
-   something that looks like an in-package form. If it does find
+  "Scan the stream between START-POSITION up to END-POSITION for
+   something that looks like an IN-PACKAGE form. If it does find
    something, the function updates *current-package*. In all cases,
    the stream is reset to end-position on exit."
   (assert (file-position stream start-position))  ; rewind the stream
@@ -844,6 +844,12 @@ of the deepest (i.e. smallest) possible form is returned."
     (if (or executed not-executed) (if not-executed 0 1))))
 
 (defun lcov-report (pathname)
+  "Write an LCOV tracefile summarizing current code coverage data to
+PATHNAME (creating or superseding the file).
+
+For each instrumented source file, emits source file (SF), line
+execution (DA), and branch coverage (BA) records suitable for use with
+LCOV tools such as `genhtml`."
   (refresh-coverage-bits)
   (with-open-file (stream pathname :direction :output :if-does-not-exist :create
                                    :if-exists :supersede)

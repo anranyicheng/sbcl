@@ -11,7 +11,7 @@ set -e
 # This software is part of the SBCL system. See the README file for
 # more information.
 #
-# This software is derived from the CMU CL system, which was
+# This software is derived from the CMUCL system, which was
 # written at Carnegie Mellon University and released into the
 # public domain. The software is in the public domain and is
 # provided with absolutely no warranty. See the COPYING and CREDITS
@@ -80,7 +80,7 @@ do
         $optarg_ok && SBCL_PREFIX=$optarg
         ;;
       --arch=)
-        $oparg_ok && SBCL_ARCH=$optarg
+        $optarg_ok && SBCL_ARCH=$optarg
         ;;
       --xc-host=)
         $optarg_ok && SBCL_XC_HOST=$optarg
@@ -94,15 +94,26 @@ do
       --dynamic-space-size=)
         $optarg_ok && SBCL_DYNAMIC_SPACE_SIZE=$optarg
 	;;
-      --with)
-        WITH_FEATURES="$WITH_FEATURES :$optarg"
-        if [ "$optarg" = "android" ]
-        then
+      # Undocumented developer option
+      --allow-unknown-features)
+        ALLOW_UNKNOWN_FEATURES=yes
+        ;;
+      --with | --with%)
+        if [ "$option" = "--with" -a -z "$ALLOW_UNKNOWN_FEATURES" ]; then
+            WITH_FEATURES="$WITH_FEATURES (feature :$optarg)"
+        else
+            WITH_FEATURES="$WITH_FEATURES :$optarg"
+        fi
+        if [ "$optarg" = "android" ]; then
             android=true
         fi
         ;;
-      --without)
-        WITHOUT_FEATURES="$WITHOUT_FEATURES :$optarg"
+      --without | --without%)
+        if [ "$option" = "--without" -a -z "$ALLOW_UNKNOWN_FEATURES" ]; then
+            WITHOUT_FEATURES="$WITHOUT_FEATURES (feature :$optarg)"
+        else
+            WITHOUT_FEATURES="$WITHOUT_FEATURES :$optarg"
+        fi
         case $CONTRIBS
         in *"$optarg"*)
                SBCL_CONTRIB_BLOCKLIST="$SBCL_CONTRIB_BLOCKLIST $optarg"
@@ -141,8 +152,8 @@ if (test -f customize-target-features.lisp && \
     (test -n "$WITH_FEATURES" || test -n "$WITHOUT_FEATURES"))
 then
     # Actually there's no reason why it would not work, but it would
-    # be confusing to say --with-thread only to have it turned off by
-    # customize-target-features.lisp...
+    # be confusing to say --with-sb-thread only to have it turned off
+    # by customize-target-features.lisp...
     echo "ERROR: Both customize-target-features.lisp, and feature-options"
     echo "to make.sh present -- cannot use both at the same time."
     exit 1
@@ -185,7 +196,18 @@ Options:
       order to specify the size in gigabytes.
 
   --with-<feature>     Build with specified feature.
-  --without-<feature>  Build wihout the specfied feature.
+  --without-<feature>  Build without the specified feature.
+
+      In the above two options, <feature> must be a known feature. See
+      the "Build Options" section of the manual. Alternatively, see
+      SB-MANUAL:@BUILD-OPTIONS or
+      src/cold/base-target-features.lisp-expr.
+
+  --with%-<feature>
+  --without%-<feature>
+
+     Same as --with-<feature> and --without-<feature>, but <feature>
+     can be anything.
 
   --fancy              Build with several optional features:
 
@@ -222,7 +244,7 @@ Options:
                   for casual users.
 
        "lisp -noinit -batch"
-                  Use an existing CMU CL binary as a cross-compilation
+                  Use an existing CMUCL binary as a cross-compilation
                   host when you have weird things in your .cmucl-init
                   file.
 
@@ -555,7 +577,9 @@ echo "(lambda (features) (set-difference (union features (list :${sbcl_arch}$WIT
 
 # Automatically block sb-simd on non-x86 platforms, at least for now.
 case "$sbcl_arch" in
-    x86-64) ;; *) SBCL_CONTRIB_BLOCKLIST="$SBCL_CONTRIB_BLOCKLIST sb-simd" ;;
+    x86-64) ;;
+    arm64) ;;
+    *) SBCL_CONTRIB_BLOCKLIST="$SBCL_CONTRIB_BLOCKLIST sb-simd" ;;
 esac
 case "$sbcl_os" in
     linux) ;; *) SBCL_CONTRIB_BLOCKLIST="$SBCL_CONTRIB_BLOCKLIST sb-perf" ;;
@@ -733,7 +757,7 @@ case "$sbcl_arch" in
     fi
     ;;
   x86-64)
-    printf ' :sb-simd-pack :sb-simd-pack-256 :avx2' >> $ltf # not mandatory
+    printf ' :sb-simd-pack :sb-simd-pack-256 :avx2 :sb-simd-pack-512 :avx512' >> $ltf # not mandatory
 
     if $android; then
         $GNUMAKE -C tools-for-build avx2 2> /dev/null
@@ -751,6 +775,13 @@ case "$sbcl_arch" in
         printf ' :immobile-space' >> $ltf
     esac
     ;;
+  arm64)
+      printf ' :sb-simd-pack' >> $ltf # not mandatory
+      case "$sbcl_os" in
+      linux)
+          printf ' :udf-breakpoints' >> $ltf
+      esac
+      ;;
   ppc)
     if [ "$sbcl_os" = "darwin" ]; then
         # We provide a dlopen shim, so a little lie won't hurt
@@ -765,6 +796,16 @@ case "$sbcl_arch" in
     fi
     ;;
   ppc64)
+    # The ppc64 C calling convention is either ELFv1, which passes function
+    # pointers as 3-word descriptors, or ELFv2, which branches to the entry
+    # address directly.  This is a property of the toolchain, independent of
+    # endianness (ppc64le is always ELFv2; ppc64 big-endian may be either), so
+    # ask the C compiler which ABI it targets via its _CALL_ELF predefine
+    # (2 = ELFv2, 1 or undefined = ELFv1) and add :ppc64-elfv1 for the
+    # descriptor ABI.
+    if [ "`echo | ${CC:-cc} -E -dM - 2>/dev/null | grep -w _CALL_ELF | awk '{print $3}'`" != 2 ]; then
+        printf ' :ppc64-elfv1' >> $ltf
+    fi
    ;;
   riscv)
     if [ "$xlen" = "64" ]; then
@@ -784,7 +825,7 @@ if [ "$sbcl_os" = darwin -a  "$sbcl_arch" = arm64 ]
 then
     # Launching new executables is pretty slow on macOS, but this configuration is pretty uniform
     echo ' :little-endian :os-provides-dlopen :os-provides-dladdr' >> $ltf
-    echo ' :os-provides-blksize-t :os-provides-suseconds-t :os-provides-posix-spawn' >> $ltf
+    echo ' :os-provides-posix-spawn' >> $ltf
 else
     # Use a little C program to try to guess the endianness.  Ware
     # cross-compilers!

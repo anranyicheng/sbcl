@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -101,11 +101,14 @@
           ;; Look up only the currently undefined foreign symbols
           (dolist (key (cdr info))
             (recheck key (the (not null) (gethash key ht)))))
-      (setf (cdr info) notdef)))))
-)
+      (setf (cdr info) notdef))))
+  (sb-alien::reinstall-kcfi-type-ids)))
+
+;;; Dummy function, will get replaced when alien-callback is compiled and loaded.
+(defun sb-alien::reinstall-kcfi-type-ids ())
 
 (defun find-foreign-symbol-address (name)
-  "Returns the address of the foreign symbol NAME, or NIL. Does not enter the
+  "Return the address of the foreign symbol NAME, or NIL. Does not enter the
 symbol in the linkage table, and never returns an address in the linkage-table."
   (find-dynamic-foreign-symbol-address name))
 
@@ -124,7 +127,7 @@ symbol in the linkage table, and never returns an address in the linkage-table."
 ;;; because the use is from a function named %FOREIGN-SYMBOL-POINTER which is
 ;;; documented to return "a pointer to a foreign symbol NAME." which this isn't.
 (defun foreign-symbol-address (name &optional datap)
-  "Returns the address of the foreign symbol NAME. DATAP must be true if the
+  "Return the address of the foreign symbol NAME. DATAP must be true if the
 symbol designates a variable.
 Returns a secondary value T for historical reasons.
 
@@ -134,7 +137,7 @@ Symbols are entered into the linkage-table if they aren't there already."
     (values (sb-vm::alien-linkage-index-to-addr index datap) t)))
 
 (defun foreign-symbol-sap (symbol &optional datap)
-  "Returns a SAP corresponding to the foreign symbol. DATAP must be true if the
+  "Return a SAP corresponding to the foreign symbol. DATAP must be true if the
 symbol designates a variable. May enter the symbol into the linkage-table."
   (let ((addr (foreign-symbol-address symbol datap)))
     (if datap ; return the real answer, not an address in the linkage table

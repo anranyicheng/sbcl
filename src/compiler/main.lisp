@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -12,7 +12,7 @@
 (in-package "SB-C")
 
 (defvar *block-compile-default* nil
-  "The default value for the :Block-Compile argument to COMPILE-FILE.")
+  "The default value for the :BLOCK-COMPILE argument to COMPILE-FILE.")
 
 ;;; *BLOCK-COMPILE-ARGUMENT* holds the original value of the :BLOCK-COMPILE
 ;;; argument, which overrides any internal declarations.
@@ -23,7 +23,12 @@
 (defvar *entry-points-argument*)
 (declaim (type list *entry-points-argument*))
 
-(defvar *check-consistency* nil)
+(defvar *check-consistency* t)
+
+;;; A list of all components currently being compiled. This is
+;;; convenient for debugging the compiler as we can easily check IR
+;;; consistency at any point.
+(defvar *all-components*)
 
 (defvar *compile-verbose* t
   "The default for the :VERBOSE argument to COMPILE-FILE.")
@@ -32,7 +37,7 @@
 (defvar *compile-progress* nil
   "When this is true, the compiler prints to *STANDARD-OUTPUT* progress
   information about the phases of compilation of each function. (This
-  is useful mainly in large block compilations.)")
+  is useful mainly in large block-compilations.)")
 
 (defvar *compile-file-pathname* nil
   "The defaulted pathname of the file currently being compiled, or NIL if not
@@ -67,80 +72,98 @@
 
 (defmacro with-compilation-unit (options &body body)
   "Affects compilations that take place within its dynamic extent. It is
-intended to be eg. wrapped around the compilation of all files in the same system.
+intended to be e.g. wrapped around the compilation of all files in the
+same system.
 
 Following options are defined:
 
-  :OVERRIDE Boolean-Form
-      One of the effects of this form is to delay undefined warnings until the
-      end of the form, instead of giving them at the end of each compilation.
-      If OVERRIDE is NIL (the default), then the outermost
-      WITH-COMPILATION-UNIT form grabs the undefined warnings. Specifying
-      OVERRIDE true causes that form to grab any enclosed warnings, even if it
-      is enclosed by another WITH-COMPILATION-UNIT.
+- :OVERRIDE `<boolean-form>`
 
-  :POLICY Optimize-Declaration-Form
-      Provides dynamic scoping for global compiler optimization qualities and
-      restrictions, limiting effects of subsequent OPTIMIZE proclamations and
-      calls to SB-EXT:RESTRICT-COMPILER-POLICY to the dynamic scope of BODY.
+    One of the effects of this form is to delay undefined warnings
+    until the end of the form, instead of giving them at the end of
+    each compilation. If OVERRIDE is NIL (the default), then the
+    outermost WITH-COMPILATION-UNIT form grabs the undefined warnings.
+    Specifying :OVERRIDE true causes that form to grab any enclosed
+    warnings, even if it is enclosed by another WITH-COMPILATION-UNIT.
 
-      If OVERRIDE is false, specified POLICY is merged with current global
-      policy. If OVERRIDE is true, current global policy, including any
-      restrictions, is discarded in favor of the specified POLICY.
+- :POLICY `<optimize-declaration-form>`
 
-      Supplying POLICY NIL is equivalent to the option not being supplied at
-      all, ie. dynamic scoping of policy does not take place.
+    Provides dynamic scoping for global compiler optimization
+    qualities and restrictions, limiting effects of subsequent
+    OPTIMIZE proclamations and calls to
+    SB-EXT:RESTRICT-COMPILER-POLICY to the dynamic scope of BODY.
 
-      This option is an SBCL-specific experimental extension: Interface
-      subject to change.
+    If :OVERRIDE is false, the specified :POLICY is merged with
+    current global policy. If :OVERRIDE is true, the current global
+    policy, including any restrictions, is discarded in favor of the
+    specified :POLICY.
 
-  :SOURCE-NAMESTRING Namestring-Form
-      Attaches the value returned by the Namestring-Form to the internal
-      debug-source information as the namestring of the source file. Normally
-      the namestring of the input-file for COMPILE-FILE is used: this option
-      can be used to provide source-file information for functions compiled
-      using COMPILE, or to override the input-file of COMPILE-FILE.
+    Supplying :POLICY NIL is equivalent to the option not being
+    supplied at all, i.e. dynamic scoping of policy does not take
+    place. If dynamic scoping without changing the current policy is
+    desired, use `:POLICY '(OPTIMIZE)` with :OVERRIDE NIL.
 
-      If both an outer and an inner WITH-COMPILATION-UNIT provide a
-      SOURCE-NAMESTRING, the inner one takes precedence. Unaffected
-      by :OVERRIDE.
+    This option is an SBCL-specific experimental extension: Interface
+    subject to change.
 
-      This is an SBCL-specific extension.
+- :SOURCE-NAMESTRING `<namestring-form>`
 
-  :SOURCE-PLIST Plist-Form
-      Attaches the value returned by the Plist-Form to internal debug-source
-      information of functions compiled in within the dynamic extent of BODY.
+    Attaches the value returned by `<namestring-form>` to the internal
+    debug-source information as the namestring of the source file.
+    Normally the namestring of the INPUT-FILE for COMPILE-FILE is
+    used: this option can be used to provide source-file information
+    for functions compiled using COMPILE, or to override the
+    INPUT-FILE argument of COMPILE-FILE.
 
-      Primarily for use by development environments, in order to eg. associate
-      function definitions with editor-buffers. Can be accessed using
-      SB-INTROSPECT:DEFINITION-SOURCE-PLIST.
+    Can be accessed using SB-INTROSPECT:DEFINITION-SOURCE-PATHNAME.
 
-      If an outer WITH-COMPILATION-UNIT form also provide a SOURCE-PLIST, it
-      is appended to the end of the provided SOURCE-PLIST. Unaffected
-      by :OVERRIDE.
+    If both an outer and an inner WITH-COMPILATION-UNIT provide a
+    :SOURCE-NAMESTRING, the inner one takes precedence. Unaffected by
+    :OVERRIDE.
 
-      This is an SBCL-specific extension.
+    This is an SBCL-specific extension.
+
+- :SOURCE-PLIST `<plist-form>`
+
+    Attaches the value returned by `<plist-form>` to internal
+    debug-source information of functions compiled in within the
+    dynamic extent of BODY.
+
+    Primarily for use by development environments, in order to e.g.
+    associate function definitions with editor-buffers. Can be
+    accessed using SB-INTROSPECT:DEFINITION-SOURCE-PLIST.
+
+    If an outer WITH-COMPILATION-UNIT form also provide a
+    SOURCE-PLIST, it is appended to the end of the provided
+    SOURCE-PLIST. Unaffected by :OVERRIDE.
+
+    This is an SBCL-specific extension.
 
 Examples:
 
-  ;; Prevent proclamations from the file leaking, and restrict
-  ;; SAFETY to 3 -- otherwise uses the current global policy.
-  (with-compilation-unit (:policy '(optimize))
-    (restrict-compiler-policy 'safety 3)
-    (load \"foo.lisp\"))
+```
+;; Prevent proclamations from the file leaking, and restrict
+;; SAFETY to 3 -- otherwise uses the current global policy.
+(with-compilation-unit (:policy '(optimize))
+  (restrict-compiler-policy 'safety 3)
+  (load \"foo.lisp\"))
+```
 
-  ;; Using default policy instead of the current global one,
-  ;; except for DEBUG 3.
-  (with-compilation-unit (:policy '(optimize debug)
-                          :override t)
-    (load \"foo.lisp\"))
+```
+;; Using default policy instead of the current global one,
+;; except for DEBUG 3.
+(with-compilation-unit (:policy '(optimize debug)
+                        :override t)
+  (load \"foo.lisp\"))
+```
 
-  ;; Same as if :POLICY had not been specified at all: SAFETY 3
-  ;; proclamation leaks out from WITH-COMPILATION-UNIT.
-  (with-compilation-unit (:policy nil)
-    (declaim (optimize safety))
-    (load \"foo.lisp\"))
-"
+```
+;; Same as if :POLICY had not been specified at all: SAFETY 3
+;; proclamation leaks out from WITH-COMPILATION-UNIT.
+(with-compilation-unit (:policy nil)
+  (declaim (optimize safety))
+  (load \"foo.lisp\"))
+```"
   `(%with-compilation-unit (lambda () ,@body) ,@options))
 
 (defvar *source-plist* nil)
@@ -302,20 +325,26 @@ Examples:
 ;;; Evaluate BODY, then return (VALUES BODY-VALUE WARNINGS-P
 ;;; FAILURE-P), where BODY-VALUE is the first value of the body, and
 ;;; WARNINGS-P and FAILURE-P are as in CL:COMPILE or CL:COMPILE-FILE.
-(defmacro with-compilation-values (&body body)
-  `(let ((*finite-sbs*
-          (vector
-           ,@(loop for sb across *backend-sbs*
-                   unless (eq (sb-kind sb) :non-packed)
-                   collect
-                   (let ((size (sb-size sb)))
-                     `(make-finite-sb
-                       (make-array ,size :initial-element #())
-                       (make-array ,size :initial-element #*)
-                       (make-array ,size :initial-element nil)))))))
-     (let ((*warnings-p* nil)
-           (*failure-p* nil))
-       (values (progn ,@body) *warnings-p* *failure-p*))))
+(defmacro with-compilation-values ((&key just-values) &body body)
+  (let ((gensym (gensym)))
+    `(let ((*finite-sbs*
+             (vector
+              ,@(loop for sb across *backend-sbs*
+                      unless (eq (sb-kind sb) :non-packed)
+                        collect
+                        (let ((size (sb-size sb)))
+                          `(make-finite-sb
+                            (make-array ,size :initial-element #())
+                            (make-array ,size :initial-element #*)
+                            (make-array ,size :initial-element nil)))))))
+       (let ((*warnings-p* nil)
+             (*failure-p* nil))
+         (flet ((,gensym ()
+                  (progn ,@body)))
+           (if ,just-values
+               (,gensym)
+               (values (,gensym)
+                       *warnings-p* *failure-p*)))))))
 
 ;;; THING is a kind of thing about which we'd like to issue a warning,
 ;;; but showing at most one warning for a given set of <THING,FMT,ARGS>.
@@ -371,6 +400,8 @@ Examples:
   "The upper limit on the number of times that we will consecutively do IR1
 optimization that doesn't introduce any new code. A finite limit is
 necessary, since type inference may take arbitrarily long to converge.")
+(declaim (type (unsigned-byte 16) *max-optimize-iterations*)
+         (always-bound *max-optimize-iterations*))
 
 (defevent ir1-optimize-until-done "IR1-OPTIMIZE-UNTIL-DONE called")
 (defevent ir1-optimize-maxed-out "hit *MAX-OPTIMIZE-ITERATIONS* limit")
@@ -385,31 +416,49 @@ necessary, since type inference may take arbitrarily long to converge.")
   (declare (type component component))
   (maybe-mumble "Opt")
   (event ir1-optimize-until-done)
-  (let ((count 0)
+  (let ((max-iterations *max-optimize-iterations*)
+        (count 0)
         (cleared-reanalyze nil)
         (fastp nil)
-        reoptimized)
+        reoptimized
+        (optimistic-count 0))
+    (declare (fixnum count))
     (loop
       (when (component-reanalyze component)
         (setf count 0
+              optimistic-count 0
               fastp nil
               cleared-reanalyze t
               (component-reanalyze component) nil))
       (setf (component-reoptimize component) nil)
       (ir1-optimize component fastp)
-      (cond ((component-reoptimize component)
-             (setf reoptimized t)
-             (incf count)
-             (when (and (>= count *max-optimize-iterations*)
-                        (not (component-reanalyze component))
-                        (eq (component-reoptimize component) :maybe))
-               (maybe-mumble "*")
-               (event ir1-optimize-maxed-out)
-               (ir1-optimize-last-effort component)
-               (return)))
-            (t
-             (return)))
-      (when (setq fastp (>= count *max-optimize-iterations*))
+     (let ((walk-reoptimized (component-reoptimize component)))
+       (unless walk-reoptimized
+         (publish-optimistic-types component fastp))
+       (cond ((not (component-reoptimize component))
+              (return))
+             ;; Go again
+             ((and (<= optimistic-count max-iterations)
+                   (not walk-reoptimized))
+              (incf optimistic-count)
+              (setf reoptimized t
+                    count 0
+                    fastp nil))
+             (t
+              (setf reoptimized t)
+              ;; Don't count optimistic type publishing towards the
+              ;; iteration budget, as it is cheaper than the rest of
+              ;; ir1 optimization.
+               (when walk-reoptimized
+                 (incf count))
+               (when (and (>= count max-iterations)
+                          (not (component-reanalyze component))
+                          (eq (component-reoptimize component) :maybe))
+                 (maybe-mumble "*")
+                 (event ir1-optimize-maxed-out)
+                 (ir1-optimize-last-effort component)
+                 (return)))))
+      (when (setq fastp (>= count max-iterations))
         (ir1-optimize-last-effort component))
       (maybe-mumble (if fastp "-" ".")))
     (when cleared-reanalyze
@@ -571,6 +620,8 @@ necessary, since type inference may take arbitrarily long to converge.")
   ;; IR2-convert renumbers blocks according to forward emit order.
   (find-dominators component)
 
+  (select-tagging component)
+
   (ir2-convert component)
 
   (when (policy *lexenv* (>= speed compilation-speed))
@@ -655,8 +706,6 @@ necessary, since type inference may take arbitrarily long to converge.")
 ;;; normally causes the components to be combined.
 (defun delete-if-no-entries (component)
   (dolist (fun (component-lambdas component) (delete-component component))
-    (when (functional-has-external-references-p fun)
-      (return))
     (functional-kind-case fun
       (toplevel (return))
       (external
@@ -721,6 +770,14 @@ necessary, since type inference may take arbitrarily long to converge.")
     (when *compile-component-hook*
       (funcall *compile-component-hook* component)))
 
+  (when *check-consistency*
+    ;; IR2 conversion renumbered the blocks in emit order.
+    (find-dfo component)
+    (maybe-mumble "Dom ")
+    (find-dominators component)
+    (maybe-mumble "Loop ")
+    (loop-analyze component))
+
   (clear-constant-info)
   (values))
 
@@ -778,14 +835,7 @@ necessary, since type inference may take arbitrarily long to converge.")
     (let ((ir1-namespace *ir1-namespace*))
       (clrhash (free-funs ir1-namespace))
       (clrhash (free-vars ir1-namespace))
-      (let* ((eql-constants (eql-constants ir1-namespace))
-             #+arm64
-             (nil-constant (gethash nil eql-constants)))
-        (clrhash eql-constants)
-        ;; Something might break if it's removed, unclear what.
-        #+arm64
-        (when nil-constant
-          (setf (gethash nil eql-constants) nil-constant)))
+      (clrhash (eql-constants ir1-namespace))
       (clrhash (similar-constants ir1-namespace)))))
 
 ;;;; trace output
@@ -834,11 +884,11 @@ necessary, since type inference may take arbitrarily long to converge.")
 
 ;;; Return a SOURCE-INFO to describe the incremental compilation of FORM.
 (defun make-lisp-source-info (form &key parent)
-  (make-source-info
-   :file-info (make-file-info :%truename :lisp
-                              :forms (vector form)
-                              :positions '#(0))
-   :parent parent))
+  (let ((file-info (make-file-info :%truename :lisp :positions '#(0))))
+    (vector-push-extend form (file-info-forms file-info))
+    (make-source-info
+     :file-info file-info
+     :parent parent)))
 
 ;;; Walk up the SOURCE-INFO list until we either reach a SOURCE-INFO
 ;;; with no parent (e.g., from a REPL evaluation) or until we reach a
@@ -858,7 +908,7 @@ necessary, since type inference may take arbitrarily long to converge.")
 ;;;
 ;;; FIXME: This is probably an unnecessarily roundabout way to do
 ;;; things now that we process a single file in COMPILE-FILE (unlike
-;;; the old CMU CL code, which accepted multiple files). Also, the old
+;;; the old CMUCL code, which accepted multiple files). Also, the old
 ;;; comment said
 ;;;   When we open a new file, we also reset *PACKAGE* and policy.
 ;;;   This gives the effect of rebinding around each file.
@@ -909,7 +959,7 @@ necessary, since type inference may take arbitrarily long to converge.")
     ;; special case for COMPILE-FORM-TO-FILE
     (return-from %do-forms-from-info
       (let* ((forms (file-info-forms (source-info-file-info info)))
-             (form (shiftf (svref forms 0) nil)))
+             (form (shiftf (aref forms 0) nil)))
         (when form
           (funcall function form :current-index 0)))))
   (let* ((file-info (source-info-file-info info))
@@ -1356,13 +1406,6 @@ necessary, since type inference may take arbitrarily long to converge.")
         (handler-case (make-load-form constant (make-null-lexenv))
           (error (condition) (sb-c:compiler-error condition)))
       (cond
-        ;; Used mainly as an optimization to avoid dumping internal
-        ;; compiler data structures (see :IGNORE-IT), and to avoid
-        ;; unnecessary top level lambda forcing.
-        ((and (null creation-form) (null init-form))
-         (dump-fop 'fop-empty-list fasl)
-         (fasl-note-handle-for-constant constant (dump-pop fasl) fasl)
-         nil)
         ((and
           ;; MAKE-LOAD-FORM-SAVING-SLOTS on the cross-compiler needs
           ;; the type to be defined for the target.
@@ -1508,11 +1551,12 @@ necessary, since type inference may take arbitrarily long to converge.")
   (maybe-mumble "IDFO ")
   (multiple-value-bind (components top-components)
       (find-initial-dfo lambdas)
-    (when *check-consistency*
-      (maybe-mumble "[Check]~%")
-      (check-ir1-consistency (append components top-components)))
+    (let ((*all-components* (append components top-components))
+          (top-level-closure nil))
+      (when *check-consistency*
+        (maybe-mumble "[Check]~%")
+        (check-ir1-consistency *all-components*))
 
-    (let ((top-level-closure nil))
       (dolist (component components)
         (compile-component component)
         (when (replace-toplevel-xeps component)
@@ -1520,12 +1564,14 @@ necessary, since type inference may take arbitrarily long to converge.")
 
       (when *check-consistency*
         (maybe-mumble "[Check]~%")
-        (check-ir1-consistency (append components top-components)))
+        (check-ir1-consistency *all-components*))
 
       (if load-time-value-p
           (compile-load-time-value-lambda lambdas)
           (compile-toplevel-lambdas lambdas top-level-closure)))
 
+    (dolist (component components)
+      (clear-ir1-info component))
     (clear-ir1-namespace))
   (values))
 
@@ -1540,56 +1586,86 @@ necessary, since type inference may take arbitrarily long to converge.")
       (setf (block-compile compilation) :specified)
       (setf (entry-points compilation) nil))))
 
-(declaim (ftype function handle-condition-p))
-(flet ((get-handled-conditions ()
-         (if (boundp '*lexenv*)
-             (let ((ctxt *compiler-error-context*))
-               (etypecase ctxt
-                 (node
-                  (lexenv-handled-conditions (node-lexenv ctxt)))
-                 (lvar-annotation
-                  (lexenv-handled-conditions (lvar-annotation-lexenv ctxt)))
-                 (compiler-error-context
-                  (compiler-error-context-handled-conditions ctxt))
-                 ;; Is this right? I would think that if lexenv is null
-                 ;; we should look at *HANDLED-CONDITIONS*.
-                 ((or ctran list) (lexenv-handled-conditions *lexenv*))))
-             *handled-conditions*))
-       (handle-p (condition type)
-         #+sb-xc-host (cl:typep condition type) ; TYPE is a sexpr
-         #-sb-xc-host (%%typep condition type))) ; TYPE is a CTYPE
-  (declare (inline handle-p))
+(declaim (start-block handle-condition-p handle-condition-handler would-muffle-p))
 
-  (defun handle-condition-p (condition)
-    (dolist (muffle (get-handled-conditions) nil)
+(defun get-handled-conditions ()
+  (if (boundp '*lexenv*)
+      (let ((ctxt *compiler-error-context*))
+        (etypecase ctxt
+          (node
+           (lexenv-handled-conditions (node-lexenv ctxt)))
+          (lvar-annotation
+           (lexenv-handled-conditions (lvar-annotation-lexenv ctxt)))
+          (compiler-error-context
+           (compiler-error-context-handled-conditions ctxt))
+          ;; Is this right? I would think that if lexenv is null
+          ;; we should look at *HANDLED-CONDITIONS*.
+          ((or ctran list) (lexenv-handled-conditions *lexenv*))))
+      *handled-conditions*))
+
+(declaim (inline handle-p))
+(defun handle-p (condition type)
+  #+sb-xc-host (cl:typep condition type) ; TYPE is a sexpr
+  #-sb-xc-host (%%typep condition type)) ; TYPE is a CTYPE
+
+(defun handle-condition-p (condition)
+  (dolist (muffle (get-handled-conditions) nil)
+    (destructuring-bind (type . restart-name) muffle
+      (when (and (handle-p condition type)
+                 (find-restart restart-name condition))
+        (return t)))))
+
+(defun handle-condition-handler (condition)
+  (let ((muffles (get-handled-conditions)))
+    (aver muffles) ; FIXME: looks redundant with UNREACHABLE
+    (dolist (muffle muffles (sb-impl::unreachable))
       (destructuring-bind (type . restart-name) muffle
-        (when (and (handle-p condition type)
-                   (find-restart restart-name condition))
-          (return t)))))
+        (when (handle-p condition type)
+          (awhen (find-restart restart-name condition)
+            (invoke-restart it)))))))
 
-  (defun handle-condition-handler (condition)
-    (let ((muffles (get-handled-conditions)))
-      (aver muffles) ; FIXME: looks redundant with UNREACHABLE
-      (dolist (muffle muffles (sb-impl::unreachable))
-        (destructuring-bind (type . restart-name) muffle
-          (when (handle-p condition type)
-            (awhen (find-restart restart-name condition)
-              (invoke-restart it)))))))
+;;; WOULD-MUFFLE-P is called (incorrectly) only by
+;;; NOTE-UNDEFINED-REFERENCE. It is not wrong per se, but as used, it
+;;; is wrong, making it nearly impossible to muffle a subset of
+;;; undefind warnings whose NAME and KIND slots match specific things
+;;; tested by a user-defined predicate. Attempting to do that might
+;;; muffle everything, depending on how your predicate responds to a
+;;; vanilla WARNING. Consider e.g. (AND WARNING (NOT (SATISFIES
+;;; HAIRYFN))) where HAIRYFN depends on the :FORMAT-CONTROL and
+;;; :FORMAT-ARGUMENTS.
+(defun would-muffle-p (condition)
+  (let ((ctype (rassoc 'muffle-warning
+                       (lexenv-handled-conditions *lexenv*))))
+    (and ctype (handle-p condition (car ctype)))))
 
-  ;; WOULD-MUFFLE-P is called (incorrectly) only by NOTE-UNDEFINED-REFERENCE.
-  ;; It is not wrong per se, but as used, it is wrong, making it nearly
-  ;; impossible to muffle a subset of undefind warnings whose NAME and KIND
-  ;; slots match specific things tested by a user-defined predicate.
-  ;; Attempting to do that might muffle everything, depending on how your
-  ;; predicate responds to a vanilla WARNING. Consider e.g.
-  ;;   (AND WARNING (NOT (SATISFIES HAIRYFN)))
-  ;; where HAIRYFN depends on the :FORMAT-CONTROL and :FORMAT-ARGUMENTS.
-  (defun would-muffle-p (condition)
-    (let ((ctype (rassoc 'muffle-warning
-                         (lexenv-handled-conditions *lexenv*))))
-      (and ctype (handle-p condition (car ctype))))))
+(declaim (end-block))
 
 (defglobal *coverage-augmentation-hook* nil)
+
+;;; Print some junk at the beginning and end of compilation.
+(defun print-compile-start-note (source-info)
+  (declare (type source-info source-info))
+  (let ((file-info (source-info-file-info source-info)))
+    #+sb-xc-host
+    (compiler-mumble "~&; ~Aing file ~S:~%"
+                     (if sb-cold::*compile-for-effect-only* "load" "x-compil")
+                     (namestring (file-info-pathname file-info)))
+    #-sb-xc-host
+    (compiler-mumble "~&; compiling file ~S (written ~A):~%"
+                     (namestring (file-info-pathname file-info))
+                     (format-universal-time nil
+                                            (file-info-write-date file-info)
+                                            :style :government
+                                            :print-weekday nil
+                                            :print-timezone nil)))
+  (values))
+
+(defglobal *compile-elapsed-time* 0) ; nanoseconds
+(defglobal *compile-file-elapsed-time* 0) ; nanoseconds
+
+(declaim (start-block compile compile-file
+                      compile-file-to-tempfile compile-form-to-file))
+
 ;;; Read all forms from INFO and compile them, with output to
 ;;; *COMPILE-OBJECT*. Return (VALUES ABORT-P WARNINGS-P FAILURE-P).
 (defun sub-compile-file (info cfasl)
@@ -1629,7 +1705,7 @@ necessary, since type inference may take arbitrarily long to converge.")
         (sb-impl::*eval-source-context* nil))
     (handler-case
         (handler-bind (((satisfies handle-condition-p) 'handle-condition-handler))
-          (with-compilation-values
+          (with-compilation-values ()
             (with-compilation-unit ()
               (handler-bind ((compiler-error #'compiler-error-handler)
                              (style-warning #'compiler-style-warning-handler)
@@ -1678,45 +1754,34 @@ necessary, since type inference may take arbitrarily long to converge.")
        (finish-output *error-output*)
        (values t t t)))))
 
+;;; Close the stream in INFO if it is open.
+(defun close-source-info (info)
+  (declare (type source-info info))
+  (let ((stream (source-info-stream info)))
+    (when stream (close stream)))
+  (setf (source-info-stream info) nil)
+  (values))
+
 ;;; Return a pathname for the named file. The file must exist.
-(macrolet ((fast-probe-file (x)
-             #+sb-xc-host `(probe-file ,x)
-             #-sb-xc-host `(sb-impl::query-file-system ,x :existence nil)))
 (defun verify-source-file (pathname-designator)
   (let* ((pathname (pathname pathname-designator))
          (default-host (make-pathname :host (pathname-host pathname))))
-    (flet ((try-with-type (type)
-             (let ((new (merge-pathnames
-                         pathname (make-pathname :type type :defaults default-host))))
-               ;; This is more efficient than always calling (TRUENAME NEW)
-               ;; because the truename isn't actually needed yet, if at all -
-               ;; the call merely forces a FILE-DOES-NOT-EXIST error.
-               (cond ((fast-probe-file new) new)
-                     (t (truename new))))))
+    (labels ((fast-probe-file (x)
+               #+sb-xc-host (probe-file x)
+               #-sb-xc-host (sb-impl::query-file-system x :existence nil))
+             (try-with-type (type)
+               (let ((new (merge-pathnames
+                           pathname (make-pathname :type type :defaults default-host))))
+                 ;; This is more efficient than always calling (TRUENAME NEW)
+                 ;; because the truename isn't actually needed yet, if at all -
+                 ;; the call merely forces a FILE-DOES-NOT-EXIST error.
+                 (cond ((fast-probe-file new) new)
+                       (t (truename new))))))
+      (declare (inline fast-probe-file))
       (cond ((typep pathname 'logical-pathname) (try-with-type "LISP"))
             ((fast-probe-file pathname) pathname)
-            ((try-with-type "lisp")))))))
+            ((try-with-type "lisp"))))))
 
-;;; Print some junk at the beginning and end of compilation.
-(defun print-compile-start-note (source-info)
-  (declare (type source-info source-info))
-  (let ((file-info (source-info-file-info source-info)))
-    #+sb-xc-host
-    (compiler-mumble "~&; ~Aing file ~S:~%"
-                     (if sb-cold::*compile-for-effect-only* "load" "x-compil")
-                     (namestring (file-info-pathname file-info)))
-    #-sb-xc-host
-    (compiler-mumble "~&; compiling file ~S (written ~A):~%"
-                     (namestring (file-info-pathname file-info))
-                     (format-universal-time nil
-                                            (file-info-write-date file-info)
-                                            :style :government
-                                            :print-weekday nil
-                                            :print-timezone nil)))
-  (values))
-
-(defglobal *compile-elapsed-time* 0) ; nanoseconds
-(defglobal *compile-file-elapsed-time* 0) ; nanoseconds
 (defun get-thread-virtual-time ()
   #+(and linux sb-devel (not sb-xc-host))
   (return-from get-thread-virtual-time
@@ -1727,29 +1792,107 @@ necessary, since type inference may take arbitrarily long to converge.")
   (declare (ignorable symbol start-sec start-nsec))
   #+(and linux (not sb-xc-host))
   (multiple-value-bind (stop-sec stop-nsec) (get-thread-virtual-time)
-      (let* ((sec-diff (- stop-sec start-sec))
-             (nsec-diff (- stop-nsec start-nsec))
-             (total-nsec-diff (+ (* sec-diff (* 1000 1000 1000))
-                                 nsec-diff))
-             (old (symbol-global-value symbol)))
-          (loop
-            ;; FIXME: should we define #'(CAS SYMBOL-GLOBAL-VALUE) ?
-            ;; Probably want to get it working everywhere first.
-            (let ((new (+ old total-nsec-diff)))
-              (when (eq old (setq old
-                                  #-x86-64
-                                  (cas (symbol-value symbol) old new)
-                                  #+x86-64
-                                  (%cas-symbol-global-value symbol old new)))
-                (return)))))))
+    (let* ((sec-diff (- stop-sec start-sec))
+           (nsec-diff (- stop-nsec start-nsec))
+           (total-nsec-diff (+ (* sec-diff (* 1000 1000 1000))
+                               nsec-diff))
+           (old (symbol-global-value symbol)))
+      (loop
+        ;; FIXME: should we define #'(CAS SYMBOL-GLOBAL-VALUE) ?
+        ;; Probably want to get it working everywhere first.
+        (let ((new (+ old total-nsec-diff)))
+          (when (eq old (setq old
+                              #-x86-64
+                              (cas (symbol-value symbol) old new)
+                              #+x86-64
+                              (%cas-symbol-global-value symbol old new)))
+            (return)))))))
 
-(flet ((open-trace-file (trace-file fasl-output)
-         (if (streamp trace-file)
-             trace-file
-             (open (merge-pathnames (if (eql trace-file t) "" trace-file)
-                                    (make-pathname :type "trace" :defaults
-                                                   (fasl-output-stream fasl-output)))
-                   :if-exists :supersede :direction :output))))
+(defun open-trace-file (trace-file fasl-output)
+  (if (streamp trace-file)
+      trace-file
+      (open (merge-pathnames (if (eql trace-file t) "" trace-file)
+                             (make-pathname :type "trace" :defaults
+                                            (fasl-output-stream fasl-output)))
+            :if-exists :supersede :direction :output)))
+
+;;; NOTE: COMPILE may be slightly nonconforming regarding generic functions,
+;;; but no more nonconforming than it was prior to the redefinition of
+;;; COMPILED-FUNCTION to exclude GENERIC-FUNCTION.
+;;; The concern stems from http://www.lispworks.com/documentation/HyperSpec/Issues/iss064_w.htm
+;;; which says "(4) Clarify that COMPILE must produce an object of type COMPILED-FUNCTION."
+;;;
+;;; In the case where DEFINITION is given, we're fine: the compiler can only return
+;;; a compiled function. But if only NAME is given, and it is fboundp to a generic-function,
+;;; we don't do anything at all - we don't touch the GF's dispatch function (which is a closure
+;;; over compiled code) and we don't touch the methods. But COMPILE doesn't return a function
+;;; in that case, so it's not wrong that COMPILED-FUNCTION-P is false of the result,
+;;; because the result is a symbol, not a function.
+
+;;; Also note that we lack good regression tests setting expectations around what's supposed
+;;; to happen when DEFINITION is supplied as a generic function. (Does it even make sense?)
+#-sb-xc-host
+(defun compile (name &optional (definition (or (and (symbolp name)
+                                                    (macro-function name))
+                                               (fdefinition name))
+                                           defp))
+  "Produce a compiled function from DEFINITION.
+
+- If DEFINITION is a lambda-expression, it is coerced to a function.
+
+- If DEFINITION is an interpreted function, it is compiled.
+
+- If DEFINITION is already a compiled function, it is returned
+  as-is. (Future versions of SBCL might try to recompile the existing
+  definition, but this is not currently supported.)
+
+If NAME is NIL, the compiled function is returned as the primary
+value. Otherwise, the resulting compiled function replaces existing
+function definition of NAME, and NAME is returned as primary value; if
+NAME is a symbol that names a macro, its MACRO-FUNCTION is replaced
+and NAME is returned as primary value.
+
+Also returns a secondary value which is true if any conditions of type
+WARNING occur during the compilation, and NIL otherwise.
+
+Tertiary value is true if any conditions of type ERROR or WARNING that
+are not STYLE-WARNINGs occur during compilation, and NIL otherwise."
+  (binding*
+      (((start-sec start-nsec) (get-thread-virtual-time))
+       ((compiled-definition warnings-p failure-p)
+        (if (or (compiled-function-p definition)
+                (sb-pcl::generic-function-p definition))
+            ;; We're not invoking COMPILE. If NAME isn't NIL then we need to
+            ;; ensure that DEFINITION (if supplied) gets bound to NAME even if
+            ;; (COMPILED-FUNCTION-P #'NAME) => NIL afterwards.
+            ;; This is a minor bug if DEFINITION is a GENERIC-FUNCTION with
+            ;; at least one interpreted method.
+            (values (if (and name defp) definition (make-unbound-marker))
+                    nil nil)
+            (multiple-value-bind (sexpr lexenv)
+                (if (not (typep definition 'interpreted-function))
+                    (values (the cons definition) (make-null-lexenv))
+                    #+(or sb-eval sb-fasteval)
+                    (prepare-for-compile definition))
+              (sb-vm:without-arena "compile"
+                (compile-in-lexenv sexpr lexenv name nil nil nil nil))))))
+    (accumulate-compiler-time '*compile-elapsed-time* start-sec start-nsec)
+    (values (cond (name
+                   ;; Do NOT assign anything into the symbol if we did not
+                   ;; actually invoke the compiler and DEFINITION was not given.
+                   ;; In that case it's not observable whether NAME get reassigned,
+                   ;; but since there is nonzero overhead to setting
+                   ;; an fdefinition, don't do it if it has no effect.
+                   (unless (unbound-marker-p compiled-definition)
+                     (if (and (symbolp name) (macro-function name))
+                         (setf (macro-function name) compiled-definition)
+                         (setf (fdefinition name) compiled-definition)))
+                   name)
+                  ;; Didn't run the compiler
+                  ((unbound-marker-p compiled-definition) definition)
+                  (t compiled-definition))
+            warnings-p
+            failure-p)))
 
 ;;; Open some files and call SUB-COMPILE-FILE. If something unwinds
 ;;; out of the compile, then abort the writing of the output file, so
@@ -1758,139 +1901,150 @@ necessary, since type inference may take arbitrarily long to converge.")
     (input-file
      &key
 
-     ;; ANSI options
-     (output-file "" output-file-p)
-     ;; We rebind the specials despite such behavior not being mentioned
-     ;; in CLHS. Several other lisp implementations do this as well.
-     ((:verbose *compile-verbose*) *compile-verbose*)
-     ((:print *compile-print*) *compile-print*)
-     (external-format :default)
+       ;; ANSI options
+       (output-file "" output-file-p)
+       ;; We rebind the specials despite such behavior not being mentioned
+       ;; in CLHS. Several other lisp implementations do this as well.
+       ((:verbose *compile-verbose*) *compile-verbose*)
+       ((:print *compile-print*) *compile-print*)
+       (external-format :default)
 
-     ;; extensions
-     ((:progress *compile-progress*) *compile-progress*)
-     (trace-file nil)
-     ((:block-compile *block-compile-argument*)
-      *block-compile-default*)
-     ((:entry-points *entry-points-argument*) nil)
-     (emit-cfasl *emit-cfasl*))
+       ;; extensions
+       ((:progress *compile-progress*) *compile-progress*)
+       (trace-file nil)
+       ((:block-compile *block-compile-argument*)
+        *block-compile-default*)
+       ((:entry-points *entry-points-argument*) nil)
+       (emit-cfasl *emit-cfasl*))
   "Compile INPUT-FILE, producing a corresponding fasl file and
 returning its filename.
 
-  :OUTPUT-FILE
-     The name of the FASL to output.  The returned pathname of the
-     output file may differ from the pathname of the :OUTPUT-FILE
-     parameter, e.g. when the latter is a designator for a directory.
+- :OUTPUT-FILE
 
-  :VERBOSE
-     If true, information indicating what file is being compiled is printed
-     to *STANDARD-OUTPUT*.
+    The name of the fasl to output. The returned pathname of the
+    output file may differ from the pathname of the :OUTPUT-FILE
+    parameter, e.g. when the latter is a designator for a directory.
 
-  :PRINT
+- :VERBOSE
+
+    If true, information indicating what file is being compiled is
+    printed to *STANDARD-OUTPUT*.
+
+- :PRINT
+
      If true, each top level form in the file is printed to *STANDARD-OUTPUT*.
 
-  :EXTERNAL-FORMAT
-     The external format to use when opening the source file.
-      The default is :DEFAULT which uses the SB-EXT:*DEFAULT-SOURCE-EXTERNAL-FORMAT*.
+- :EXTERNAL-FORMAT
 
-  :BLOCK-COMPILE {NIL | :SPECIFIED | T}
-     Determines whether multiple functions are compiled together as a unit,
-     resolving function references at compile time.  NIL means that global
-     function names are never resolved at compilation time.  :SPECIFIED means
-     that names are resolved at compile-time when convenient (as in a
-     self-recursive call), but the compiler doesn't combine top-level DEFUNs.
-     With :SPECIFIED, an explicit START-BLOCK declaration will enable block
-     compilation.  A value of T indicates that all forms in the file(s) should
-     be compiled as a unit.  The default is the value of
-     SB-EXT:*BLOCK-COMPILE-DEFAULT*, which is initially NIL.
+    The external format to use when opening the source file. The
+    default is :DEFAULT which uses the
+    SB-EXT:*DEFAULT-SOURCE-EXTERNAL-FORMAT*.
 
-  :ENTRY-POINTS
-     This specifies a list of function names for functions in the file(s) that
-     must be given global definitions.  This only applies to block
-     compilation, and is useful mainly when :BLOCK-COMPILE T is specified on a
-     file that lacks START-BLOCK declarations.  If the value is NIL (the
-     default) then all functions will be globally defined.
+The rest of the arguments are extensions to the standard:
 
-  :TRACE-FILE
-     If given, internal data structures are dumped to the specified
-     file, or if a value of T is given, to a file of *.trace type
-     derived from the input file name. (non-standard)
+- :BLOCK-COMPILE {NIL | :SPECIFIED | T}
 
-  :EMIT-CFASL
-     (Experimental). If true, outputs the toplevel compile-time effects
-     of this file into a separate .cfasl file."
+    Determines whether multiple functions are compiled together as a
+    unit, resolving function references at compile time. NIL means
+    that global function names are never resolved at compilation time.
+    :SPECIFIED means that names are resolved at compile-time when
+    convenient (as in a self-recursive call), but the compiler doesn't
+    combine top-level DEFUNs. With :SPECIFIED, an explicit START-BLOCK
+    declaration will enable block compilation. A value of T indicates
+    that all forms in the file(s) should be compiled as a unit. The
+    default is the value of SB-EXT:*BLOCK-COMPILE-DEFAULT*, which is
+    initially NIL. See SB-MANUAL:@BLOCK-COMPILATION.
+
+- :ENTRY-POINTS
+
+    This specifies a list of function names for functions in the
+    file(s) that must be given global definitions. This only applies
+    to block compilation and is useful mainly when :BLOCK-COMPILE T is
+    specified on a file that lacks START-BLOCK declarations. If the
+    value is NIL (the default), then all functions will be globally
+    defined. See SB-MANUAL:@BLOCK-COMPILATION.
+
+- :TRACE-FILE
+
+    If given, internal data structures are dumped to the specified
+    file, or if a value of T is given, to a file of `.trace` type
+    derived from the input file name. See SB-MANUAL:@TRACE-FILES.
+
+- :EMIT-CFASL
+
+    (Experimental). If true, outputs the toplevel compile-time effects
+    of this file into a separate `.cfasl` file."
   (binding*
-        ((input-file (pathname input-file))
-         (output-file-pathname
-             ;; To avoid passing "" as OUTPUT-FILE when unsupplied, we exploit the fact
-             ;; that COMPILE-FILE-PATHNAME allows random &KEY args.
-             (compile-file-pathname input-file (when output-file-p :output-file) output-file))
-         (fasl-output nil)
-         (cfasl-pathname nil)
-         (cfasl-output nil)
-         (abort-p t)
-         (warnings-p nil)
-         (failure-p t) ; T in case error keeps this from being set later
-         ((start-sec start-nsec) (get-thread-virtual-time))
-         (input-pathname (verify-source-file input-file))
-         (external-format (if (eq external-format :default)
-                              sb-ext:*default-source-external-format*
-                              external-format))
-         (source-info
-          (make-file-source-info input-pathname external-format
-                                 #-sb-xc-host t)) ; can't track, no SBCL streams
-         (*last-message-count* (list* 0 nil nil))
-         (*last-error-context* nil)
-         (*compiler-trace-output* nil)) ; might be modified below
+      ((input-file (pathname input-file))
+       (output-file-pathname
+        ;; To avoid passing "" as OUTPUT-FILE when unsupplied, we exploit the fact
+        ;; that COMPILE-FILE-PATHNAME allows random &KEY args.
+        (compile-file-pathname input-file (when output-file-p :output-file) output-file))
+       (fasl-output nil)
+       (cfasl-pathname nil)
+       (cfasl-output nil)
+       (abort-p t)
+       (warnings-p nil)
+       (failure-p t) ; T in case error keeps this from being set later
+       ((start-sec start-nsec) (get-thread-virtual-time))
+       (input-pathname (verify-source-file input-file))
+       (external-format (if (eq external-format :default)
+                            sb-ext:*default-source-external-format*
+                            external-format))
+       (source-info
+        (make-file-source-info input-pathname external-format
+                               #-sb-xc-host t)) ; can't track, no SBCL streams
+       (*last-message-count* (list* 0 nil nil))
+       (*last-error-context* nil)
+       (*compiler-trace-output* nil))   ; might be modified below
     (when (equal input-file output-file-pathname)
       (error "INPUT-FILE and OUTPUT-FILE refer to the same file: ~s" input-file))
-   (labels ((print-compile-end-note ()
-              (compiler-mumble "~&; compilation ~:[finished in~;aborted after~] ~A~&"
-                               abort-p
-                               (elapsed-time-to-string
-                                (- (get-internal-real-time)
-                                   (source-info-start-real-time source-info)))))
-            (elapsed-time-to-string (internal-time-delta)
-              (multiple-value-bind (tsec remainder)
-                  (truncate internal-time-delta internal-time-units-per-second)
-                (let ((ms (truncate remainder (/ internal-time-units-per-second 1000))))
-                  (multiple-value-bind (tmin sec) (truncate tsec 60)
-                    (multiple-value-bind (thr min) (truncate tmin 60)
-                      (format nil "~D:~2,'0D:~2,'0D.~3,'0D" thr min sec ms)))))))
-    (unwind-protect
-        (progn
-          (setq fasl-output (open-fasl-output output-file-pathname (namestring input-pathname)))
-          (when emit-cfasl
-            (setq cfasl-pathname (make-pathname :type "cfasl" :defaults output-file-pathname))
-            (setq cfasl-output (open-fasl-output cfasl-pathname (namestring input-pathname))))
-          (when trace-file
-            (setq *compiler-trace-output* (open-trace-file trace-file fasl-output)))
-          (let ((*compile-object* fasl-output))
-            (setf (values abort-p warnings-p failure-p)
-                  (sub-compile-file source-info cfasl-output))))
+    (labels ((print-compile-end-note ()
+               (compiler-mumble "~&; compilation ~:[finished in~;aborted after~] ~A~&"
+                                abort-p
+                                (elapsed-time-to-string
+                                 (- (get-internal-real-time)
+                                    (source-info-start-real-time source-info)))))
+             (elapsed-time-to-string (internal-time-delta)
+               (multiple-value-bind (tsec remainder)
+                   (truncate internal-time-delta internal-time-units-per-second)
+                 (let ((ms (truncate remainder (/ internal-time-units-per-second 1000))))
+                   (multiple-value-bind (tmin sec) (truncate tsec 60)
+                     (multiple-value-bind (thr min) (truncate tmin 60)
+                       (format nil "~D:~2,'0D:~2,'0D.~3,'0D" thr min sec ms)))))))
+      (unwind-protect
+           (progn
+             (setq fasl-output (open-fasl-output output-file-pathname (namestring input-pathname)))
+             (when emit-cfasl
+               (setq cfasl-pathname (make-pathname :type "cfasl" :defaults output-file-pathname))
+               (setq cfasl-output (open-fasl-output cfasl-pathname (namestring input-pathname))))
+             (when trace-file
+               (setq *compiler-trace-output* (open-trace-file trace-file fasl-output)))
+             (let ((*compile-object* fasl-output))
+               (setf (values abort-p warnings-p failure-p)
+                     (sub-compile-file source-info cfasl-output))))
 
-      ;; Close all files prior to showing any message
-      (awhen (source-info-stream source-info) (close it))
-      (setf (source-info-stream source-info) nil)
-      (when fasl-output (close-fasl-output fasl-output abort-p))
-      (when cfasl-output (close-fasl-output cfasl-output abort-p))
-      ;; Don't nuke stdout if you use :trace-file *standard-output*
-      (when (and trace-file (not (streamp trace-file)))
-        (close *compiler-trace-output*))
-      (when (and *compile-verbose* abort-p)
+        (close-source-info source-info)
+        (when fasl-output (close-fasl-output fasl-output abort-p))
+        (when cfasl-output (close-fasl-output cfasl-output abort-p))
+        ;; Don't nuke stdout if you use :trace-file *standard-output*
+        (when (and trace-file (not (streamp trace-file)))
+          (close *compiler-trace-output*))
+        (when (and *compile-verbose* abort-p)
+          (print-compile-end-note)))
+
+      ;; In the normal case show the artifact names, then say we're done
+      (when (and *compile-verbose* (not abort-p))
+        (compiler-mumble "~2&; wrote ~A~%" (namestring output-file-pathname))
+        (when cfasl-output (compiler-mumble "; wrote ~A~%" (namestring cfasl-pathname)))
         (print-compile-end-note)))
-
-    ;; In the normal case show the artifact names, then say we're done
-    (when (and *compile-verbose* (not abort-p))
-      (compiler-mumble "~2&; wrote ~A~%" (namestring output-file-pathname))
-      (when cfasl-output (compiler-mumble "; wrote ~A~%" (namestring cfasl-pathname)))
-      (print-compile-end-note)))
 
     (accumulate-compiler-time '*compile-file-elapsed-time* start-sec start-nsec)
 
     ;; CLHS says that the first value is NIL if the "file could not
     ;; be created". We interpret this to mean "a valid fasl could not
     ;; be created" -- which can happen if the compilation is aborted
-    ;; before the whole file has been processed, due to eg. a reader
+    ;; before the whole file has been processed, due to e.g. a reader
     ;; error.
     (values (when (and (not abort-p) output-file)
               ;; Again, more bogosity. Why do PROBE-FILE here
@@ -1942,7 +2096,7 @@ returning its filename.
 #-sb-xc-host
 (defun compile-form-to-file
     (form output-file &key ((:progress *compile-progress*) *compile-progress*)
-                      (trace-file nil))
+                           (trace-file nil))
   ;; As a special case, if PATHNAME-DESIGNATOR is a STDIO-FILE, then we write _directly_ to
   ;; that. This allows treating Lisp STREAM subtypes as pathname designators in the ordinary
   ;; way they are treated, which deduces a name from the stream, versus directly utilizing
@@ -1955,22 +2109,22 @@ returning its filename.
   ;; to operate on those magic filenames.
   (declare (type (or pathname-designator stdio-file) output-file))
   (binding*
-        ((abort-p t)
-         (warnings-p nil)
-         (failure-p t)
-         (source-info (make-lisp-source-info form))
-         (*last-message-count* (list* 0 nil nil))
-         (*last-error-context* nil)
-         ((result fasl-output)
-          (if (typep output-file 'stdio-file)
-              (values output-file
-                      (open-fasl-output (sb-impl::stream-from-stdio-file output-file :output t)
-                                        "?"))
-              (let ((pathname (compile-file-pathname "" :output-file output-file)))
-                (values pathname (open-fasl-output pathname "?")))))
-         (*compiler-trace-output*
-          (when trace-file
-            (open-trace-file trace-file fasl-output))))
+      ((abort-p t)
+       (warnings-p nil)
+       (failure-p t)
+       (source-info (make-lisp-source-info form))
+       (*last-message-count* (list* 0 nil nil))
+       (*last-error-context* nil)
+       ((result fasl-output)
+        (if (typep output-file 'stdio-file)
+            (values output-file
+                    (open-fasl-output (sb-impl::stream-from-stdio-file output-file :output t)
+                                      "?"))
+            (let ((pathname (compile-file-pathname "" :output-file output-file)))
+              (values pathname (open-fasl-output pathname "?")))))
+       (*compiler-trace-output*
+        (when trace-file
+          (open-trace-file trace-file fasl-output))))
     (unwind-protect
          (let ((*block-compile-argument* nil)
                (*entry-points-argument* nil)
@@ -1980,7 +2134,9 @@ returning its filename.
         (close-fasl-output fasl-output abort-p))
       (when (and trace-file (not (streamp trace-file)))
         (close *compiler-trace-output*)))
-    (values (unless abort-p result) warnings-p failure-p))))
+    (values (unless abort-p result) warnings-p failure-p)))
+
+(declaim (end-block))
 
 ;;; KLUDGE: Part of the ANSI spec for this seems contradictory:
 ;;;   If INPUT-FILE is a logical pathname and OUTPUT-FILE is unsupplied,
@@ -2051,7 +2207,7 @@ returning its filename.
 ;;; Is "obj" on the logical host or the physical host?
 
 (defun compile-file-pathname (input-file &key (output-file nil output-file-p)
-                              &allow-other-keys)
+                                         &allow-other-keys)
   "Return a pathname describing what file COMPILE-FILE would write to given
    these arguments."
   ;; ANSI: The defaults for the OUTPUT-FILE are taken from the pathname
@@ -2059,30 +2215,30 @@ returning its filename.
   ;; *DEFAULT-PATHNAME-DEFAULTS*, except that the type component should
   ;; default to the appropriate implementation-defined default type for
   ;; compiled files.
-   (let* ((input (pathname input-file))
-          (output (if output-file-p (pathname output-file)))
-          (host/dev/dir
+  (let* ((input (pathname input-file))
+         (output (if output-file-p (pathname output-file)))
+         (host/dev/dir
            (if (or (not output) (memq (pathname-directory output) '(nil :unspecific)))
                input output)))
-     ;; Merging *D-P-D* here is ridiculous, because every pathname is eventually
-     ;; merged against it.
-     ;; Users can set it to #P"" around calling this to obtain a lossless answer.
-     (merge-pathnames
-      (flet ((pick (slot default &aux (specified (if output (funcall slot output))))
-               ;; :unspecific is left alone, "as if the field were 'filled'"
-               ;; (http://www.lispworks.com/documentation/HyperSpec/Body/19_bbbca.htm)
-               ;; which makes little to zero sense at all for the PATHNAME-NAME
-               ;; of a fasl file, but is allowable for its PATHNAME-TYPE.
-               (cond ((or (not specified)
-                          (and (eq specified :unspecific) (eq slot 'pathname-name)))
-                      default)
-                     (t
-                      specified))))
-        (make-pathname :host (pathname-host host/dev/dir)
-                       :device (pathname-device host/dev/dir)
-                       :directory (pathname-directory host/dev/dir)
-                       :name (pick 'pathname-name (pathname-name input))
-                       :type (pick 'pathname-type *fasl-file-type*))))))
+    ;; Merging *D-P-D* here is ridiculous, because every pathname is eventually
+    ;; merged against it.
+    ;; Users can set it to #P"" around calling this to obtain a lossless answer.
+    (merge-pathnames
+     (flet ((pick (slot default &aux (specified (if output (funcall slot output))))
+              ;; :unspecific is left alone, "as if the field were 'filled'"
+              ;; (http://www.lispworks.com/documentation/HyperSpec/Body/19_bbbca.htm)
+              ;; which makes little to zero sense at all for the PATHNAME-NAME
+              ;; of a fasl file, but is allowable for its PATHNAME-TYPE.
+              (cond ((or (not specified)
+                         (and (eq specified :unspecific) (eq slot 'pathname-name)))
+                     default)
+                    (t
+                     specified))))
+       (make-pathname :host (pathname-host host/dev/dir)
+                      :device (pathname-device host/dev/dir)
+                      :directory (pathname-directory host/dev/dir)
+                      :name (pick 'pathname-name (pathname-name input))
+                      :type (pick 'pathname-type *fasl-file-type*))))))
 
 ;;; FIXME: find a better place for this.
 (defun always-boundp (name node)

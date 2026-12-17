@@ -6,7 +6,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -34,6 +34,17 @@
 
   (values))
 
+;;; True if this variable should be live over its whole environment
+;;; for the debugger.
+(defun debug-environment-var-p (var)
+  (declare (type lambda-var var))
+  (let* ((home (lambda-var-home var))
+         (node (lambda-bind home)))
+    (not (policy node (or
+                       (and (functional-somewhat-letlike-p home) (< debug 3))
+                       (or (zerop debug)
+                           (= speed 3)))))))
+
 ;;; We have to allocate the home TNs for variables before we can call
 ;;; ASSIGN-IR2-ENVIRONMENT so that we can close over TNs that haven't
 ;;; had their home environment assigned yet. Here we evaluate the
@@ -45,10 +56,7 @@
   (declare (type clambda fun))
   (dolist (var (lambda-vars fun))
     (when (leaf-refs var)
-      (let* ((node (lambda-bind fun))
-             (debug-variable-p (not (or (and let-p (policy node (< debug 3)))
-                                        (policy node (zerop debug))
-                                        (policy node (= speed 3))))))
+      (let ((debug-variable-p (debug-environment-var-p var)))
         (if (and let-p
                  (not debug-variable-p)
                  (not (lambda-var-indirect var))
@@ -93,14 +101,18 @@
                  ;; :DEBUG-ENVIRONMENT TNs might be spilled before they are initialized,
                  ;; putting unboxed values onto the stack.
                  #-c-stack-is-control-stack
-                 (when (member sb-vm:any-reg-sc-number (primitive-type-scs type))
+                 (when (and let-p
+                            (member sb-vm:any-reg-sc-number (primitive-type-scs type)))
                    (setf (tn-sc res) (sc-or-lose 'sb-vm::control-stack)))
                  ;; If it's a constant it may end up being never read,
                  ;; replaced by COERCE-FROM-CONSTANT.
                  ;; Yet it might get saved on the stack, but since it's
                  ;; never read no stack space is allocated for it in the
                  ;; callee frame.
-                 (unless (type-singleton-p (leaf-type var))
+                 (unless (and (type-singleton-p (leaf-type var))
+                              (notany (lambda (ref)
+                                        (combination-is (node-dest ref) '(%keep-live)))
+                                      (leaf-refs var)))
                    (environment-debug-live-tn res (lambda-environment fun)))))
 
               (setf (tn-leaf res) var)
@@ -184,7 +196,7 @@
               do (return-from use-standard-returns (values :unboxed specialized))
               when (and fun-info
                         (ir1-attributep (fun-info-attributes fun-info) unboxed-return)
-                        (not (lambda-inline-expanded fun)))
+                        (not (functional-inline-expanded fun)))
               return :unboxed)
         (find-if #'xep-p funs)
         (some (lambda (fun) (policy fun (>= insert-debug-catch 2))) funs)
@@ -219,15 +231,16 @@
     (let ((ptypes (mapcar #'primitive-type types)))
       (multiple-value-bind (use-standard specialized-xep-type) (use-standard-returns tails)
         (cond ((eq use-standard :unboxed)
-               (make-return-info :unboxed
-                                 count
-                                 ptypes
-                                 types
-                                 (let ((state (sb-vm::make-fixed-call-args-state)))
-                                   (loop for type in (if specialized-xep-type
-                                                         (mapcar #'primitive-type (values-type-required specialized-xep-type))
-                                                         ptypes)
-                                         collect (sb-vm::fixed-call-arg-location type state)))))
+               (let ((ptypes (if specialized-xep-type
+                                 (mapcar #'primitive-type (values-type-required specialized-xep-type))
+                                 ptypes)))
+                 (make-return-info :unboxed
+                                   count
+                                   ptypes
+                                   types
+                                   (let ((state (sb-vm::make-fixed-call-args-state)))
+                                     (loop for type in ptypes
+                                           collect (sb-vm::fixed-call-arg-location type state))))))
               ((or (eq count :unknown) use-standard)
                (make-return-info :unknown count ptypes types))
               (t
@@ -268,11 +281,10 @@
                (make-nlx-sp-tn env))
              (environment-live-tn
               (make-normal-tn
-               (primitive-type-or-lose
-                (ecase (cleanup-kind (nlx-info-cleanup nlx))
-                  (:catch
-                      'catch-block)
-                  ((:unwind-protect :block :tagbody)
-                   'unwind-block))))
+               (ecase (cleanup-kind (nlx-info-cleanup nlx))
+                 (:catch
+                  (primitive-type-or-lose 'catch-block))
+                 ((:unwind-protect :block :tagbody)
+                  (primitive-type-or-lose 'unwind-block))))
               env)))))
   (values))

@@ -85,6 +85,7 @@
 
 (sb-alien:define-alien-variable ("errno" test-alien-var) sb-alien:int)
 
+#+alien-callbacks
 (sb-alien:define-alien-callable alien-comparator sb-alien:int
   ((p1 (* t)) (p2 (* t)))
   (- (sb-alien:deref (sb-alien:cast p1 (* sb-alien:int)))
@@ -108,3 +109,8 @@
 
 (deftype 0-debug-type ()
   `(member ,*x*))
+
+(sb-alien:define-alien-type overloaded int)
+(sb-alien:define-alien-type nil (sb-alien:struct overloaded))
+(sb-alien:define-alien-type nil (sb-alien:union overloaded))
+(sb-alien:define-alien-type nil (sb-alien:enum overloaded (:val0 0)))

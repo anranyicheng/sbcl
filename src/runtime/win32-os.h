@@ -2,7 +2,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -26,19 +26,26 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef _SIGSET_T
+typedef int sigset_t;
+#endif
+
+#define SIG_BLOCK 1
+#define SIG_UNBLOCK 2
+#define SIG_SETMASK 3
+
+int sched_yield();
+
+typedef struct { int bogus; } siginfo_t;
+
+// wrap CriticalSection operators in a function returning 1 to satisfy assertions
+static inline int cs_mutex_lock(void* l) { EnterCriticalSection(l); return 1; }
+static inline int cs_mutex_unlock(void* l) { LeaveCriticalSection(l); return 1; }
+
 #include "target-arch-os.h"
 #include "target-arch.h"
 
-#include "pthreads_win32.h"
-
-#ifdef LISP_FEATURE_64_BIT
-/* LPVOID can't be legally used in pointer arithmetic.
- * (so all the arithmetic in 'validate.h' is technically illegal).
- * But I can't test 32-bit so let it stay as was */
 typedef char* os_vm_address_t;
-#else
-typedef LPVOID os_vm_address_t;
-#endif
 typedef uword_t os_vm_size_t;
 typedef intptr_t os_vm_offset_t;
 typedef int os_vm_prot_t;

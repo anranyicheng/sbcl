@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -131,8 +131,7 @@
     thread-current-catch-block-slot *current-catch-block*)
   (define-tls-accessors load-current-unwind-protect-block store-current-unwind-protect-block
     thread-current-unwind-protect-block-slot *current-unwind-protect-block*)
-  (define-tls-accessors load-stepping store-stepping
-    thread-stepping-slot sb-impl::*stepping*))
+  )
 
 (defun load-foreign-symbol-value (dest symbol temp)
   (aver (string/= symbol "foreign_function_call_active"))
@@ -151,7 +150,8 @@
     (inst* op src temp 0)))
 
 (defmacro load-type (target source &optional (offset 0))
-;  "Loads the type bits of a pointer into target independent of byte-ordering issues."
+  ;; Load the type bits of a pointer into target independent of
+  ;; byte-ordering issues.
   `(inst ld.bu ,target ,source ,offset))
 
 (defun three-way-comparison (x y condition flavor not-p target)
@@ -250,7 +250,6 @@ and
   `(progn
      (define-vop (,name)
        ,@(when translate `((:translate ,translate)))
-       (:policy :fast-safe)
        (:args (object :scs (descriptor-reg))
               (index :scs (any-reg)))
        (:arg-types ,type tagged-num)
@@ -266,7 +265,6 @@ and
 
      (define-vop (,(symbolicate name "-C"))
        ,@(when translate `((:translate ,translate)))
-       (:policy :fast-safe)
        (:args (object :scs (descriptor-reg)))
        (:info index)
        (:arg-types ,type
@@ -280,7 +278,6 @@ and
   `(progn
      (define-vop (,name)
        ,@(when translate `((:translate ,translate)))
-       (:policy :fast-safe)
        (:args (object :scs (descriptor-reg))
               (index :scs (any-reg))
               (value :scs ,scs))
@@ -296,7 +293,6 @@ and
      (define-vop (,(symbolicate name "-C"))
        ,@(when translate
            `((:translate ,translate)))
-       (:policy :fast-safe)
        (:args (object :scs (descriptor-reg))
               (value :scs ,scs))
        (:info index)
@@ -311,7 +307,6 @@ and
     `(progn
        (define-vop (,name)
          ,@(when translate `((:translate ,translate)))
-         (:policy :fast-safe)
          (:args (object :scs (descriptor-reg)) (index :scs (any-reg)))
          (:arg-types ,type positive-fixnum)
          (:temporary (:scs (non-descriptor-reg)) lip)
@@ -335,7 +330,6 @@ and
        (define-vop (,(symbolicate name "-C"))
          ,@(when translate
              `((:translate ,translate)))
-         (:policy :fast-safe)
          (:args (object :scs (descriptor-reg)))
          (:info index)
          (:arg-types ,type
@@ -355,7 +349,6 @@ and
     `(progn
        (define-vop (,name)
          ,@(when translate `((:translate ,translate)))
-         (:policy :fast-safe)
          (:args (object :scs (descriptor-reg))
                 (index :scs (any-reg))
                 (value :scs ,scs))
@@ -376,7 +369,6 @@ and
        (define-vop (,(symbolicate name "-C"))
          ,@(when translate
              `((:translate ,translate)))
-         (:policy :fast-safe)
          (:args (object :scs (descriptor-reg))
                 (value :scs ,scs))
          (:info index)
@@ -396,7 +388,6 @@ and
        (define-vop (,name)
          (:note ,note)
          ,@(when translate `((:translate ,translate)))
-         (:policy :fast-safe)
          (:args (object :scs (descriptor-reg))
                 (index :scs (any-reg)))
          (:arg-types ,type tagged-num)
@@ -415,7 +406,6 @@ and
        (define-vop (,(symbolicate name "-C"))
          (:note ,note)
          ,@(when translate `((:translate ,translate)))
-         (:policy :fast-safe)
          (:args (object :scs (descriptor-reg)))
          (:info index)
          (:arg-types ,type
@@ -434,7 +424,6 @@ and
        (define-vop (,name)
          (:note ,note)
          ,@(when translate `((:translate ,translate)))
-         (:policy :fast-safe)
          (:args (object :scs (descriptor-reg))
                 (index :scs (any-reg))
                 (value :scs ,scs ,@(when resultp '(:target result))))
@@ -455,7 +444,6 @@ and
        (define-vop (,(symbolicate name "-C"))
          (:note ,note)
          ,@(when translate `((:translate ,translate)))
-         (:policy :fast-safe)
          (:args (object :scs (descriptor-reg))
                 (value :scs ,scs ,@(when resultp '(:target result))))
          (:info index)
@@ -475,7 +463,6 @@ and
     `(define-vop (,name)
        (:note ,note)
        ,@(when translate `((:translate ,translate)))
-       (:policy :fast-safe)
        (:args (object :scs (descriptor-reg))
               (index :scs (any-reg)))
        (:arg-types ,type tagged-num)
@@ -509,7 +496,6 @@ and
     `(define-vop (,name)
        (:note ,note)
        ,@(when translate `((:translate ,translate)))
-       (:policy :fast-safe)
        (:args (object :scs (descriptor-reg))
               (index :scs (any-reg))
               (value :scs ,scs ,@(when resultp '(:target result))))
@@ -542,7 +528,6 @@ and
 (defmacro define-full-casser (name type offset lowtag scs eltype &optional translate)
   `(define-vop (,name)
      ,@(when translate `((:translate ,translate)))
-     (:policy :fast-safe)
      (:args (object :scs (descriptor-reg))
             (index :scs (any-reg) :target temp)
             (old-value :scs ,scs)
@@ -581,7 +566,6 @@ and
 (defmacro define-atomic-frobber (name op type offset lowtag scs eltype &optional translate)
   `(define-vop (,name)
      ,@(when translate `((:translate ,translate)))
-     (:policy :fast-safe)
      (:args (object :scs (descriptor-reg))
             (index :scs (any-reg)
                    ,@(when fixnum-as-word-index-needs-temp

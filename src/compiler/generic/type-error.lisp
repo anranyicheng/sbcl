@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -17,7 +17,6 @@
 ;;; sorts of problems.
 (define-vop (data-nil-vector-ref)
   (:translate data-nil-vector-ref)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg descriptor-reg) :load-if nil))
   (:ignore index)
@@ -39,7 +38,6 @@
 ;;; signals the right kind of error.
 (define-vop (data-vector-set/simple-array-nil)
   (:translate data-vector-set)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (unsigned-reg))
          (value :scs (descriptor-reg)))
@@ -51,10 +49,10 @@
     (error-call vop 'nil-array-accessed-error object)))
 
 (define-vop (type-check-error/c)
-  (:policy :fast-safe)
   (:translate sb-c::%type-check-error/c)
   (:args (object :scs (descriptor-reg any-reg unsigned-reg signed-reg
-                       character-reg constant)))
+                       character-reg constant
+                       #+(or arm64 x86-64) signed-128-reg)))
   (:arg-types * (:constant symbol) (:constant t))
   (:info errcode *location-context*)
   (:vop-var vop)
@@ -74,7 +72,6 @@
          (value :scs (any-reg descriptor-reg) :target r)
          (type :scs (descriptor-reg constant immediate)
                :to :save))
-  (:policy :fast-safe)
   (:results (r :scs (any-reg descriptor-reg)))
   (:result-types *)
   (:save-p :compute-only)
@@ -85,6 +82,16 @@
       cerror-trap
       (error-number-or-lose 'check-type-error)
       (list r var type))))
+
+#+(or arm64 x86-64 x86) ;; can continue after cerror-trap
+(define-vop ()
+  (:translate bogus-arg-to-values-list-error)
+  (:args (list :scs (any-reg descriptor-reg)))
+  (:arg-types *)
+  (:vop-var vop)
+  (:save-p :compute-only)
+  (:generator 3
+    (cerror-call vop 'bogus-arg-to-values-list-error list)))
 
 #+(or immobile-space permgen) ; i.e. can LAYOUT instance have immediate SC
 (defun type-err-type-tn-loadp (thing)
@@ -105,8 +112,7 @@
                     (name (or translate error)))
              `(define-vop (,name)
                 ,@(when translate
-                    `((:policy :fast-safe)
-                      (:translate ,translate)))
+                    `((:translate ,translate)))
                 (:args ,@(mapcar (lambda (arg)
                                    `(,arg :scs (descriptor-reg any-reg character-reg
                                                 unsigned-reg signed-reg constant
@@ -138,7 +144,6 @@
   (def "FILL-POINTER"            fill-pointer-error           nil array))
 
 (define-vop ()
-  (:policy :fast-safe)
   (:translate op-not-type2-error)
   (:args
    (a :scs
@@ -157,7 +162,6 @@
         (error-call vop 'sb-kernel::op-not-type2-error a b))))
 
 (define-vop ()
-  (:policy :fast-safe)
   (:translate op-not-type1-error)
   (:args
    (a :scs

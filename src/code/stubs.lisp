@@ -5,7 +5,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -44,45 +44,73 @@
   (def word-logical-orc1 x y)
   (def word-logical-orc2 x y))
 
-(macrolet ((def (name &optional (args '(x)))
+(macrolet ((def (name &optional (args '(x)) docstring)
              `(defun ,name ,args
+                ,@(when docstring
+                    `(,docstring))
                 (,@(if (listp name) `(funcall #',name) `(,name)) ,@args)))
            (def* (&rest defs)
              `(progn ,@(mapcar (lambda (x) `(def ,@x)) defs))))
   ;; SAP arithmetic and accessors
-  (def sap< (x y))
-  (def sap<= (x y))
-  (def sap= (x y))
-  (def sap>= (x y))
-  (def sap> (x y))
-  (def sap+ (sap offset))
-  (def sap- (x y))
-  (def sap-int)
-  (def int-sap)
-  (macrolet ((def-accessor (name)
+  (def sap< (sap-1 sap-2))
+  (def sap<= (sap-1 sap-2))
+  (def sap= (sap-1 sap-2))
+  (def sap>= (sap-1 sap-2))
+  (def sap> (sap-1 sap-2))
+  (def sap+ (sap offset)
+    "Create a new SYSTEM-AREA-POINTER OFFSET bytes (a signed machine word)
+     from SAP.")
+  (def sap- (sap-1 sap-2)
+    "Return the difference of SAP-1 and SAP-2 as a signed machine word.
+    It holds that `(SAP- (SAP+ SAP OFFSET) SAP)` is `OFFSET`.")
+  (def sap-int (sap)
+    "Return the address corresponding to SAP. Note that this conses if the
+    address does not fit into FIXNUM range.")
+  (def int-sap (x)
+    "Create a SYSTEM-AREA-POINTER for the virtual address X, an unsigned
+    machine word integer.")
+  (macrolet ((def-accessor (name &optional docstring)
                ;; the low-level %SET functions should not need stubs
                `(progn (def (setf ,name) (value sap offset))
-                       (def ,name (sap offset)))))
-    (def-accessor sap-ref-8)
-    (def-accessor sap-ref-16)
-    (def-accessor sap-ref-32)
-    (def-accessor sap-ref-64)
-    (def-accessor sap-ref-word)
+                       (def ,name (sap offset)
+                         ,docstring))))
+    (def-accessor sap-ref-8
+      "Access the (UNSIGNED-BYTE 8) value at the memory location OFFSET bytes
+      from SAP. SETFable.")
+    (def-accessor sap-ref-16
+      "Access the (UNSIGNED-BYTE 16) value at the memory location OFFSET bytes
+      from SAP. SETFable.")
+    (def-accessor sap-ref-32
+      "Access the (UNSIGNED-BYTE 32) value at the memory location OFFSET bytes
+      from SAP. SETFable.")
+    (def-accessor sap-ref-64
+      "Access the (UNSIGNED-BYTE 64) value at the memory location OFFSET bytes
+      from SAP. SETFable.")
+    (def-accessor sap-ref-word
+      "Access the (UNSIGNED-BYTE 64) or (UNSIGNED-BYTE 32) value on 64-bit
+       and 32-bit platforms respectively at the memory location OFFSET
+       bytes from SAP. SETFable.")
     (def-accessor signed-sap-ref-8)
     (def-accessor signed-sap-ref-16)
     (def-accessor signed-sap-ref-32)
     (def-accessor signed-sap-ref-64)
     (def-accessor signed-sap-ref-word)
-    (def-accessor sap-ref-sap)
-    (def-accessor sap-ref-lispobj)
-    (def-accessor sap-ref-single)
-    (def-accessor sap-ref-double))
+    (def-accessor sap-ref-sap
+      "Like SAP-REF-WORD, but convert the word to a SYSTEM-AREA-POINTER.")
+    (def-accessor sap-ref-lispobj
+      "Like SAP-REF-WORD, but interpret the word as a Lisp object descriptor.")
+    (def-accessor sap-ref-single
+      "Access the 32-bit value pointed at as a SINGLE-FLOAT.")
+    (def-accessor sap-ref-double
+      "Access the 64-bit value pointed at as a DOUBLE-FLOAT."))
   (def %byte-blt (src src-start dst dst-start count))
   (def get-header-data)
   (def set-header-data (x val))
   (def widetag-of)
   (def %other-pointer-widetag)
-  (def vector-sap)
+  (def vector-sap (vector)
+    "Return a SYSTEM-AREA-POINTER pointing to the first element in VECTOR.
+VECTOR must be specialized.")
   (def binding-stack-pointer-sap  ())
   #+cheneygc (def dynamic-space-free-pointer ())
   (def control-stack-pointer-sap ())
@@ -158,6 +186,12 @@
         (%make-simd-pack-256-double (a b c d))
         (%make-simd-pack-256-ub64 (a b c d))
         (%simd-pack-256-tag))
+  #+sb-simd-pack-512
+  (def* (%make-simd-pack-512 (tag p0 p1 p2 p3 p4 p5 p6 p7))
+        (%make-simd-pack-512-single (a b c d e f g h i j k l m n p q))
+        (%make-simd-pack-512-double (a b c d e f g h))
+        (%make-simd-pack-512-ub64 (a b c d e f g h))
+        (%simd-pack-512-tag))
   #+(or sb-thread x86-64) (def sb-vm::current-thread-offset-sap)
   (def current-sp ())
   (def current-fp ())
@@ -176,6 +210,39 @@
   (def %numerator)
   (def %denominator))
 
+#+sb-simd-pack-512
+(progn
+  (defun %make-simd-pack-512-mask (mask)
+    (declare (type (unsigned-byte 64) mask))
+    (let ((obj
+            (sb-c::%primitive
+             sb-vm::fixed-alloc
+             '%make-simd-pack-512-mask
+             sb-vm:simd-pack-512-mask-size
+             sb-vm:simd-pack-512-mask-widetag
+             sb-vm:other-pointer-lowtag
+             nil)))
+      (with-pinned-objects (obj)
+        (let ((sap (int-sap
+                    (logandc2 (get-lisp-obj-address obj)
+                              sb-vm:lowtag-mask))))
+          (setf (sap-ref-word
+                 sap
+                 (* sb-vm::simd-pack-512-mask-value-slot
+                    sb-vm:n-word-bytes))
+                mask)))
+      obj))
+
+  (defun %simd-pack-512-mask-value (mask)
+    (declare (type sb-ext:simd-pack-512-mask mask))
+    (with-pinned-objects (mask)
+      (sap-ref-word
+       (int-sap
+        (logandc2 (get-lisp-obj-address mask)
+                  sb-vm:lowtag-mask))
+       (* sb-vm::simd-pack-512-mask-value-slot
+          sb-vm:n-word-bytes)))))
+
 #+sb-simd-pack
 (macrolet ((def (name)
              `(defun ,name (pack)
@@ -193,6 +260,20 @@
   (def %simd-pack-256-1)
   (def %simd-pack-256-2)
   (def %simd-pack-256-3))
+
+#+sb-simd-pack-512
+(macrolet ((def (name)
+             `(defun ,name (pack)
+                (sb-vm::simd-pack-512-dispatch pack
+                  (,name pack)))))
+  (def %simd-pack-512-0)
+  (def %simd-pack-512-1)
+  (def %simd-pack-512-2)
+  (def %simd-pack-512-3)
+  (def %simd-pack-512-4)
+  (def %simd-pack-512-5)
+  (def %simd-pack-512-6)
+  (def %simd-pack-512-7))
 
 (defun spin-loop-hint ()
   "Hints the processor that the current thread is spin-looping."
@@ -222,3 +303,12 @@
    n
    (byte count (- sb-vm:n-word-bits count))
    (ash n (- count))))
+
+(dolist (f sb-c::allocator-functions)
+  (let ((info (sb-int:info :function :info f)))
+    (unless (or (and info
+                     (or (sb-c::fun-info-ltn-annotate info)
+                         (sb-c::fun-info-ir2-convert info)
+                         (sb-c::fun-info-templates info)))
+                (fboundp f)) ; some allocators are ordinary functions
+      (error "bug in ir1util- ~S lacks IR magic and not FBOUNDP" f))))

@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -22,11 +22,11 @@
 ;;;
 ;;; In:                 Stream, Eof-Errorp, Eof-Value
 ;;; Bin:                Stream, Eof-Errorp, Eof-Value
-;;; N-Bin:              Stream, Buffer, Size-Buffer, Start, Numbytes, Eof-Errorp
+;;; N-Bin:              Stream, Buffer, Start, Numbytes, Eof-Errorp
 ;;; Cout:               Stream, Character
 ;;; Bout:               Stream, Integer
 ;;; Sout:               Stream, String, Start, End
-;;; Misc:               Stream, Operation, &Optional Arg1, Arg2
+;;; Misc:               Stream, Operation, Arg1
 ;;;
 ;;; In order to save space, some of the less common stream operations
 ;;; are handled by just one function, the MISC method. This function
@@ -93,9 +93,6 @@
 (deftype ansi-stream-cin-buffer ()
   `(simple-array character (,+ansi-stream-in-buffer-length+)))
 
-(deftype ansi-stream-csize-buffer ()
-  `(simple-array (unsigned-byte 8) (,+ansi-stream-in-buffer-length+)))
-
 (eval-when (:compile-toplevel :load-toplevel :execute)
 (defun %stream-opcode (name)
   (ecase name
@@ -129,12 +126,16 @@
   ;;
   ;; (If a stream does not have an input buffer, then the IN-BUFFER
   ;; slot must must be NIL, and the IN-INDEX must be
-  ;; +ANSI-STREAM-IN-BUFFER-LENGTH+.  If a stream has a CIN-BUFFER, it
-  ;; must also have a CSIZE-BUFFER for the implementation of
-  ;; FILE-POSITION.)
+  ;; +ANSI-STREAM-IN-BUFFER-LENGTH+.
   (in-buffer nil :type (or ansi-stream-in-buffer null))
   (cin-buffer nil :type (or ansi-stream-cin-buffer null))
-  (csize-buffer nil :type (or ansi-stream-csize-buffer null))
+  ;; Various char-buffer positions needed to calculate the difference
+  ;; between bytes and characters
+  (char-buffer-byte-position-at 0 :type index)
+  (char-buffer-byte-position 0 :type index)
+  (char-buffer-byte-position-start 0 :type index)
+  (char-buffer-start 0 :type index)
+
   (in-index +ansi-stream-in-buffer-length+
             :type (integer 0 #.+ansi-stream-in-buffer-length+))
 
@@ -148,7 +149,7 @@
   ;; source buffer into characters of the destination buffer.
   (n-bin #'ill-bin :type                        ; n-byte input function
    (sfunction (stream (or (simple-unboxed-array (*)) system-area-pointer)
-                      (or ansi-stream-csize-buffer null) index index
+                      index index
                       ;; EOF-ERROR-P, not used by character streams
                       &optional t)
               index))
@@ -369,8 +370,8 @@
       ,@clauses)))
 
 (defmacro call-ansi-stream-misc (stream operation &optional (arg nil argp))
-  ;; Never stuff in a placeholder in the three operations that take an argument.
-  (aver (or argp (not (memq operation '(:set-file-position :file-string-length :unread)))))
+  ;; Never stuff in a placeholder in the operations that take an argument.
+  (aver (or argp (not (memq operation '(:set-file-position :file-string-length :unread :close)))))
   `(funcall (ansi-stream-misc ,stream) ,stream
             ;; If operation is a literal keyword, translate it, otherwise
             ;; it is a variable whose values is the opcode for passthru.

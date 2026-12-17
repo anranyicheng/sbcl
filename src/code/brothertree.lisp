@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -61,7 +61,6 @@
   (:translate fringe-binary-node-p)
   (:args (x :scs (sb-vm::descriptor-reg)))
   (:conditional :l)
-  (:policy :fast-safe)
   (:generator 1
     (sb-assem:inst cmp :byte (sb-x86-64-asm::ea (- 1 sb-vm:instance-pointer-lowtag) x)
                    (ash (+ 3 sb-vm:instance-data-start)

@@ -1,7 +1,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -150,15 +150,43 @@
 
 (defconstant-eqx +eq-ops+ '(eq eql =) #'equal)
 
+(declaim (inline equality-constraint-gaps))
+;;; Return the lower bounds of X - Y and Y - X for some relation OP
+;;; given AMOUNT.
+(defun equality-constraint-gaps (op not-p amount)
+  (when not-p
+    (unless (eql amount 0)
+      (return-from equality-constraint-gaps (values nil nil)))
+    (setf op (not-operator op)))
+  (case op
+    (< (values (max amount 1) nil))
+    (<= (values 0 nil))
+    (> (values nil (max amount 1)))
+    (>= (values nil 0))
+    (#.+eq-ops+ (values 0 0))
+    (t (values nil nil))))
+
 (defun inherit-equality-p (new from not-p &optional (min-amount 0) max-amount (from-amount 0))
   (unless min-amount
     (setf min-amount 0))
   (unless from-amount
     (setf from-amount 0))
   (case new
-    ((char= char-equal . #.+eq-ops+)
+    (eq
      (unless not-p
        (values from from-amount)))
+    ((char= eql)
+     (unless not-p
+       (values (if (eq from 'eq) new from) from-amount)))
+    (char-equal
+     (unless not-p
+       (case from
+         ((char-equal char= eq eql) (values 'char-equal from-amount)))))
+    (=
+     (unless not-p
+       (case from
+         ((= eq eql) (values '= from-amount))
+         ((< <= > >=) (values from from-amount)))))
     (<
      (if not-p
          (case from
@@ -353,57 +381,104 @@
                                           (constraint-not-p con)
                                           (equality-constraint-amount con)))))))
 
-;;; Ignore AMOUNT
-(defun join-equality-constraints (var block in pred-outs all-previous-outs-computed)
-  (let* ((constraints (make-hash-table :test #'equal))
-         (i -1))
-    (loop for out in pred-outs
-          do
-          (incf i)
-          (do-equality-constraints (in-con in-op not-p amount) var out
-            (let ((existing (gethash (list in-con in-op not-p) constraints)))
-              (cond ((= (if existing
-                            (car existing)
-                            -1)
-                        (1- i))
-                     (setf (gethash (list in-con in-op not-p) constraints)
-                           (list i
-                                 (if existing
-                                     (min amount (second existing))
-                                     amount)
-                                 (second existing))))
-                    ((and existing
-                          (= (car existing) i))
-                     ;; Maximize the current block value while
-                     ;; not exceeding the overall minimal amount.
-                     (let ((overall-min (third existing))
-                           (block-max (max amount (second existing))))
-                       (setf (gethash (list in-con in-op not-p) constraints)
-                             (list i
-                                   (if overall-min
-                                       (min block-max overall-min)
-                                       block-max)
-                                   overall-min))))))))
+(defun inherit-equality-constraints-excluding (vars from-var exclude constraints target)
+  (do-conset-constraints-intersection
+      (con (constraints (lambda-var-equality-constraints from-var)))
+    (let ((replace-x (if (eq from-var (constraint-var (constraint-x con)))
+                         t
+                         (aver (eq from-var (constraint-var (constraint-y con)))))))
+      (dolist (var vars)
+        (flet ((replace-var (var with)
+                 (if (vector-length-constraint-p var)
+                     (make-vector-length-constraint with)
+                     with)))
+          (multiple-value-bind (x y)
+              (if replace-x
+                  (values (replace-var (constraint-x con) var) (constraint-y con))
+                  (values (constraint-x con) (replace-var (constraint-y con) var)))
+            (unless (member-if (lambda (c)
+                                 (and (not (eq var c))
+                                      (or (eq c (constraint-var x))
+                                          (eq c (constraint-var y)))))
+                               exclude)
+              (conset-add-equality-constraint target (equality-constraint-operator con)
+                                              x y
+                                              (constraint-not-p con)
+                                              (equality-constraint-amount con)))))))))
 
-    (when (and all-previous-outs-computed
-               (block-in block))
-      ;; If the amount has changed from the previous computation then
-      ;; it's probably being changed in a loop, remove that constraint
-      (do-equality-constraints (in-con in-op not-p amount) var (block-in block)
-        (let ((new (gethash (list in-con in-op not-p) constraints)))
-          (when (and (eql (car new) i)
-                     (not (eql (second new) amount)))
-            (setf (second new)
-                  (if (> (second new) amount)
-                      ;; Stop growing
-                      amount
-                      ;; Decrease directly to zero
-                      0))))))
-    (dohash ((key value) constraints)
-      (when (= (car value) i)
-        (destructuring-bind (y op not-p) key
-          (conset-add-equality-constraint in op var y not-p (second value)))))))
-
+;;; A relation (OP VAR Y NOT-P) being joined by
+;;; JOIN-EQUALITY-CONSTRAINTS. INDEX is the last predecessor it was
+;;; found in, AMOUNT the joined amount so far, and PREVIOUS-AMOUNT the
+;;; joined amount before that predecessor.
+(defstruct (joined-equality
+            (:constructor make-joined-equality (y op not-p amount))
+            (:copier nil)
+            (:predicate nil))
+  (y nil :read-only t)
+  (op nil :read-only t)
+  (not-p nil :read-only t)
+  (index 0 :type index)
+  (amount 0 :type integer)
+  (previous-amount nil :type (or null integer)))
+
+;;; Join the equality constraints on VAR in PRED-OUTS into IN. A
+;;; relation holds after the join if it holds in every predecessor,
+;;; with the smallest of the largest amounts found in each.
+(defun join-equality-constraints (var block in pred-outs all-previous-outs-computed)
+  (let ((joined '())
+        (last-index (1- (length pred-outs))))
+    (flet ((find-joined (y op not-p)
+             (dolist (j joined)
+               (when (and (eq (joined-equality-y j) y)
+                          (eq (joined-equality-op j) op)
+                          (eq (joined-equality-not-p j) not-p))
+                 (return j)))))
+      (loop for out in pred-outs
+            for i from 0
+            do (do-equality-constraints (y op not-p amount) var out
+                 (let ((j (find-joined y op not-p)))
+                   (cond ((null j)
+                          (when (= i 0)
+                            (push (make-joined-equality y op not-p amount) joined)))
+                         ((= (joined-equality-index j) (1- i))
+                          ;; First found in this predecessor.
+                          (let ((previous (joined-equality-amount j)))
+                            (setf (joined-equality-index j) i
+                                  (joined-equality-previous-amount j) previous
+                                  (joined-equality-amount j) (min amount previous))))
+                         ((= (joined-equality-index j) i)
+                          ;; Maximize the current block value while
+                          ;; not exceeding the overall minimal amount.
+                          (let ((previous (joined-equality-previous-amount j))
+                                (block-max (max amount (joined-equality-amount j))))
+                            (setf (joined-equality-amount j)
+                                  (if previous
+                                      (min block-max previous)
+                                      block-max))))))))
+      (when (and all-previous-outs-computed
+                 (block-in block)
+                 (not (eq (block-in block) :pending-call)))
+        ;; If the amount has changed from the previous computation then
+        ;; it's probably being changed in a loop, remove that constraint
+        (do-equality-constraints (y op not-p amount) var (block-in block)
+          (let ((j (find-joined y op not-p)))
+            (when (and j
+                       (= (joined-equality-index j) last-index)
+                       (/= (joined-equality-amount j) amount))
+              (setf (joined-equality-amount j)
+                    (if (> (joined-equality-amount j) amount)
+                        ;; Stop growing
+                        amount
+                        ;; Decrease directly to zero
+                        0))))))
+      ;; In the order they were found in the first predecessor.
+      (dolist (j (nreverse joined))
+        (when (= (joined-equality-index j) last-index)
+          (conset-add-equality-constraint in (joined-equality-op j) var
+                                          (joined-equality-y j)
+                                          (joined-equality-not-p j)
+                                          (joined-equality-amount j)))))))
+
 (defun try-equality-constraint (call gen)
   (let ((constraint (fun-info-equality-constraint (basic-combination-fun-info call)))
         (lvar (node-lvar call)))
@@ -544,102 +619,52 @@
                                      (return t))))))
     :give-up))
 
-(defoptimizer (> equality-constraint) ((x y) node gen)
-  (block nil
-    (map-equality-constraints x y gen
-                              (lambda (op not-p)
-                                (case op
-                                  (>
-                                   (return (not not-p)))
-                                  (>=
-                                   (when not-p
-                                     (return nil)))
-                                  (<=
-                                   (return not-p))
-                                  ((< . #.+eq-ops+)
-                                   (unless not-p
-                                     (return nil))))))
-    :give-up))
+;;; Query CONSTRAINTS for lower bounds on X - Y and Y - X.
+(defun lvar-gaps (x y constraints)
+  (let ((below nil)
+        (above nil))
+    (map-equality-constraints
+     x y constraints
+     (lambda (op not-p)
+       (multiple-value-bind (op-below op-above)
+           (equality-constraint-gaps op not-p 0)
+         (when (and op-below
+                    (not (and below (>= below op-below))))
+           (setf below op-below))
+         (when (and op-above
+                    (not (and above (>= above op-above))))
+           (setf above op-above)))))
+    (values below above)))
 
-(defoptimizer (< equality-constraint) ((x y) node gen)
-  (block nil
-    (map-equality-constraints x y gen
-                              (lambda (op not-p)
-                                (case op
-                                  (<
-                                   (return (not not-p)))
-                                  (<=
-                                   (when not-p
-                                     (return nil)))
-                                  (>=
-                                   (return not-p))
-                                  ((> . #.+eq-ops+)
-                                   (unless not-p
-                                     (return nil))))))
-    :give-up))
-
-(defoptimizer (>= equality-constraint) ((x y)  node gen)
-  (block nil
-    (map-equality-constraints x y gen
-                              (lambda (op not-p)
-                                (case op
-                                  (>=
-                                   (return (not not-p)))
-                                  (<
-                                   (return not-p))
-                                  (<=
-                                   (when not-p
-                                    (return t)))
-                                  (>
-                                   (unless not-p
-                                     (return t)))
-                                  (#.+eq-ops+
-                                   (unless not-p
-                                     (return t))))))
-    :give-up))
-
-(defoptimizer (<= equality-constraint) ((x y) node gen)
-  (block nil
-    (map-equality-constraints x y gen
-                              (lambda (op not-p)
-                                (case op
-                                  (<=
-                                   (return (not not-p)))
-                                  (>
-                                   (return not-p))
-                                  (>=
-                                   (when not-p
-                                     (return t)))
-                                  (<
-                                   (unless not-p
-                                     (return t)))
-                                  (#.+eq-ops+
-                                   (unless not-p
-                                     (return t))))))
-    :give-up))
+(macrolet ((def (name true-above true-below)
+             ;; True if X is above Y by at least TRUE-ABOVE, or Y
+             ;; above X by at least TRUE-BELOW, and false if it's
+             ;; the other way around by more than that.
+             `(defoptimizer (,name equality-constraint) ((x y) node gen)
+                (multiple-value-bind (below above) (lvar-gaps x y gen)
+                  (cond ((if ,true-above
+                             (and above (>= above ,true-above))
+                             (and below (>= below ,true-below)))
+                         t)
+                        ((if ,true-above
+                             (and below (> below (- ,true-above)))
+                             (and above (> above (- ,true-below))))
+                         nil)
+                        (t
+                         :give-up))))))
+  (def > 1 nil)
+  (def >= 0 nil)
+  (def < nil 1)
+  (def <= nil 0))
 
 (defoptimizer (- equality-constraint) ((x y) node gen)
   (when (and (csubtypep (lvar-type x) (specifier-type 'integer))
              (csubtypep (lvar-type y) (specifier-type 'integer)))
-    (block nil
-      (macrolet ((derive (type)
-                   `(progn
-                      (derive-node-type node (specifier-type ',type))
-                      (return))))
-        (map-equality-constraints
-         x y gen
-         (lambda (op not-p)
-           (if not-p
-               (case op
-                 (< (derive (integer 0)))       ; >=
-                 (> (derive (integer * 0)))     ; <=
-                 (<= (derive (integer (0))))    ; >
-                 (>= (derive (integer * (0))))) ; <
-               (case op
-                 (>= (derive (integer 0)))
-                 (<= (derive (integer * 0)))
-                 (> (derive (integer (0))))
-                 (< (derive (integer * (0)))))))))))
+    (multiple-value-bind (below above) (lvar-gaps x y gen)
+      (when (or below above)
+        (derive-node-type node (make-numeric-type 'integer
+                                                  above
+                                                  (and below (- below)))))))
   :give-up)
 
 (defoptimizer (%check-bound constraint-propagate) ((array dimension index) node gen)
@@ -655,14 +680,9 @@
   (let ((array-var (ok-lvar-lambda-var array gen)))
     (when (and array-var
                (csubtypep (lvar-type array) (specifier-type 'simple-array))
-               (block nil
-                 (map-equality-constraints (make-vector-length-constraint array-var) index gen
-                                           (lambda (op not-p)
-                                             (when (or (and (eq op '>)
-                                                            (not not-p))
-                                                       (and (eq op '<=)
-                                                            not-p))
-                                               (return t))))))
+               (let ((above (nth-value 1 (lvar-gaps (make-vector-length-constraint array-var)
+                                                    index gen))))
+                 (and above (>= above 1))))
       (reoptimize-node node)
       (setf (combination-info node) 'array-in-bounds-p)))
   :give-up)
@@ -719,7 +739,8 @@
 (defoptimizer (vector-length equality-constraint) ((vector) node gen)
   (let ((type (vector-constraint-length vector gen)))
     (when type
-      (derive-node-type node type)))
+      (when (eq (derive-node-type node type) *empty-type*)
+        (pushnew node *blocks-to-terminate*))))
   :give-up)
 
 (deftransform %in-bounds-constraint ((vector length) * * :node node)
@@ -766,7 +787,9 @@
                                                            (equality-constraint-not-p con)))))))
                        (let ((constraints1 (block-out (node-block ref1)))
                              (constraints2 (block-out (node-block ref2))))
-                         (when (and constraints1 constraints2)
+                         (when (and constraints1 constraints2
+                                    (not (eq constraints1 :pending-call))
+                                    (not (eq constraints2 :pending-call)))
                            (block nil
                              (do-conset-constraints-intersection (con (constraints1
                                                                        (lambda-var-equality-constraints var1)))
@@ -799,13 +822,10 @@
       (when vector-length
         (add-equality-constraint 'eq var vector-length constraints target nil)))))
 
-(defun add-mv-let-result-constraints (call fun constraints &optional (target constraints))
-  (let ((vars (lambda-vars fun))
-        (lvars (basic-combination-args call)))
-    (when (= (length lvars) 1)
-      (loop for (nth-value operator second min-amount max-amount) in (nth-value 1 (lvar-result-constraints (car lvars) constraints))
-            do
-            (add-equality-constraint operator (elt vars nth-value) second constraints target nil min-amount max-amount)))))
+(defun add-mv-let-result-constraints (vars lvars constraints &optional (target constraints))
+  (when (= (length lvars) 1)
+    (loop for (nth-value operator second min-amount max-amount) in (nth-value 1 (lvar-result-constraints (car lvars) constraints))
+          do (add-equality-constraint operator (elt vars nth-value) second constraints target nil min-amount max-amount))))
 
 ;;; Need a separate function because a set clears the constraints of the var
 (defun add-set-constraints (var lvar constraints)
@@ -1055,7 +1075,10 @@
       (list (list '<= (make-vector-length-constraint var))))))
 
 (defoptimizer (floor constraint-propagate-result) ((x y) node)
-  (when (csubtypep (lvar-type y) (specifier-type '(real 0)))
+  (when (and (node-subtypep node rational
+                            :asserted t
+                            :nth-value 1)
+             (lvar-subtypep y (real 0)))
     (values nil
             (list (list 1 '< y)))))
 
@@ -1187,31 +1210,36 @@
       (lvar-type (invert-operator op) y-var x))
     constraints))
 
-(defoptimizers constraint-propagate-if (equal char=) ((x y) node gen)
-  (let ((x-type (equal-type (lvar-type x)))
-        (y-type (equal-type (lvar-type y))))
+(defun equal/p-constraints (type-fun x y gen)
+  (declare (function type-fun))
+  (let ((x-type (funcall type-fun (lvar-type x)))
+        (y-type (funcall type-fun (lvar-type y))))
     (let ((intersection (type-intersection x-type y-type)))
       (unless (or (eq intersection *empty-type*)
                   (eq intersection *universal-type*))
-        (let ((constraints))
+        (let (constraints)
           (push (list 'typep x intersection) constraints)
           (push (list 'typep y intersection) constraints)
           (setf constraints (nconc constraints
                                    (equal-length-constraints x y gen)))
-          (values nil nil constraints))))))
+          constraints)))))
 
-(defoptimizers constraint-propagate-if (equalp bit-vector-= sb-impl::array-equalp) ((x y) node gen)
-  (let ((x-type (equalp-type (lvar-type x)))
-        (y-type (equalp-type (lvar-type y))))
-    (let ((intersection (type-intersection x-type y-type)))
-      (unless (or (eq intersection *empty-type*)
-                  (eq intersection *universal-type*))
-        (let ((constraints))
-          (push (list 'typep x intersection) constraints)
-          (push (list 'typep y intersection) constraints)
-          (setf constraints (nconc constraints
-                                   (equal-length-constraints x y gen)))
-          (values nil nil constraints))))))
+(defoptimizers constraint-propagate-if (equal char=) ((x y) node gen)
+  (values nil nil (equal/p-constraints #'equal-type x y gen)))
+
+(defoptimizers constraint-propagate-if (bit-vector-= sb-impl::array-equalp) ((x y) node gen)
+  (values nil nil (equal/p-constraints #'equalp-type x y gen)))
+
+(defoptimizers constraint-propagate-if (equalp) ((x y) node gen)
+  (let ((then (equal/p-constraints #'equalp-type x y gen))
+        else)
+    (flet ((try (x-type y)
+             (when (csubtypep x-type (specifier-type 'number))
+               (push (list '= y x-type) then)
+               (push (list '= y x-type t) else))))
+      (try (lvar-type x) y)
+      (try (lvar-type y) x))
+    (values nil nil then else)))
 
 (defun character-set-range (lvar)
   (if (constant-lvar-p lvar)
@@ -1364,3 +1392,32 @@
         (list (list 'typep var
                     (specifier-type '(and array (not vector)))
                     nil))))))
+
+;;; (setf (aref x i) 'y) => x can only be a T vector
+(defoptimizers constraint-propagate
+    (hairy-data-vector-set hairy-data-vector-set/check-bounds)
+    ((vector index value) node gen)
+  (let ((var (ok-lvar-lambda-var vector gen)))
+    (when var
+      (unless (lvar-intersectp value (or number character))
+        (list (list 'typep var (specifier-type '(array t)) nil))))))
+
+(defoptimizer (vector-fill constraint-propagate) ((vector item start end) node gen)
+  (let ((item-var (ok-lvar-lambda-var item gen))
+        (vector-var (ok-lvar-lambda-var vector gen))
+        constraints)
+    (when item-var
+      (let ((et (type-array-element-type (lvar-type vector))))
+        (unless (or (eq et *universal-type*)
+                    (eq et *wild-type*))
+          (push (list 'typep item-var et nil) constraints))))
+    (when vector-var
+      (unless (lvar-intersectp item (or number character))
+        (push (list 'typep vector-var (specifier-type '(vector t)) nil) constraints)))
+    constraints))
+
+(defoptimizer (fill constraint-propagate) ((sequence item &key &allow-other-keys) node gen)
+  (let ((sequence-var (ok-lvar-lambda-var sequence gen)))
+    (when sequence-var
+      (unless (lvar-intersectp item (or number character))
+        (list (list 'typep sequence-var (specifier-type '(or list (vector t))) nil))))))

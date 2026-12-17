@@ -38,8 +38,7 @@
 ;;; The type declarations should apply, hence under Python's
 ;;; declarations-are-assertions rule, the code should signal a type
 ;;; error. (Except when running interpreted code)
-#+#.(cl:if (cl:eq sb-ext:*evaluator-mode* :compile) '(and) '(or))
-(with-test (:name :loop-type-decl)
+(with-test (:name :loop-type-decl :skipped-on :interpreter)
   (declare (muffle-conditions style-warning))
   (assert (typep (nth-value 1
                             (ignore-errors
@@ -193,7 +192,7 @@
   (setf (gethash 7 ht) 15)
   (assert (= (loop for v fixnum being each hash-key in ht sum v) 8))
   (assert (= (loop for v fixnum being each hash-value in ht sum v) 18))
-  #+#.(cl:if (cl:eq sb-ext:*evaluator-mode* :compile) '(and) '(or))
+  #-interpreter
   (assert-error (loop for v float being each hash-value in ht sum v)
                 type-error))
 
@@ -414,10 +413,11 @@
    (compile nil `(lambda ()
                    (loop with a of-type (and fixnum string) return a)))
    warning)
+  ;; Also that the sum starts out as NIL, which + doesn't accept.
   (assert-signal
    (compile nil `(lambda ()
                    (loop for i to 10 sum i of-type (and fixnum string))))
-   warning))
+   warning 2))
 
 (with-test (:name :loop-repeat-const)
   ;; without explicit constant-folding in LOOP-DO-REPEAT, the type of this loop's
@@ -490,3 +490,20 @@
    (('(1 2)) '(2) :test #'equal)
    (('(1 2 3)) '(3 1) :test #'equal)
    (('(1 2 3 4)) '(4 2) :test #'equal)))
+
+(with-test (:name :loop-flushed-copy-list-to)
+ (checked-compile-and-assert
+     (:optimize :default)
+     `(lambda (l)
+       (loop for i in l
+             if (eql i 3)
+             append (opaque-identity (list i i)) and do (loop-finish)
+             else append (list i)))
+   (('(2 3 4)) '(2 3 3) :test #'equal)))
+
+(with-test (:name :copy-list-to-dotted)
+ (checked-compile-and-assert
+     (:optimize :default)
+     `(lambda (l)
+        (loop for x in l append x))
+   (('((1) 2)) '(1 . 2) :test #'equal)))

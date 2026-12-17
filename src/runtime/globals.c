@@ -6,7 +6,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -20,7 +20,7 @@
 #include "genesis/sbcl.h"
 #include "runtime.h"
 #include "globals.h"
-#include "validate.h"
+#include "thread.h"
 
 #ifndef LISP_FEATURE_SB_THREAD
 // Access to this variable from Lisp is more confusing than it should be for the 64-bit
@@ -64,6 +64,7 @@ lispobj ALIEN_LINKAGE_SPACE_START;
 #ifdef LISP_FEATURE_IMMOBILE_SPACE
 lispobj *fixedobj_free_pointer;
 #endif
+os_vm_address_t undefined_alien_address;
 os_vm_address_t anon_dynamic_space_start;
 // The end of immobile text mapped from disk, equivalently the starting address
 // of new objects handed out by the code allocator.
@@ -98,6 +99,17 @@ void globals_init(void)
 
 uword_t permgen_bounds[2];
 lispobj *permgen_space_free_pointer;
+
+#ifdef LISP_FEATURE_CHENEYGC
+uword_t DYNAMIC_0_SPACE_START, DYNAMIC_1_SPACE_START;
+#else
+uword_t DYNAMIC_SPACE_START;
+#endif
+uword_t READ_ONLY_SPACE_START, READ_ONLY_SPACE_END;
+#ifdef LISP_FEATURE_RELOCATABLE_STATIC_SPACE
+uword_t STATIC_SPACE_START;
+#endif
+uword_t asm_routines_start, asm_routines_end;
 
 uword_t FIXEDOBJ_SPACE_START, TEXT_SPACE_START;
 lispobj *text_space_highwatermark;

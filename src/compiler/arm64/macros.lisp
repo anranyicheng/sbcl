@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -13,24 +13,27 @@
 
 ;;; Instruction-like macros.
 
-(defmacro move (dst src)
+(defmacro move (dst src &optional vector-size)
   "Move SRC into DST unless they are location=."
   (once-only ((n-dst dst)
               (n-src src))
     `(unless (location= ,n-dst ,n-src)
-       (inst mov ,n-dst ,n-src))))
+       (inst mov ,n-dst ,n-src ,@(when vector-size
+                                   `(,vector-size))))))
+
+(defmacro move-128 (dst src)
+  (once-only ((n-dst dst)
+              (n-src src))
+    `(unless (location= ,n-dst ,n-src)
+       (with-128-parts (lo-dst hi-dst ,n-dst lo-src hi-src ,n-src)
+         (inst mov lo-dst lo-src)
+         (inst mov hi-dst hi-src)))))
 
 (defmacro move-float (dst src)
   (once-only ((n-dst dst)
               (n-src src))
     `(unless (location= ,n-dst ,n-src)
        (inst fmov ,n-dst ,n-src))))
-
-(defmacro move-complex-double (dst src)
-  (once-only ((n-dst dst)
-              (n-src src))
-    `(unless (location= ,n-dst ,n-src)
-       (inst s-mov ,n-dst ,n-src))))
 
 (defun logical-mask (x)
   (cond ((encode-logical-immediate x)
@@ -81,7 +84,7 @@
                                           (- other-pointer-lowtag))))))
 
 (defmacro load-type (target source &optional (offset 0))
-  "Loads the type bits of a pointer into target independent of
+  "Load the type bits of a pointer into target independent of
   byte-ordering issues."
   (once-only ((n-target target)
               (n-source source)
@@ -122,6 +125,26 @@
 
 (defun store-stack-offset (reg stack stack-tn)
   (let ((offset (tn-byte-offset stack-tn)))
+    #+debug-stack-stores
+    (when (and (location= stack cfp-tn)
+               (logbitp (tn-offset reg) #.(sb-c::sc-locations (sc-or-lose 'non-descriptor-reg)))
+               (policy (sb-c::vop-node sb-assem::*current-vop*)
+                   (= sb-c::debug-stack-stores 3)))
+      (assemble nil
+        (inst tbz reg 0 ok)
+        (inst cmp (32-bit-reg reg) single-float-widetag)
+        (inst b :eq ok)
+        (inst str tmp-tn (@ nsp-tn -16 :pre-index))
+        (inst and tmp-tn reg widetag-mask)
+        (inst cmp tmp-tn character-widetag)
+        (inst b :eq ok2)
+        (inst cmp tmp-tn unbound-marker-widetag)
+        (inst b :ne (generate-error-code nil 'sb-kernel::bad-stack-store-error
+                                         (make-random-tn (sc-or-lose 'unsigned-reg)
+                                                         (tn-offset reg))))
+        ok2
+        (inst ldr tmp-tn (@ nsp-tn 16 :post-index))
+        ok))
     (inst str reg (@ stack (load-store-offset offset)))))
 
 (defmacro store-stack-tn (stack reg)
@@ -252,17 +275,17 @@
        (when ,type-code
          (load-immediate-word ,flag-tn (compute-object-header ,size ,type-code))
          ,@(and store-type-code
-                `((storew ,flag-tn ,result-tn 0 ,lowtag))))
+                `((storew ,flag-tn tmp-tn))))
        ,@body)))
 
 ;;;; Error Code
-;;;; BRK accepts a 16-bit immediate
+;;;; BRK (and UDF under :UDF-BREAKPOINTS) accepts a 16-bit immediate
 ;;;; Encode the error kind in the first byte.
 ;;;; If KIND is ERROR-TRAP, then add CODE to that first byte.
-;;;; Otherwise CODE goes into the byte following BRK.
+;;;; Otherwise CODE goes into the byte following the trap instruction.
 ;;;; The arguments are normally encoded by ENCODE-INTERNAL-ERROR-ARGS,
 ;;;; except for the first argument if it's a descriptor-reg or
-;;;; any-reg, then it goes into the second byte of the BRK instruction
+;;;; any-reg, then it goes into the second byte of the trap instruction
 ;;;; immediate.
 ;;;; Otherwise that second byte is 31 (the ZR register).
 (defun emit-error-break (vop kind code values)
@@ -271,25 +294,25 @@
       (note-this-location vop :internal-error))
     (cond ((= kind invalid-arg-count-trap)
            ;; NARGS is implicitly assumed for invalid-arg-count
-           (inst brk kind)
+           (inst #-udf-breakpoints brk #+udf-breakpoints udf kind)
            (return-from emit-error-break))
           (t
            (let ((first-value (car values)))
-             (inst brk (dpb (cond ((and (tn-p first-value)
-                                        (sc-is first-value descriptor-reg any-reg unsigned-reg signed-reg))
-                                   (pop values)
-                                   (dpb (sc-case first-value
-                                          (unsigned-reg 1)
-                                          (signed-reg 2)
-                                          (t 0))
-                                        (byte 2 5)
-                                        (tn-offset first-value)))
-                                  (t
-                                   zr-offset))
-                            (byte 8 8)
-                            (if (= kind error-trap)
-                                (+ kind code)
-                                kind)))
+             (inst #-udf-breakpoints brk #+udf-breakpoints udf
+                   (dpb (cond ((and (tn-p first-value)
+                                    (sc-is first-value descriptor-reg any-reg
+                                           unsigned-reg signed-reg))
+                               (pop values)
+                               (dpb (sc-case first-value
+                                      (unsigned-reg 1)
+                                      (signed-reg 2)
+                                      (t 0))
+                                    (byte 2 5)
+                                    (tn-offset first-value)))
+                              (t
+                               zr-offset))
+                        (byte 8 8)
+                        (if (= kind error-trap) (+ kind code) kind)))
              (unless (= kind error-trap)
                (inst byte code)))))
     (encode-internal-error-args values)
@@ -356,7 +379,7 @@
                     (+ (* n-word-bytes thread-pseudo-atomic-bits-slot) 4))))
          (let ((not-interrputed (gen-label)))
            (inst cbz ,flag-tn not-interrputed)
-           (inst brk pending-interrupt-trap)
+           (inst #-udf-breakpoints brk #+udf-breakpoints udf pending-interrupt-trap)
            (emit-label not-interrputed))))))
 
 ;;;; memory accessor vop generators
@@ -366,7 +389,6 @@
   `(define-vop (,name)
      ,@(when translate
          `((:translate ,translate)))
-     (:policy :fast-safe)
      (:args (object :scs (descriptor-reg))
             (index :scs (any-reg unsigned-reg signed-reg immediate)))
      (:arg-types ,type tagged-num)
@@ -391,7 +413,6 @@
     ((data-vector-set/simple-vector %weakvec-set)
      `(define-vop (,name)
         (:translate ,translate)
-        (:policy :fast-safe)
         (:args (object :scs (descriptor-reg))
                (index :scs (any-reg unsigned-reg signed-reg immediate))
                (value :scs (,@scs zero)))
@@ -426,12 +447,13 @@
     (t
      `(define-vop (,name)
         (:translate ,translate)
-        (:policy :fast-safe)
         (:args (object :scs (descriptor-reg))
                (index :scs (any-reg unsigned-reg signed-reg immediate))
                (value :scs (,@scs ,(case el-type
                                      (double-float
-                                      '(double-immediate (eql (tn-value tn) 0d0)))
+                                      '(fp-immediate (eql (tn-value tn) 0d0)))
+                                     (complex-single-float
+                                      '(fp-immediate (eql (tn-value tn) #c(0f0 0f0))))
                                      (t
                                       'zero)))))
         (:arg-types ,type tagged-num ,el-type)
@@ -443,8 +465,8 @@
               '((when barrier
                   (emit-gengc-barrier object nil tmp-tn t))))
           ,@(case el-type
-              (double-float
-               '((when (sc-is value double-immediate)
+              ((double-float complex-single-float)
+               '((when (sc-is value fp-immediate)
                    (setf value zr-tn)))))
           (sc-case index
             (immediate
@@ -461,7 +483,6 @@
   `(define-vop (,name)
      ,@(when translate
          `((:translate ,translate)))
-     (:policy :fast-safe)
      (:args (object :scs (descriptor-reg))
             (index :scs (any-reg unsigned-reg signed-reg immediate)))
      (:arg-types ,type tagged-num)
@@ -470,15 +491,15 @@
      (:generator 5
        ,@(multiple-value-bind (op shift)
              (ecase size
-               (:byte
+               (8
                 (values (if signed 'ldrsb 'ldrb) 0))
-               (:short
+               (16
                 (values (if signed 'ldrsh 'ldrh) 1))
-               (:word
+               (32
                 (values (if signed 'ldrsw 'ldr) 2))
                (:single-float
                 (values 'ldr 2)))
-           (let ((value (if (and (eq size :word)
+           (let ((value (if (and (eq size 32)
                                  (not signed))
                             '(32-bit-reg value)
                             'value)))
@@ -487,7 +508,11 @@
                   (inst ,op ,value (@ object (load-store-offset
                                               (+
                                                (ash (tn-value index) ,shift)
-                                               (- (* ,offset n-word-bytes) ,lowtag))))))
+                                               (- (* ,offset n-word-bytes) ,lowtag))
+                                              tmp-tn
+                                              ,(if (eq size :single-float)
+                                                   32
+                                                   size)))))
                  (t
                   (let ((shift ,shift))
                     (when (sc-is index any-reg)
@@ -502,7 +527,7 @@
                                  &optional translate)
   (multiple-value-bind (immediate-sc immediate-value)
       (case el-type
-        (single-float (values 'single-immediate 0f0))
+        (single-float (values 'fp-immediate 0f0))
         (t (values 'immediate 0)))
     (let ((value `((value :scs (,@scs (,immediate-sc
                                        (eql (tn-value tn) ,immediate-value))))))
@@ -510,7 +535,6 @@
       `(define-vop (,name)
          ,@(when translate
              `((:translate ,translate)))
-         (:policy :fast-safe)
          (:args ,@(when setf-p
                     value)
                 (object :scs (descriptor-reg))
@@ -528,13 +552,13 @@
              (setf value wzr-tn))
            ,@(multiple-value-bind (op shift)
                  (ecase size
-                   (:byte
+                   (8
                     (values 'strb 0))
-                   (:short
+                   (16
                     (values 'strh 1))
-                   ((:word :single-float)
+                   ((32 :single-float)
                     (values 'str 2)))
-               (let ((value (if (eq size :word)
+               (let ((value (if (eq size 32)
                                 '(32-bit-reg value)
                                 'value)))
                  `((sc-case index
@@ -542,7 +566,11 @@
                       (inst ,op ,value (@ object (load-store-offset
                                                   (+
                                                    (ash (tn-value index) ,shift)
-                                                   (- (* ,offset n-word-bytes) ,lowtag))))))
+                                                   (- (* ,offset n-word-bytes) ,lowtag))
+                                                  tmp-tn
+                                                  ,(if (eq size :single-float)
+                                                       32
+                                                       size)))))
                      (t
                       (let ((shift ,shift))
                         (when (sc-is index any-reg)
@@ -554,7 +582,10 @@
                               ,value (@ tmp-tn (- (* ,offset n-word-bytes) ,lowtag))))))))))))))
 
 (defun load-inline-constant (dst &rest constant-descriptor)
-  (inst load-from-label dst (cdr (apply #'register-inline-constant constant-descriptor))))
+  (let ((label (cdr (apply #'register-inline-constant constant-descriptor))))
+   (if (vectorp (car constant-descriptor))
+       (inst adr dst label)
+       (inst load-from-label dst label))))
 
 ;;;
 
@@ -581,6 +612,11 @@
   `(inst str ,reg (@ thread-tn ,(info :variable :wired-tls symbol)))
   #-sb-thread
   `(store-symbol-value ,reg ,symbol))
+
+#+tls-based-mv-return
+(defmacro thread-mv-count ()
+  ;; This is byte index 1 of thread_state_word
+  '(@ thread-tn (1+ (ash thread-state-word-slot word-shift))))
 
 ;;; Load constants, stack-values, reusing when possible
 (defmacro maybe-load (tn &optional (temp 'temp))
@@ -609,3 +645,14 @@
         (setf prev-constant nil)
         (load-stack-tn ,temp ,tn)
         ,temp))))
+
+(defun bic-mask (x)
+  (ldb (byte 64 0) (lognot x)))
+
+(defun stp-stack (a b stack &optional (fp cfp-tn) (tmp tmp-tn))
+  (let ((offset (tn-byte-offset stack)))
+    (cond ((ldp-stp-offset-p offset)
+           (inst stp a b (@ fp offset)))
+          (t
+           (inst str a (@ fp (load-store-offset offset tmp)))
+           (inst str b (@ fp (load-store-offset (+ offset 8) tmp)))))))

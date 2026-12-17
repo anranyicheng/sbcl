@@ -22,7 +22,7 @@
                   (ignore-errors (sb-impl::read-object? rt stream char))
                 (when (and (eql resultp 1) (consp result))
                   (push (list start (car result) (file-position stream)) forms))
-                (values resultp result)))))
+                (values (or resultp 0) result)))))
     (loop until (eq (read stream nil stream) stream))
     (nreverse forms)))
 
@@ -99,7 +99,7 @@
           ;; This call exists solely to prove that the BACKTRACE-ALL-THREADS no longer
           ;; calls lose() if libunwind is absent. See the comment below for an example
           ;; of the expected output.
-          #+x86-64 (let ((bts (sb-debug:backtrace-all-threads)))
+          #+x86-64 (let ((bts (sb-debug::backtrace-all-threads)))
                      (declare (ignorable bts))
                      #+nil (print bts))
           (let ((string1 (sb-thread:join-thread thr1))

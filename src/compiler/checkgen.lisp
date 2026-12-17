@@ -6,7 +6,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -74,7 +74,7 @@
          type)
         ((csubtypep type (specifier-type 'integer))
          ;; Simple range checks are not that expensive, and we *don't*
-         ;; want to accidentally lose eg. array bounds checks due to
+         ;; want to accidentally lose e.g. array bounds checks due to
          ;; weakening, so for integer types we simply collapse all
          ;; ranges into one.
          (weaken-integer-type type))
@@ -215,7 +215,7 @@
                                                         n)))))
             ((and (unsupplied-ok)
                   (mv-combination-p dest)
-                  (eq (mv-combination-kind dest) :local)
+                  (eq (basic-combination-kind dest) :local)
                   (lvar-uses (mv-combination-fun dest))
                   (singleton-p (mv-combination-args dest))
                   (let ((fun-ref (lvar-use (mv-combination-fun dest))))
@@ -293,7 +293,7 @@
 ;;; and should be checked externally -- that is, by the callee and not the caller.
 (defun cast-externally-checkable-p (cast)
   (declare (type cast cast))
-  (multiple-value-bind (dest lvar ref) (immediately-used-let-dest cast)
+  (multiple-value-bind (dest lvar ref) (immediately-used-let-dest cast :single-ref t)
     (let* ((context
              ;; Don't remove casts with a context
              (and
@@ -304,7 +304,7 @@
               (cast-context cast)))
            (checkable
              (cond ((and (basic-combination-p dest)
-                         (not (info :function :specialized-xep
+                         (not (fname-has-specialized-xep-p
                                     (lvar-fun-name (basic-combination-fun dest))))
                          (or (not (basic-combination-fun-info dest))
                              ;; fixed-args functions do not check their arguments.

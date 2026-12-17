@@ -7,7 +7,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -61,7 +61,7 @@
 #include "pseudo-atomic.h"
 #include "search.h"
 #include "align.h"
-#include "validate.h"
+#include "queue.h"
 #include "var-io.h"
 #include <stdlib.h>
 #include <stdio.h>
@@ -83,6 +83,7 @@ FILE * logfile;
 #endif
 
 static void defrag_immobile_space(bool verbose);
+static struct unbounded_queue worklist;
 
 uword_t immobile_space_lower_bound, immobile_space_max_offset;
 uword_t immobile_range_1_max_offset, immobile_range_2_min_offset;
@@ -91,12 +92,6 @@ unsigned int text_space_size = TEXT_SPACE_SIZE;
 // This table is for objects fixed in size, as opposed to variable-sized.
 // (Immobile objects are naturally fixed in placement)
 struct fixedobj_page *fixedobj_pages;
-lispobj* immobile_scav_queue;
-int immobile_scav_queue_head;
-// Number of items enqueued; can exceed QCAPACITY on overflow.
-// If overflowed, the queue is unusable until reset.
-unsigned int immobile_scav_queue_count;
-#define QCAPACITY 1024
 
 #define gens attr.parts.gens_
 
@@ -132,7 +127,7 @@ unsigned char* text_page_genmask;
 // one per page *excluding* all pseudostatic pages.
 // Unlike with dynamic-space, the scan start for a text page
 // is an address not lower than the base page.
-unsigned int* tlsf_page_sso;
+unsigned short int* tlsf_page_sso;
 // Array of inverted write-protect flags, 1 bit per page.
 unsigned int* text_page_touched_bits;
 static int n_bitmap_elts; // length of array measured in 'int's
@@ -481,17 +476,7 @@ enliven_immobile_obj(lispobj *ptr, int rescan) // a native pointer
 
     // TODO: check that objects on protected root pages are not enqueued
 
-    // Do nothing if either we don't need to look for pointers in this object,
-    // or the work queue has already overflowed, causing a full scan.
-    if (!pointerish || immobile_scav_queue_count > QCAPACITY) return;
-
-    // count is either less than or equal to QCAPACITY.
-    // If equal, just bump the count to signify overflow.
-    if (immobile_scav_queue_count < QCAPACITY) {
-        immobile_scav_queue[immobile_scav_queue_head] = (lispobj)ptr;
-        immobile_scav_queue_head = (immobile_scav_queue_head + 1) & (QCAPACITY - 1);
-    }
-    ++immobile_scav_queue_count;
+    if (pointerish) gc_worklist_enqueue(&worklist, (lispobj)ptr);
 }
 
 static uint32_t* loaded_codeblob_offsets;
@@ -512,7 +497,7 @@ lispobj* text_page_scan_start(low_page_index_t page) {
     }
     if (pagebase > (char*)text_space_highwatermark) return 0;
     int tlsf_page = (pagebase - (char*)tlsf_mem_start) / IMMOBILE_CARD_BYTES;
-    unsigned int sso = tlsf_page_sso[tlsf_page];
+    unsigned short sso = tlsf_page_sso[tlsf_page];
     return (sso < IMMOBILE_CARD_BYTES) ? (lispobj*)(pagebase + sso) : 0;
 }
 
@@ -536,44 +521,58 @@ lispobj* search_immobile_code(char* ptr) {
     return 0;
 }
 
-/* If 'addr' points to an immobile object, then make the object
-   live by promotion. But if the object is not in the generation
-   being collected, do nothing */
-bool immobile_space_preserve_pointer(void* addr)
+/* If 'addr' is a valid pointer to an immobile object, return the tagged pointer.
+ * 'addr' must already be properly tagged unless it is an interior pointer to code.
+ * If there is no object, return 0. 'match_gen' identifies a single generation to
+ * consider, or -1 to consider all.
+ * IMPORTANT: 'match_gen' does not promise to filter out the objects in non-matching
+ * generations. It is strictly an optimization */
+lispobj immobile_space_obj_from_ambiguous_ptr(void* addr, int match_gen)
 {
-    unsigned char genmask = compacting_p() ? 1<<from_space : 0xff;
-    lispobj* object_start;
-    int valid = 0;
     low_page_index_t page_index;
+    lispobj *object_start;
 
-    if ((page_index = find_fixedobj_page_index(addr)) >= 0
-        && ((fixedobj_pages[page_index].gens & genmask) != 0)) {
+    if ((page_index = find_fixedobj_page_index(addr)) >= 0) {
+        // Quit now if object's generation could not posibly match
+        unsigned char mask = fixedobj_pages[page_index].gens;
+        if (!mask || (match_gen >= 0 && ((mask >> match_gen) & 1) == 0))
+            return 0;
         int obj_spacing = fixedobj_page_obj_align(page_index);
         int obj_index = ((uword_t)addr & (IMMOBILE_CARD_BYTES-1)) / obj_spacing;
         dprintf((logfile,"Pointer %p is to immobile page %d, object %d\n",
                  addr, page_index, obj_index));
         char* page_start_addr = PTR_ALIGN_DOWN(addr, IMMOBILE_CARD_BYTES);
         object_start = (lispobj*)(page_start_addr + obj_index * obj_spacing);
-        valid = !fixnump(*object_start)
-            && properly_tagged_descriptor_p(addr, object_start);
-    } else if (compacting_p() && (lispobj*)addr < tlsf_mem_start) {
-        // Can ignore this pointer if it's point to pseudostatic text
+        if (!fixnump(*object_start) && properly_tagged_descriptor_p(addr, object_start))
+            return (lispobj)addr;
         return 0;
-    } else if ((object_start = search_immobile_code(addr)) != 0) {
-        valid = instruction_ptr_p(addr, object_start)
-                || properly_tagged_descriptor_p(addr, object_start);
     }
-    if (valid && (!compacting_p() ||
-                  immobile_obj_gen_bits(object_start) == from_space)) {
-        dprintf((logfile,"immobile obj @ %p (<- %p) is conservatively live\n",
-                 object_start, addr));
-        if (compacting_p())
-            enliven_immobile_obj(object_start, 0);
-        else
-            gc_mark_obj(compute_lispobj(object_start));
-        return 1;
+    // Avoid searching for a codeblob unless its address is within the
+    // allocatable pages (above the initial high-water-mark) after coreparse.
+    // However, for a full trace (no generationa are roots) always search.
+    if ((addr >= (void*)tlsf_mem_start || match_gen < 0)
+        && (object_start = search_immobile_code(addr)) != 0) {
+        if (properly_tagged_descriptor_p(addr, object_start)
+            || instruction_ptr_p(addr, object_start))
+            return make_lispobj(object_start, OTHER_POINTER_LOWTAG);
     }
     return 0;
+}
+
+/* Look for an immobile object at 'addr'. For a normal gencgc cycle, liven the found
+ * object unless it is not in the generation being collected, in which case do nothing.
+ * For a full mark-and-sweep pass, alway mark an object if found  */
+bool immobile_space_preserve_pointer(void* addr)
+{
+    lispobj obj = immobile_space_obj_from_ambiguous_ptr(addr, from_space);
+    if (!obj) return 0;
+    if (from_space < 0) {
+        gc_mark_obj(obj);
+    } else {
+        if (immobile_obj_gen_bits(native_pointer(obj)) == from_space)
+            enliven_immobile_obj(native_pointer(obj), 0);
+    }
+    return 1;
 }
 
 // Turn a grey node black.
@@ -584,111 +583,24 @@ static inline void set_visited(lispobj* obj)
     ((generation_index_t*)obj)[3] |= IMMOBILE_OBJ_VISITED_FLAG;
 }
 
-// Loop over the newly-live objects, scavenging them for pointers.
-// As with the ordinary gencgc algorithm, this uses almost no stack.
-static void full_scavenge_immobile_newspace()
-{
-    page_index_t page;
-    unsigned char bit = 1<<new_space;
-
-    // Fixed-size object pages.
-
-    low_page_index_t max_used_fixedobj_page = calc_max_used_fixedobj_page();
-    for (page = 0; page <= max_used_fixedobj_page; ++page) {
-        if (!(fixedobj_pages[page].gens & bit)) continue;
-        // Skip amount within the loop is in bytes.
-        int obj_spacing = fixedobj_page_obj_align(page);
-        lispobj* obj    = fixedobj_page_address(page);
-        lispobj* limit  = compute_fixedobj_limit(obj, obj_spacing);
-        do {
-            if (!fixnump(*obj) && immobile_obj_gen_bits(obj) == new_space) {
-                set_visited(obj);
-                lispobj header = *obj;
-                scavtab[header_widetag(header)](obj, header);
-            }
-        } while (NEXT_FIXEDOBJ(obj, obj_spacing) <= limit);
-    }
-
-    // Variable-size object pages
-
-    low_page_index_t max_used_text_page = calc_max_used_text_page();
-    page = -1; // -1 because of pre-increment
-    while (1) {
-        // Find the next page with anything in newspace.
-        do {
-            if (++page > max_used_text_page) return;
-        } while ((text_page_genmask[page] & bit) == 0);
-        lispobj* obj = text_page_scan_start(page);
-        if (!obj) continue; // page contains nothing - can this happen?
-        do {
-            lispobj* limit = (lispobj*)text_page_address(page) + WORDS_PER_PAGE;
-            if (limit > text_space_highwatermark) limit = text_space_highwatermark;
-            sword_t n_words;
-            for ( ; obj < limit ; obj += n_words ) {
-                lispobj header = *obj;
-                if (immobile_obj_gen_bits(obj) == new_space) {
-                    set_visited(obj);
-                    n_words = scavtab[header_widetag(header)](obj, header);
-                } else {
-                    n_words = headerobj_size2(obj, header);
-                }
-            }
-            gc_assert(obj <= text_space_highwatermark);
-            // Bail out if exact absolute end of immobile space was reached.
-            if (obj == text_space_highwatermark) break;
-            // If 'page' should be scanned, then pick up where we left off,
-            // without recomputing 'obj' but setting a higher 'limit'.
-            page = find_text_page_index(obj);
-        } while (text_page_genmask[page] & bit);
-    }
-}
+int immobile_worklist_is_empty() { return worklist.head_block->count == 0; }
 
 /// Repeatedly scavenge immobile newspace work queue until we find no more
 /// reachable objects within. (They might be in dynamic space though).
-/// If queue overflow already happened, then a worst-case full scan is needed.
-/// If it didn't, we try to drain the queue, hoping that overflow does
-/// not happen while doing so.
-/// The approach taken is more subtle than just dequeuing each item,
-/// scavenging, and letting the outer 'while' loop take over.
-/// That would be ok, but could cause more full scans than necessary.
-/// Instead, since each entry in the queue is useful information
-/// in the non-overflow condition, perform all the work indicated thereby,
-/// rather than considering the queue discardable as soon as overflow happens.
-/// Essentially we just have to capture the valid span of enqueued items,
-/// because the queue state is inconsistent when 'count' exceeds 'capacity'.
-void scavenge_immobile_newspace()
+/// We don't have to do anything about testing weak triggers here - that will
+/// happen in the loop that drives this queue drain step.
+void drain_immobile_space_worklist()
 {
-  while (immobile_scav_queue_count) {
-      if (immobile_scav_queue_count > QCAPACITY) {
-          immobile_scav_queue_count = 0;
-          full_scavenge_immobile_newspace();
-      } else {
-          int queue_index_from = (immobile_scav_queue_head - immobile_scav_queue_count)
-                               & (QCAPACITY - 1);
-          int queue_index_to   = immobile_scav_queue_head;
-          int i = queue_index_from;
-          // The termination condition can't be expressed as an inequality,
-          // since the indices might be reversed due to wraparound.
-          // To express as equality entails forcing at least one iteration
-          // since the ending index might be the starting index.
-          do {
-              lispobj* obj = (lispobj*)(uword_t)immobile_scav_queue[i];
-              i = (1 + i) & (QCAPACITY-1);
-              // Only decrement the count if overflow did not happen.
-              // The first iteration of this loop will decrement for sure,
-              // but subsequent iterations might not.
-              if (immobile_scav_queue_count <= QCAPACITY)
-                  --immobile_scav_queue_count;
+    while (worklist.head_block->count) {
+        lispobj* obj = (lispobj*)gc_worklist_dequeue(&worklist);
               // FIXME: should not enqueue already-visited objects,
               // but a gc_assert() that it wasn't visited fails.
-              if (!(immobile_obj_gen_bits(obj) & IMMOBILE_OBJ_VISITED_FLAG)) {
+        if (!(immobile_obj_gen_bits(obj) & IMMOBILE_OBJ_VISITED_FLAG)) {
                 set_visited(obj);
                 lispobj header = *obj;
                 scavtab[header_widetag(header)](obj, header);
-              }
-          } while (i != queue_index_to);
-      }
-  }
+        }
+    }
 }
 
 void
@@ -763,12 +675,11 @@ scavenge_immobile_roots(generation_index_t min_gen, generation_index_t max_gen)
             where += headerobj_size(where);
         }
     }
-    scavenge_immobile_newspace();
+    drain_immobile_space_worklist();
 }
 
 void write_protect_immobile_space()
 {
-    immobile_scav_queue_head = 0;
 }
 
 static inline generation_index_t
@@ -799,22 +710,6 @@ static int
 younger_p(lispobj thing, int gen, int keep_gen, int new_gen)
 {
     return is_lisp_pointer(thing) && pointee_gen(thing, keep_gen, new_gen) < gen;
-}
-
-// Scan range between start and end (exclusive) for old-to-young pointers.
-static int
-range_points_to_younger_p(lispobj* obj, lispobj* end,
-                          int gen, int keep_gen, int new_gen)
-{
-#ifdef DEBUG
-  lispobj* __attribute__((unused)) saved_obj = obj, __attribute__((unused)) header = *obj;
-#endif
-    do {
-        lispobj thing = *obj;
-        if (is_lisp_pointer(thing) && pointee_gen(thing, keep_gen, new_gen) < gen)
-            return 1; // yes, points to younger
-    } while (++obj < end);
-    return 0; // no, does not point to younger
 }
 
 // Scan a fixed-size object for old-to-young pointers.
@@ -848,18 +743,18 @@ fixedobj_points_to_younger_p(lispobj* obj, int n_words,
         return 1;
     struct bitmap bitmap = get_layout_bitmap(LAYOUT(layout));
     gc_assert(bitmap.nwords == 1);
-    if (bitmap.bits[0] != (sword_t)-1) {
+    // the bitmap of a LAYOUT is never the default (all-tagged) bitmap
+    gc_assert(bitmap.bits[0] != (sword_t)-1);
+    {
         sword_t mask = bitmap.bits[0];
         lispobj* where = obj + 1;
         lispobj* limit = obj + n_words;
         for ( ; where < limit ; ++where, mask >>= 1 )
-            if ((mask & 1) != 0 && younger_p(*where, gen, keep_gen, new_gen))
-                return 1;
+            if ((mask & 1) != 0 && younger_p(*where, gen, keep_gen, new_gen)) return 1;
         return 0;
     }
-    // FALLTHROUGH_INTENDED
   }
-  return range_points_to_younger_p(obj+1, obj+n_words, gen, keep_gen, new_gen);
+  lose("Unhandled widetag in fixedobj_points_to_younger");
 }
 
 /// The next two functions are analogous to 'update_page_write_prot()'
@@ -1114,7 +1009,8 @@ sweep_text_pages(int raise)
 void
 sweep_immobile_space(int raise)
 {
-  gc_assert(immobile_scav_queue_count == 0);
+  gc_assert(!worklist.head_block->count);
+  gc_queue_empty_recyclebin(&worklist);
   sweep_fixedobj_pages(raise);
   sweep_text_pages(raise);
 }
@@ -1135,10 +1031,9 @@ void gc_init_immobile()
     // The conservative value for 'touched' is 1.
     memset(text_page_touched_bits, 0xff, n_bitmap_elts * sizeof (int));
     text_page_genmask = calloc(n_text_pages, 1);
-    // Scav queue is arbitrarily located.
-    immobile_scav_queue = malloc(QCAPACITY * sizeof(lispobj));
-    tlsf_control = malloc(tlsf_size());
+    tlsf_control = checked_malloc(tlsf_size());
     tlsf_create(tlsf_control);
+    gc_queue_init(&worklist);
 }
 
 // Signify that scan_start is initially not reliable
@@ -1228,7 +1123,7 @@ void immobile_space_coreparse(uword_t fixedobj_len,
     int tlsf_memory_size = tlsf_memory_end - (char*)tlsf_mem_start;
     tlsf_add_pool(tlsf_control, tlsf_mem_start, tlsf_memory_size);
     int n_tlsf_pages = tlsf_memory_size / IMMOBILE_CARD_BYTES;
-    tlsf_page_sso = malloc(n_tlsf_pages * sizeof *tlsf_page_sso);
+    tlsf_page_sso = checked_malloc(n_tlsf_pages * sizeof *tlsf_page_sso);
     memset(tlsf_page_sso, 0xff, n_tlsf_pages * sizeof *tlsf_page_sso);
 
     // Set the WP bits for pages occupied by the core file.
@@ -1248,7 +1143,7 @@ void deport_codeblob_offsets_from_heap()
      * during that GC.
      * So replicate it off-heap; it'll get made anew after defrag. */
     int nbytes = sizeof (uint32_t) * loaded_codeblob_offsets_len;
-    lispobj* vector_copy = malloc(nbytes);
+    lispobj* vector_copy = checked_malloc(nbytes);
     loaded_codeblob_offsets = memcpy(vector_copy, loaded_codeblob_offsets, nbytes);
     SYMBOL(IMMOBILE_CODEBLOB_VECTOR)->value = NIL;
     int page = 0, limit = calc_max_used_fixedobj_page();

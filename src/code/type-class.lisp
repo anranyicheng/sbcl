@@ -8,7 +8,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -33,8 +33,8 @@
   ;; It's quasi-bogus that these can be NULL - it occurs when and only when parsing
   ;; a structure type that involves self-recursion I think. The :type option is inadequate
   ;; to enforce that atoms like {SINGLE,DOUBLE-}FLOAT always have an integer here.
-  (bits nil :type (or null unsigned-byte))
-  (alignment nil :type (or null unsigned-byte)))
+  (bits nil :type (or null (and unsigned-byte fixnum)))
+  (alignment nil :type (or null (and unsigned-byte fixnum))))
 
 (in-package "SB-KERNEL")
 
@@ -125,16 +125,16 @@
   ;; UNION-TYPE or INTERSECTION-TYPE object. They return NIL on
   ;; failure, or a CTYPE for success.
   ;;
-  ;; Note: These methods are similar to CMU CL's SIMPLE-UNION,
+  ;; Note: These methods are similar to CMUCL's SIMPLE-UNION,
   ;; COMPLEX-UNION, SIMPLE-INTERSECTION, and COMPLEX-UNION methods.
   ;; They were reworked in SBCL because SBCL has INTERSECTION-TYPE
-  ;; objects (where CMU CL just punted to HAIRY-TYPE) and because SBCL
+  ;; objects (where CMUCL just punted to HAIRY-TYPE) and because SBCL
   ;; wants to simplify unions and intersections by considering all
-  ;; possible pairwise simplifications (where the CMU CL code only
+  ;; possible pairwise simplifications (where the CMUCL code only
   ;; considered simplifications between types which happened to appear
   ;; next to each other the argument sequence).
   ;;
-  ;; Differences in detail from old CMU CL methods:
+  ;; Differences in detail from old CMUCL methods:
   ;;   * SBCL's methods are more parallel between union and
   ;;     intersection forms. Each returns one values, (OR NULL CTYPE).
   ;;   * SBCL doesn't use type methods to deal with unions or
@@ -347,6 +347,8 @@
       (simd-pack     simd-pack-type)
       #+sb-simd-pack-256
       (simd-pack-256 simd-pack-256-type)
+      #+sb-simd-pack-512
+      (simd-pack-512 simd-pack-512-type)
       ;; clearly alien-type-type is not consistent with the (FOO FOO-TYPE) theme
       (alien         alien-type-type)))
   (defun ctype-instance->type-class (name)
@@ -528,7 +530,7 @@
                                    :environment nil))
          (ll-decl (third lexpr))
          (defun-name (symbolicate "PARSE-<" name ">")))
-    (aver (and (eq (car ll-decl) 'declare) (caadr ll-decl) 'sb-c::lambda-list))
+    (aver (and (eq (car ll-decl) 'declare) (eq (caadr ll-decl) 'sb-c::lambda-list)))
     `(progn
        (defun ,defun-name (,context spec)
          ,ll-decl
@@ -621,6 +623,12 @@
         do (setq res (logxor (ash res -1) (type-%bits type)))
         ;; This returns a positive number so that it can be passed to MIX
         finally (return (ldb (byte (1- ctype-hash-size) 0) res))))
+(defun mix-hash-ctype-list (types)
+  (declare (optimize (speed 3) (safety 0)))
+  (loop with res of-type (and sb-xc:fixnum unsigned-byte) = 0
+        for type in types
+        do (setq res (mix (type-hash-value type) res))
+        finally (return (ldb (byte (1- ctype-hash-size) 0) res))))
 
 (defun hash-ctype-set (types) ; ctype list hashed order-insensitively
   (let ((hash (type-%bits (car types)))
@@ -641,7 +649,7 @@
   (and (= (length a) (length b)) (every (lambda (x) (memq x b)) a)))
 
 (define-load-time-global *ctype-list-hashset*
-  (make-hashset 32 #'list-elts-eq #'hash-ctype-list :weakness t :synchronized t))
+  (make-hashset 32 #'list-elts-eq #'mix-hash-ctype-list :weakness t :synchronized t))
 (define-load-time-global *ctype-set-hashset*
   (make-hashset 32 #'ctype-set= #'hash-ctype-set :weakness t :synchronized t))
 
@@ -748,7 +756,7 @@
                           ,(ecase name ; Compute or propagate the flag bits
                              (hairy-type ctype-contains-hairy)
                              (unknown-type (logior ctype-contains-unknown ctype-contains-hairy))
-                             ((simd-pack-type simd-pack-256-type alien-type-type) 0)
+                             ((simd-pack-type simd-pack-256-type simd-pack-512-type alien-type-type) 0)
                              (negation-type '(type-flags type))
                              (array-type '(type-flags element-type)))
                           ,@(cdr private-ctor-args))))))))
@@ -1088,7 +1096,15 @@
                 (loop for e across vector
                       do
                       (setf h (mix h (numbound-hash e))))
-                h)))
+                h))
+           (ranges-equal (a b)
+             ;; POSOPT: avoid checking for lists for integer ranges
+             `(let* ((a ,a)
+                     (b ,b))
+                (let ((length (length a)))
+                  (and (= (length b) length)
+                       (loop for i below length
+                             always (numbound-eql (aref a i) (aref b i))))))))
 
   (def-type-model (numeric-union-type
                    (:extra-mix-step)
@@ -1099,7 +1115,7 @@
     ;; #(run low high ...) where run is one of range-integer-run,
     ;; range-ratio-run, range-rational-run.
     ;; Floats are just #(low high ...)
-    (ranges #() :type simple-vector :hasher hash-ranges :test equalp)))
+    (ranges #() :type simple-vector :hasher hash-ranges :test ranges-equal)))
 
 (declaim (inline numeric-type-aspects))
 (defun numeric-type-aspects (x)
@@ -1274,6 +1290,14 @@
    :type (and (unsigned-byte #.(length +simd-pack-element-types+))
               (not (eql 0)))))
 
+#+sb-simd-pack-512
+(def-type-model (simd-pack-512-type
+                 (:constructor* %make-simd-pack-512-type (tag-mask)))
+  (tag-mask (missing-arg)
+   :test = :hasher identity ; the tag-mask is its own hash
+   :type (and (unsigned-byte #.(length +simd-pack-element-types+))
+              (not (eql 0)))))
+
 (declaim (ftype (sfunction (ctype ctype) (values t t)) csubtypep))
 ;;; Look for nice relationships for types that have nice relationships
 ;;; only when one is a hierarchical subtype of the other.
@@ -1388,7 +1412,6 @@
                         ((values-type constant-type)
                          (bug "Unexpected type ~S in CTYPEP-MACRO" name))
                         (classoid 'classoid)
-                        (numeric-type 'number)
                         (fun-type 'function)
                         (alien-type-type 'alien)
                         ;; remove "-TYPE" suffix from name of type's type to get
@@ -1462,46 +1485,6 @@
                    (when absent
                      (error "Unhandled type-classes: ~S" absent)))
                  clauses)))))))
-
-;;; Common logic for %%TYPEP and CROSS-TYPEP to test numeric types
-(defmacro number-typep (object type)
-  `(let ((object ,object) (type ,type))
-     (and (numberp object)
-          (let ((num (if (complexp object) (realpart object) object)))
-            (ecase (numeric-type-class type)
-              (integer (and (integerp num)
-                            ;; If the type is (COMPLEX INTEGER), it can
-                            ;; only match the object if both real and imag
-                            ;; parts are integers.
-                            (or (not (complexp object))
-                                (integerp (imagpart object)))))
-              (rational (rationalp num))
-              (float
-               (ecase (numeric-type-format type)
-                 ;; (short-float (typep num 'short-float))
-                 (single-float (typep num 'single-float))
-                 (double-float (typep num 'double-float))
-                 ;; (long-float (typep num 'long-float))
-                 ((nil) (floatp num))))
-              ((nil) t)))
-          (flet ((bound-test (val)
-                   (and (let ((low (numeric-type-low type)))
-                          (cond ((null low) t)
-                                ((listp low) (sb-xc:> val (car low)))
-                                (t (sb-xc:>= val low))))
-                        (let ((high (numeric-type-high type)))
-                          (cond ((null high) t)
-                                ((listp high) (sb-xc:< val (car high)))
-                                (t (sb-xc:<= val high)))))))
-            (ecase (numeric-type-complexp type)
-              ((nil) t)
-              (:complex
-               (and (complexp object)
-                    (bound-test (realpart object))
-                    (bound-test (imagpart object))))
-              (:real
-               (and (not (complexp object))
-                    (bound-test object))))))))
 
 ;;; Drop NILs, possibly reducing the storage vector length
 (defun rebuild-ctype-hashsets ()

@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -75,7 +75,7 @@
        ,(make-fun name)
        ,(make-fun name t))))
 
-#+(or x86 x86-64 arm-vfp arm64 riscv loongarch64) ;; for constant folding
+#+(or x86 x86-64 arm-vfp arm64 riscv loongarch64 ppc64) ;; for constant folding
 (macrolet ((def (name ll)
              `(defun ,name ,ll (,name ,@ll))))
   (def %sqrt (x))
@@ -131,41 +131,76 @@
 ;;; integers, and inverted if negative.
 (defun intexp (base power)
   (declare (explicit-check))
-  (cond ((and (eql base 10)
+  (cond ((not (fixnump power))
+         (the integer power)
+         (cond ((eql base 1)
+                1)
+               ((eql base -1)
+                (if (evenp power)
+                    1
+                    -1))
+               ((eql base 0)
+                (cond ((> power 0) 0)
+                      (t (error 'division-by-zero
+                                :operands (list 0 power)
+                                :operation 'expt))))
+               (t
+                (error "Exponent too large to fit into memory: ~a" power))))
+        ((and (eql base 10)
               (typep power '(integer 0 20)))
          (expt 10 power))
         ((eql base 1)
          base)
+        ((eql power 1)
+         (the (or rational (complex rational)) base))
         ((eql base -1)
          (if (evenp power)
              1
-             base))
+             -1))
         ((eql base 0)
-         (cond ((= power 0) 1)
+         (cond ((eql power 0) 1)
                ((> power 0) 0)
                (t (error 'division-by-zero
                          :operands (list 0 power)
                          :operation 'expt))))
+
         ((ratiop base)
-         (let ((den (denominator base))
-               (num (numerator base)))
-           (if (minusp power)
-               (let ((negated (- power)))
-                 (cond ((eql num 1)
-                        (intexp den negated))
-                       ((eql num -1)
-                        (intexp (- den) negated))
-                       (t
-                        (build-ratio (intexp den negated)
-                                     (intexp num negated)))))
-               (build-ratio (intexp num power)
-                            (intexp den power)))))
+         (let ((num (numerator base))
+               (den (denominator base)))
+           (cond ((minusp power)
+                  (let ((negated (- power)))
+                    (cond ((eql num 1)
+                           (intexp den negated))
+                          ((eql num -1)
+                           (intexp (- den) negated))
+                          ((and (oddp negated)
+                                (minusp num))
+                           ;; Avoid negating large bignums
+                           (build-ratio (intexp (- den) negated)
+                                        (intexp (- num) negated)))
+                          (t
+                           (build-ratio (intexp den negated)
+                                        (intexp num negated))))))
+                 ((zerop power)
+                  1)
+                 (t
+                  (%make-ratio (intexp num power)
+                               (intexp den power))))))
         ((minusp power)
-         (/ (intexp base (- power))))
+         (if (integerp base)
+             (let ((absolute-power (- power)))
+               (multiple-value-bind (n d)
+                   (if (and (oddp absolute-power)
+                            (minusp base))
+                       (values -1 (intexp (- base) absolute-power))
+                       (values 1 (intexp base absolute-power)))
+                 (%make-ratio n d)))
+             ;; complex rationals
+             (/ (intexp base (- power)))))
         ((eql base 2)
          (ash 1 power))
-        ((not (fixnump power))
-         (error "Exponent too large to fit into memory: ~a" power))
+        ((eql base -2)
+         (ash (if (oddp power) -1 1) power))
         (t
          (prog ((base base)
                 (total (if (oddp power) base 1))
@@ -215,51 +250,8 @@
   "Return BASE raised to the POWER."
   (declare (explicit-check)
            (maybe-inline expt))
-  (labels (;; determine if the double float is an integer
-           #+64-bit
-           (isint (n)
-             (or (zerop n)
-                 (let* ((bits (sb-kernel:double-float-bits n))
-                        (exponent (ldb sb-vm:double-float-exponent-byte bits)))
-                   (cond
-                     ((> exponent (+ sb-vm:double-float-bias sb-vm:double-float-digits)))
-                     ((> exponent sb-vm:double-float-bias)
-                      (not (logtest bits
-                                    (1- (ash 1 (- (+ sb-vm:double-float-bias sb-vm:double-float-digits)
-                                                  exponent))))))))))
-           #-64-bit
-           (isint (x)
-             (or (zerop x)
-                 (let* ((hi (double-float-high-bits x))
-                        (lo (double-float-low-bits x))
-                        (ihi (logand hi #x7fffffff)))
-                   (declare (type (unsigned-byte 31) ihi)
-                            (type (unsigned-byte 32) lo)
-                            (optimize (speed 3) (safety 0)))
-                   (let ((isint 0))
-                     (declare (type fixnum isint))
-                     (cond ((>= ihi #x43400000) ; exponent >= 53
-                            (setq isint 2))
-                           ((>= ihi #x3ff00000)
-                            (let ((k (- (ash ihi -20) #x3ff))) ; exponent
-                              (declare (type (mod 53) k))
-                              (cond ((> k 20)
-                                     (let* ((shift (- 52 k))
-                                            (j (ash lo (- shift)))
-                                            (j2 (ash j shift)))
-                                       (declare (type (mod 32) shift)
-                                                (type (unsigned-byte 32) j j2))
-                                       (when (= j2 lo)
-                                         (setq isint (- 2 (logand j 1))))))
-                                    ((= lo 0)
-                                     (let* ((shift (- 20 k))
-                                            (j (ash ihi (- shift)))
-                                            (j2 (ash j shift)))
-                                       (declare (type (mod 32) shift)
-                                                (type (unsigned-byte 31) j j2))
-                                       (when (= j2 ihi)
-                                         (setq isint (- 2 (logand j 1))))))))))
-                     (/= isint 0)))))
+  (labels ((isint (n)
+             (= (ftruncate n) n))
            (real-expt (x y rtype)
              (let ((x (coerce x 'double-float))
                    (y (coerce y 'double-float)))
@@ -345,81 +337,81 @@
     (clear-info :source-location :declaration s)))
 
 (defun sqrt-double-float (number)
-  (if (< number 0)
+  (if (quiet< number 0)
       (complex 0d0 (sqrt (- number)))
       (sqrt number)))
 
 (defun sqrt-single-float (number)
-  (if (< number 0)
+  (if (quiet< number 0)
       (complex 0f0 (sqrt (- number)))
       (sqrt number)))
 
 (defun log-double-float (number)
-  (if (< number 0)
+  (if (quiet< number 0)
       (complex (log (- number)) pi)
       (log number)))
 
 (defun log-single-float (number)
-  (if (< number 0)
+  (if (quiet< number 0)
       (complex (log (- number)) (coerce pi 'single-float))
       (log number)))
 
 (defun log-double-float2 (number base)
-  (if (zerop base)
+  (if (quiet= base 0d0)
       0d0
-      (if (or (< base 0)
-              (< number 0))
+      (if (or (quiet< base 0)
+              (quiet< number 0))
           (/ (log number) (log base))
           (truly-the double-float (log number base)))))
 
 (defun log-single-float2 (number base)
-  (if (zerop base)
+  (if (quiet= base 0d0)
       0.0
-      (if (or (< base 0)
-              (< number 0))
+      (if (or (quiet< base 0)
+              (quiet< number 0))
           (/ (log number) (log base))
           (truly-the single-float (log number base)))))
-
 (declaim (start-block log log2/rational log2/double-float))
+
+;;; CMUCL comment:
+;;;
+;;;   Write x = 2^n*f where 1/2 <= f < 1.  Then log2(x) = n +
+;;;   log2(f).  So we grab the top few bits of x and scale that
+;;;   appropriately, take the log of it and add it to n.
+;;;
+;;; Motivated by an attempt to get LOG to work better on bignums.
+
+;;; Approximate LOG2 using integer-length and then adjust the float result
+(declaim (inline log2/nonnegative-rational))
+(defun log2/nonnegative-rational (x)
+  (declare (type (rational 0) x))
+  (cond
+    ((typep x 'sb-vm:signed-word)
+     (%log2 (coerce x 'double-float)))
+    ((< 1/2 x 2)
+     (/ (%log1p (%double-float (- x 1)))
+        #.(log 2d0)))
+    (t
+     (let* ((p (numerator x))
+            (q (denominator x))
+            (e (- (integer-length p) (integer-length q))))
+       (if (<= -1020 e 1020)
+           (%log2 (%double-float x))
+           (let* ((scaled-x (if (plusp e)
+                                (/ p (ash q e))
+                                (/ (ash p (- e)) q)))
+                  (f (%double-float scaled-x)))
+             (+ (coerce e 'double-float) (%log2 f))))))))
+
 (defun log2/nonnegative-integer (x)
   (declare (type (integer 0) x))
-  ;; CMUCL comment:
-  ;;
-  ;;   Write x = 2^n*f where 1/2 <= f < 1.  Then log2(x) = n +
-  ;;   log2(f).  So we grab the top few bits of x and scale that
-  ;;   appropriately, take the log of it and add it to n.
-  ;;
-  ;; Motivated by an attempt to get LOG to work better on bignums.
-  (cond ((typep x 'sb-vm:signed-word)
-         (%log2 (coerce x 'double-float)))
-        (t
-         (let ((n (integer-length x)))
-           (cond ((< n sb-vm:double-float-digits)
-                  (%log2 (coerce x 'double-float)))
-                 (t
-                  (let ((f (ldb (byte sb-vm:double-float-digits
-                                      (- n sb-vm:double-float-digits))
-                                x)))
-                    (+ n (%log2 (scale-float (coerce f 'double-float)
-                                             (- sb-vm:double-float-digits)))))))))))
+  (log2/nonnegative-rational x))
 
 (defun log2/double-float (x)
   (declare (type double-float x))
   (if (minusp x)
       (complex (%log2 (- x)) (sb-xc:/ pi (log 2d0)))
       (%log2 x)))
-
-(defun log2/nonnegative-ratio (x)
-  (declare (type (and (rational 0) (not integer)) x))
-  (truly-the double-float
-             (- (truly-the double-float (log2/nonnegative-integer (numerator x)))
-                (truly-the double-float (log2/nonnegative-integer (denominator x))))))
-
-(defun log2/nonnegative-rational (x)
-  (declare (type (rational 0) x))
-  (if (typep x 'integer)
-      (log2/nonnegative-integer x)
-      (log2/nonnegative-ratio x)))
 
 (defun log2/rational (x)
   (declare (type rational x))
@@ -513,7 +505,7 @@
                              'single-float)))))
           (((foreach single-float double-float))
            ;; IEEE 754 says (log -0.0) should be -inf
-           (if (< number 0.0)
+           (if (quiet< number 0.0)
                (complex (log (- number)) (coerce pi '(dispatch-type number)))
                (log number)))
           ((complex)
@@ -530,7 +522,7 @@
                   (coerce (%sqrt (- (coerce number 'double-float))) 'single-float))
          (coerce (%sqrt (coerce number 'double-float)) 'single-float)))
     (((foreach single-float double-float))
-     (if (minusp number)
+     (if (quiet< number 0)
          (complex (coerce 0.0 '(dispatch-type number))
                   (sqrt (- number)))
           (sqrt number)))
@@ -543,8 +535,18 @@
   "Return the absolute value of the number."
   (declare (explicit-check))
   (number-dispatch ((number number))
-    (((foreach single-float double-float fixnum rational))
+    (((foreach single-float double-float fixnum))
      (abs number))
+    ((bignum)
+     (if (< number 0)
+         (negate-bignum number)
+         number))
+    ((ratio)
+     (let ((numerator (numerator number)))
+       (cond-dispatch (fixnump numerator)
+         (if (minusp numerator)
+             (%make-ratio (- numerator) (denominator number))
+             number))))
     (handle-complex
      (let ((rx (realpart number))
            (ix (imagpart number)))
@@ -555,6 +557,106 @@
           (%hypotf rx ix))
          (double-float
           (%hypot rx (truly-the double-float ix))))))))
+
+(defun abs< (a b)
+  (declare (explicit-check))
+  (number-dispatch ((a number) (b number))
+    (((foreach fixnum single-float double-float)
+      (foreach fixnum single-float double-float))
+     (< (abs a) (abs b)))
+    (((foreach single-float double-float) bignum)
+     (< (abs a) (abs b)))
+    ((bignum (foreach single-float double-float))
+     (< (abs a) (abs b)))
+    ((fixnum bignum)
+     (not (and (= a most-negative-fixnum)
+               (= b (- most-negative-fixnum)))))
+    ((bignum fixnum)
+     nil)
+    ((bignum bignum)
+     (sb-bignum::bignum-abs< a b))
+    ;; TODO: can do better for ratios
+    (((foreach single-float double-float bignum fixnum) (foreach ratio complex))
+     (locally (declare (notinline abs))
+       (< (abs a) (abs b))))
+    (((foreach ratio complex) number)
+     (locally (declare (notinline abs))
+       (< (abs a) (abs b))))))
+
+(defun abs<= (a b)
+  (declare (explicit-check))
+  (number-dispatch ((a number) (b number))
+    (((foreach fixnum single-float double-float)
+      (foreach fixnum single-float double-float))
+     (<= (abs a) (abs b)))
+    (((foreach single-float double-float) bignum)
+     (<= (abs a) (abs b)))
+    ((bignum (foreach single-float double-float))
+     (<= (abs a) (abs b)))
+    ((fixnum bignum)
+     t)
+    ((bignum fixnum)
+     (and (= b most-negative-fixnum)
+          (= a (- most-negative-fixnum))))
+    ((bignum bignum)
+     (not (sb-bignum::bignum-abs< b a)))
+    ;; TODO: can do better for ratios
+    (((foreach single-float double-float bignum fixnum) (foreach ratio complex))
+     (locally (declare (notinline abs))
+       (<= (abs a) (abs b))))
+    (((foreach ratio complex) number)
+     (locally (declare (notinline abs))
+       (<= (abs a) (abs b))))))
+
+(defun abs= (a b)
+  (declare (explicit-check))
+  (number-dispatch ((a number) (b number))
+    (((foreach fixnum single-float double-float)
+      (foreach fixnum single-float double-float))
+     (= (abs a) (abs b)))
+    (((foreach single-float double-float) bignum)
+     (= (abs a) (abs b)))
+    ((bignum (foreach single-float double-float))
+     (= (abs a) (abs b)))
+    ((fixnum bignum)
+     (and (= a most-negative-fixnum)
+          (= b (- most-negative-fixnum))))
+    ((bignum fixnum)
+     (and (= b most-negative-fixnum)
+          (= a (- most-negative-fixnum))))
+    ((bignum bignum)
+     (sb-bignum::bignum-abs= a b))
+    (((foreach single-float double-float bignum fixnum) (foreach ratio complex))
+     (locally (declare (notinline abs))
+       (= (abs a) (abs b))))
+    (((foreach ratio complex) number)
+     (locally (declare (notinline abs))
+       (= (abs a) (abs b))))))
+
+(defun abs-eql (a b)
+  (declare (explicit-check))
+  (number-dispatch ((a number) (b number))
+    (((foreach fixnum single-float double-float)
+      (foreach fixnum single-float double-float))
+     (eql (abs a) (abs b)))
+    (((foreach single-float double-float) bignum)
+     (eql (abs a) (abs b)))
+    ((bignum (foreach single-float double-float))
+     (eql (abs a) (abs b)))
+    ((fixnum bignum)
+     (and (= a most-negative-fixnum)
+          (= b (- most-negative-fixnum))))
+    ((bignum fixnum)
+     (and (= b most-negative-fixnum)
+          (= a (- most-negative-fixnum))))
+    ((bignum bignum)
+     (sb-bignum::bignum-abs= a b))
+    (((foreach single-float double-float bignum fixnum) (foreach ratio complex))
+     (locally (declare (notinline abs))
+       (eql (abs a) (abs b))))
+    (((foreach ratio complex) number)
+     (locally (declare (notinline abs))
+       (eql (abs a) (abs b))))))
 
 (defun phase (number)
   "Return the angle part of the polar representation of a complex number.
@@ -607,8 +709,8 @@
     (handle-reals %tan number)
     (handle-complex
      ;; tan z = -i * tanh(i*z)
-     (let* ((result (complex-tanh (complex (- (imagpart number))
-                                           (realpart number)))))
+     (let* ((result (tanh (complex (- (imagpart number))
+                                   (realpart number)))))
        (complex (imagpart result)
                 (- (realpart result)))))))
 
@@ -766,7 +868,7 @@
 
 ;;;; not-OLD-SPECFUN stuff
 ;;;;
-;;;; (This was conditional on #-OLD-SPECFUN in the CMU CL sources,
+;;;; (This was conditional on #-OLD-SPECFUN in the CMUCL sources,
 ;;;; but OLD-SPECFUN was mentioned nowhere else, so it seems to be
 ;;;; the standard special function system.)
 ;;;;
@@ -813,7 +915,7 @@
 ;;;;   State of the Art in Numerical Analysis", pp. 165-211, Clarendon
 ;;;;   Press, 1987
 ;;;;
-;;;; The original CMU CL code requested:
+;;;; The original CMUCL code requested:
 ;;;;   Please send any bug reports, comments, or improvements to
 ;;;;   Raymond Toy at <email address deleted during 2002 spam avalanche>.
 
@@ -835,7 +937,7 @@
   (declare (double-float x))
   (* x x))
 
-;;; original CMU CL comment, apparently re. LOGB and
+;;; original CMUCL comment, apparently re. LOGB and
 ;;; perhaps CSSQS:
 ;;;   If you have these functions in libm, perhaps they should be used
 ;;;   instead of these Lisp versions. These versions are probably good
@@ -1057,52 +1159,47 @@
                             (- (* beta nu))
                              z))))
 
-#|
-(format t "~x~%" (double-float-bits (/ (+ (log 2l0) (log most-positive-long-float)) 4l0)))
-=> 406633CE8FB9F87D
-
-and:
-#include <math.h>
-#include <string.h>
-#include <stdio.h>
-void main() {
-    double most_pos_dbl = 1.7976931348623157e308;
-    double thing = (log(most_pos_dbl) + log(2.0e0)) / 4.0e0;
-    unsigned long word;
-    memcpy(&word, &thing, 8);
-    printf("%lX = %20.15lf\n", word, thing);
-}
-prints: 406633CE8FB9F87D =  177.618965018485966
-|#
-
 ;;; Compute tanh z = sinh z / cosh z.
+;;; NaN/infinity logic copied from FreeBSD's ctanh
 (defun complex-tanh (z)
   (declare (muffle-conditions compiler-note))
-  (declare (type (or rational complex) z))
+  (declare (type complex z))
   (let ((x (float (realpart z) 1.0d0))
         (y (float (imagpart z) 1.0d0)))
     (locally
-      ;; space 0 to get maybe-inline functions inlined
-      (declare (optimize (speed 3) (space 0)))
-    (cond ((> (abs x)
-              #-long-float (make-double-float #x406633ce #x8fb9f87d)
-              #+long-float (error "(/ (+ (log 2l0) (log most-positive-long-float)) 4l0)"))
-           (coerce-to-complex-type (float-sign x)
-                                   (float-sign y) z))
-          (t
-           (let* ((tv (%tan y))
-                  (beta (+ 1.0d0 (* tv tv)))
-                  (s (sinh x))
-                  (rho (sqrt (+ 1.0d0 (* s s)))))
-             (if (float-infinity-p tv)
-                 (coerce-to-complex-type (/ rho s)
-                                         (/ tv)
-                                         z)
-                 (let ((den (+ 1.0d0 (* beta s s))))
-                   (coerce-to-complex-type (/ (* beta rho s)
-                                              den)
-                                           (/ tv den)
-                                            z)))))))))
+        (declare (optimize (speed 3) (space 0)))
+      (cond
+        ((float-nan-p x)
+         (let ((nan (+ x y)))
+           (coerce-to-complex-type nan (if (zerop y) y nan) z)))
+        ((float-infinity-p x)
+         (let ((sign (if (or (float-infinity-p y) (float-nan-p y))
+                         y
+                         (* (sin y) (cos y)))))
+           (coerce-to-complex-type (float-sign x 1.0d0)
+                                   (float-sign sign 0.0d0)
+                                   z)))
+        ((or (float-infinity-p y) (float-nan-p y))
+         (let ((nan (- y y)))
+           (coerce-to-complex-type (if (zerop x) x nan)
+                                   nan
+                                   z)))
+        ((>= (abs x) 22.0d0)
+         (let ((exp-mx (exp (- (abs x)))))
+           (coerce-to-complex-type
+            (float-sign x 1.0d0)
+            (* 4.0d0 (sin y) (cos y) exp-mx exp-mx)
+            z)))
+        ;; Kahan's algorithm
+        (t
+         (let* ((tv (%tan y))
+                (beta (+ 1.0d0 (* tv tv)))
+                (s (sinh x))
+                (rho (sqrt (+ 1.0d0 (* s s))))
+                (den (+ 1.0d0 (* beta s s))))
+           (coerce-to-complex-type (/ (* beta rho s) den)
+                                   (/ tv den)
+                                   z)))))))
 
 ;;; Compute acos z = pi/2 - asin z.
 ;;;
@@ -1132,11 +1229,10 @@ prints: 406633CE8FB9F87D =  177.618965018485966
   (declare (type (or rational complex) z))
   (let ((sqrt-1+z (complex-sqrt (+ 1 z)))
         (sqrt-1-z (complex-sqrt (- 1 z))))
-    (with-float-traps-masked (:divide-by-zero)
-      (complex (* 2 (atan (/ (realpart sqrt-1-z)
-                             (realpart sqrt-1+z))))
-               (asinh (imagpart (* (conjugate sqrt-1+z)
-                                   sqrt-1-z)))))))
+    (complex (* 2 (atan (realpart sqrt-1-z)
+                        (realpart sqrt-1+z)))
+             (asinh (imagpart (* (conjugate sqrt-1+z)
+                                 sqrt-1-z))))))
 
 ;;; Compute acosh z = 2 * log(sqrt((z+1)/2) + sqrt((z-1)/2))
 ;;;
@@ -1145,11 +1241,10 @@ prints: 406633CE8FB9F87D =  177.618965018485966
   (declare (type (or rational complex) z))
   (let ((sqrt-z-1 (complex-sqrt (- z 1)))
         (sqrt-z+1 (complex-sqrt (+ z 1))))
-    (with-float-traps-masked (:divide-by-zero)
-      (complex (asinh (realpart (* (conjugate sqrt-z-1)
-                                   sqrt-z+1)))
-               (* 2 (atan (/ (imagpart sqrt-z-1)
-                             (realpart sqrt-z+1))))))))
+    (complex (asinh (realpart (* (conjugate sqrt-z-1)
+                                 sqrt-z+1)))
+             (* 2 (atan (imagpart sqrt-z-1)
+                        (realpart sqrt-z+1))))))
 
 ;;; Compute asin z = asinh(i*z)/i.
 ;;;
@@ -1158,11 +1253,10 @@ prints: 406633CE8FB9F87D =  177.618965018485966
   (declare (type (or rational complex) z))
   (let ((sqrt-1-z (complex-sqrt (- 1 z)))
         (sqrt-1+z (complex-sqrt (+ 1 z))))
-    (with-float-traps-masked (:divide-by-zero)
-      (complex (atan (/ (realpart z)
-                        (realpart (* sqrt-1-z sqrt-1+z))))
-               (asinh (imagpart (* (conjugate sqrt-1-z)
-                                   sqrt-1+z)))))))
+    (complex (atan (realpart z)
+                   (realpart (* sqrt-1-z sqrt-1+z)))
+             (asinh (imagpart (* (conjugate sqrt-1-z)
+                                 sqrt-1+z))))))
 
 ;;; Compute asinh z = log(z + sqrt(1 + z*z)).
 ;;;

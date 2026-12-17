@@ -7,7 +7,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -672,9 +672,9 @@
 ;;;; converting to/from floats
 
 (defun float (number &optional (other () otherp))
-  "Converts any REAL to a float. If OTHER is not provided, it returns a
-  SINGLE-FLOAT if NUMBER is not already a FLOAT. If OTHER is provided, the
-  result is the same float format as OTHER."
+  "Convert NUMBER (a REAL) to a FLOAT. If OTHER is not provided, it
+  returns a SINGLE-FLOAT if NUMBER is not already a FLOAT. If OTHER is
+  provided, the result is the same float format as OTHER."
   (declare (explicit-check))
   (if otherp
       (number-dispatch ((number real) (other float))
@@ -729,37 +729,36 @@
                       (/ (coerce signed-num ',format)
                          (coerce den ',format))
                       ;; This algorithm is used by CPython
-                      (dispatch-ratio (x signed-num den)
-                        (let* ((plusp (plusp signed-num))
-                               (num (if plusp signed-num (- signed-num)))
-                               (digits ,(package-symbolicate :sb-vm format '-digits))
-                               (min-exp (- 1 ,(package-symbolicate :sb-vm format '-bias)))
-                               (a-bits (integer-length num))
-                               (b-bits (integer-length den))
-                               (diff (- a-bits b-bits))
-                               (shift (- (max diff (- min-exp 1)) digits 2))
-                               (inexact nil)
-                               (shifted-num (if (minusp shift)
-                                                (ash num (- shift))
-                                                (prog1 (ash num (- shift))
-                                                  (setf inexact (ldb-test (byte shift 0) num))))))
-                          (multiple-value-bind (x rem) (truncate shifted-num den)
-                            (unless (zerop rem)
-                              (setf inexact t))
-                            (let* ((x-bits (integer-length (truly-the (unsigned-byte ,(+ (symbol-value (package-symbolicate :sb-vm format '-digits)) 3))
-                                                                      x)))
-                                   ;; Determine extra bits to round away
-                                   (extra-bits (- (max x-bits (- min-exp shift)) digits))
-                                   (mask (ash 1 (1- extra-bits)))
-                                   (low (logior x (if inexact 1 0))))
-                              (when (and (logtest low mask)
-                                         (logtest low (1- (* 3 mask))))
-                                (incf x mask))
+                      (let* ((plusp (plusp signed-num))
+                             (num (if plusp signed-num (- signed-num)))
+                             (digits ,(package-symbolicate :sb-vm format '-digits))
+                             (min-exp (- 1 ,(package-symbolicate :sb-vm format '-bias)))
+                             (a-bits (integer-length num))
+                             (b-bits (integer-length den))
+                             (diff (- a-bits b-bits))
+                             (shift (- (max diff (- min-exp 1)) digits 2))
+                             (inexact nil)
+                             (shifted-num (if (minusp shift)
+                                              (ash num (- shift))
+                                              (prog1 (ash num (- shift))
+                                                (setf inexact (ldb-test (byte shift 0) num))))))
+                        (multiple-value-bind (x rem) (truncate shifted-num den)
+                          (unless (zerop rem)
+                            (setf inexact t))
+                          (let* ((x-bits (integer-length (truly-the (unsigned-byte ,(+ (symbol-value (package-symbolicate :sb-vm format '-digits)) 3))
+                                                                    x)))
+                                 ;; Determine extra bits to round away
+                                 (extra-bits (- (max x-bits (- min-exp shift)) digits))
+                                 (mask (ash 1 (1- extra-bits)))
+                                 (low (logior x (if inexact 1 0))))
+                            (when (and (logtest low mask)
+                                       (logtest low (1- (* 3 mask))))
+                              (incf x mask))
 
-                              ;; Clear the bits we rounded away
-                              (setf x (logand x (lognot (1- (* 2 mask)))))
-                              (let ((result (scale-float (coerce x ',format) shift)))
-                                (if plusp result (- result))))))))))))
+                            ;; Clear the bits we rounded away
+                            (setf x (logand x (lognot (1- (* 2 mask)))))
+                            (let ((result (scale-float (coerce x ',format) shift)))
+                              (if plusp result (- result)))))))))))
   (def double-float)
   (def single-float))
 
@@ -809,10 +808,32 @@
                       (if (> pexp set)
                           (%make-ratio (ash int (- set))
                                        (let ((shift (- pexp set)))
-                                         (if (< shift sb-vm:n-fixnum-bits)
+                                         (if (< shift sb-vm:n-positive-fixnum-bits)
                                              (ash 1 shift)
                                              (bignum-ashift-left-fixnum 1 shift))))
                           (ash int exp))))
                    (t
                     (ash int exp)))))))
     ((rational) x)))
+
+#-sb-xc-host
+(make-defs (($fun < =))
+  (defun quiet$fun (x y)
+    (declare (explicit-check))
+    (number-dispatch ((x real) (y real))
+      ((single-float single-float)
+       (quiet$fun x y))
+      ((double-float double-float)
+       (quiet$fun x y))
+      ((single-float double-float)
+       (quiet$fun (coerce x 'double-float) y))
+      ((double-float single-float)
+       (quiet$fun x (coerce y 'double-float)))
+      (((foreach single-float double-float) rational)
+       (unless (float-nan-p x)
+         ($fun x y)))
+      ((rational (foreach single-float double-float))
+       (unless (float-nan-p y)
+         ($fun x y)))
+      ((rational rational)
+       ($fun x y)))))

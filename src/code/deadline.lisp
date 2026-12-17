@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -68,13 +68,13 @@
 
 (defmacro with-deadline ((&key seconds override)
                          &body body)
-  "Arranges for a TIMEOUT condition to be signalled if an operation
+  "Arrange for a TIMEOUT condition to be signalled if an operation
 respecting deadlines occurs either after the deadline has passed, or
 would take longer than the time left to complete.
 
-Currently only SLEEP, blocking IO operations, GET-MUTEX, and
-CONDITION-WAIT respect deadlines, but this includes their implicit
-uses inside SBCL itself.
+Currently only SLEEP, blocking IO operations, SB-THREAD:GET-MUTEX, and
+SB-THREAD:CONDITION-WAIT respect deadlines, but this includes their
+implicit uses inside SBCL itself.
 
 Unless OVERRIDE is true, existing deadlines can only be restricted,
 not extended. Deadlines are per thread: children are unaffected by
@@ -110,14 +110,14 @@ Experimental."
 
 (declaim (inline decode-internal-time))
 (defun decode-internal-time (time)
-  "Returns internal time value TIME decoded into seconds and microseconds."
+  "Return internal time value TIME decoded into seconds and microseconds."
   (declare (type internal-time time))
   (multiple-value-bind (sec frac)
       (truncate time internal-time-units-per-second)
     (values sec (* frac sb-unix::microseconds-per-internal-time-unit))))
 
 (defun signal-timeout (datum &rest arguments)
-  "Signals a timeout condition while inhibiting further timeouts due to
+  "Signal a TIMEOUT condition while inhibiting further timeouts due to
 deadlines while the condition is being handled."
   ;; FIXME: Maybe we should make ERROR do WITH-INTERRUPTS instead of
   ;; putting it all over the place (now that we have ALLOW-WITH-INTERRUPTS.)
@@ -170,7 +170,7 @@ CONDITION, or return NIL if the restart is not found."
 
 (declaim (inline relative-decoded-times))
 (defun relative-decoded-times (abs-sec abs-usec)
-  "Returns relative decoded time as two values: difference between
+  "Return relative decoded time as two values: difference between
 ABS-SEC and ABS-USEC and current real time.
 
 If ABS-SEC and ABS-USEC are in the past, 0 0 is returned."
@@ -204,18 +204,19 @@ If ABS-SEC and ABS-USEC are in the past, 0 0 is returned."
                                    boolean))
                 decode-timeout))
 (defun decode-timeout (seconds)
-  "Decodes a relative timeout in SECONDS into five values, taking any
-global deadlines into account: TO-SEC, TO-USEC, STOP-SEC, STOP-USEC,
-DEADLINEP.
+  "Decode a relative timeout in SECONDS into five values, taking any
+global deadlines into account: `TO-SEC`, `TO-USEC`, `STOP-SEC`,
+`STOP-USEC`, `DEADLINEP`.
 
-TO-SEC and TO-USEC indicate the relative timeout in seconds and microseconds.
-STOP-SEC and STOP-USEC indicate the absolute timeout in seconds and
-microseconds. DEADLINEP is true if the returned values reflect a global
-deadline instead of the local timeout indicated by SECONDS.
+`TO-SEC` and `TO-USEC` indicate the relative timeout in seconds and
+microseconds. `STOP-SEC` and `STOP-USEC` indicate the absolute timeout
+in seconds and microseconds. `DEADLINEP` is true if the returned
+values reflect a global deadline instead of the local timeout
+indicated by SECONDS.
 
-If SECONDS is null and there is no global timeout all returned values will be
-null. If a global deadline has already passed when DECODE-TIMEOUT is called,
-it will signal a timeout condition."
+If SECONDS is NIL and there is no global timeout all returned values
+will be NIL. If a global deadline has already passed when
+DECODE-TIMEOUT is called, a TIMEOUT condition is signalled."
   (declare (optimize speed)
            (explicit-check))
   (flet ((return-timeout (timeout deadline signalp)

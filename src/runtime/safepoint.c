@@ -2,7 +2,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -20,7 +20,6 @@
 #include <errno.h>
 #include <sys/types.h>
 #include "runtime.h"
-#include "validate.h"
 #include "thread.h"
 #include "arch.h"
 #include "target-arch-os.h"
@@ -845,10 +844,13 @@ void gc_start_the_world()
 
 # ifdef LISP_FEATURE_WIN32
 
+void wake_socket_select (struct thread*);
+
 void
 wake_thread_io(struct thread * thread)
 {
     SetEvent(thread_private_events(thread,1));
+    wake_socket_select(thread);
     win32_maybe_interrupt_io(thread);
 }
 

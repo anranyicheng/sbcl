@@ -536,7 +536,7 @@
                      (+ ,start +backend-page-bytes+)  ; Skip the core header
                      0                                ; place it anywhere
                      (* ,npages +backend-page-bytes+) ; len
-                     0))
+                     0))                              ; space ID
               ,@body)
          #+win32 (sb-win32::crt-close ,fd)
          (when ,sap-var
@@ -567,7 +567,7 @@
       ;; All words have to be stored since we're creating it from nothing.
       (setf (%vector-raw-bits new 1) runtime-options-magic
             (%vector-raw-bits new 2) 5 ; number of words in this entry
-            (%vector-raw-bits new 4) (extern-alien "thread_control_stack_size" unsigned)
+            (%vector-raw-bits new 4) (extern-alien "thread_control_stack_size" unsigned-int)
             (%vector-raw-bits new 5) (extern-alien "dynamic_values_bytes" (unsigned 32))))
     (setf (%vector-raw-bits new 3) (* new-size 1024 1024))
     new))
@@ -1757,6 +1757,9 @@
 (defun was-visitedp (hashset obj) (gethash (descriptor-bits obj) hashset))
 
 (defun trace-t/nil-symbols (static-constants visitor)
+  (declare (ignorable static-constants visitor))
+  #+arm64 (error "Not implemented")
+  #+x86-64
   (with-pinned-objects (static-constants)
     (let* ((sap (sap+ (vector-sap static-constants) (ash 2 word-shift)))
            ;; TODO: this is correct only because T is known to directly follow the

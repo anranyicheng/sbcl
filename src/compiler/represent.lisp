@@ -7,7 +7,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -319,22 +319,28 @@
 #-c-stack-is-control-stack
 (defun note-number-stack-tn (refs)
   (declare (type (or tn-ref null) refs))
-
   (do ((ref refs (tn-ref-next ref)))
       ((null ref))
-    (let* ((lambda (block-home-lambda
-                    (ir2-block-block
-                     (vop-block (tn-ref-vop ref)))))
+    (let* ((vop (tn-ref-vop ref))
+           (lambda (block-home-lambda (ir2-block-block (vop-block vop))))
            (tails (lambda-tail-set lambda)))
       (flet ((frob (fun)
                (setf (ir2-environment-number-stack-p
-                      (environment-info
-                       (lambda-environment fun)))
+                      (environment-info (lambda-environment fun)))
                      t)))
         (frob lambda)
         (when tails
           (dolist (fun (tail-set-funs tails))
-            (frob fun))))))
+            (frob fun)))
+        ;; A number stack might be allocated for a local call arg but it
+        ;; might be never read in the callee, yet allocate-frame needs
+        ;; to know where to put the argument.
+        ;; TODO: don't issue move-args for such arguments
+        (when (eq (vop-info-move-vop-p (vop-info vop)) :move-arg)
+          (let ((call (vop-node vop)))
+            (when (and (combination-p call)
+                       (eq (combination-kind call) :local))
+              (frob (combination-lambda (vop-node vop)))))))))
 
   (values))
 
@@ -432,6 +438,24 @@
                     :t-ok nil))
           (return info))))))
 
+;;; If we have already coerced TN to SC by TEMPLATE before BEFORE in
+;;; its block and the coercion has not been overwritten since, return
+;;; the coercion TN. Otherwise, return NIL.
+(defun find-earlier-coercion (tn template sc before)
+  (declare (type tn tn) (type vop before))
+  (do ((vop (vop-prev before) (vop-prev vop)))
+      ((null vop) nil)
+    (when (eq (vop-info vop) template)
+      (let ((coerced (tn-ref-tn (vop-results vop))))
+        (when (and (eq (tn-ref-tn (vop-args vop)) tn)
+                   (eq (tn-sc coerced) sc)
+                   (not (tn-ref-next (tn-writes coerced))))
+          (return coerced))))
+    (do ((ref (vop-results vop) (tn-ref-across ref)))
+        ((null ref))
+      (when (eq (tn-ref-tn ref) tn)
+        (return-from find-earlier-coercion nil)))))
+
 ;;; Emit a coercion VOP for OP BEFORE the specified VOP or die trying.
 ;;; SCS is the operand's LOAD-SCS vector, which we use to determine
 ;;; what SCs the VOP will accept. We pick any acceptable coerce VOP,
@@ -472,22 +496,42 @@
                  (let ((res (find-move-vop op-tn write-p sc ptype
                                            #'sc-move-vops)))
                    (when res
-                     (let ((temp (make-representation-tn ptype scn)))
-                       (change-tn-ref-tn op temp)
-                       (cond
-                         ((not write-p)
-                          (or
-                           (coerce-from-constant op temp load-scs)
-                           (emit-move (or (maybe-move-from-fixnum+-1 op-tn temp
-                                                                     op)
-                                          res)
-                                      op-tn temp)))
-                         ((and (null (tn-reads op-tn))
-                               (eq (tn-kind op-tn) :normal)))
-                         (t
-                          (emit-move (or (maybe-move-from-fixnum+-1 temp op-tn op)
-                                         res)
-                                     temp op-tn))))
+                     (cond ((and write-p
+                                 (sc-is op-tn sb-vm::descriptor-reg)
+                                 (let ((boxing-vop (vop-info-boxing-variant (vop-info vop))))
+                                   (when boxing-vop
+                                     (emit-and-insert-vop node
+                                                          block
+                                                          boxing-vop
+                                                          (reference-tn-refs (vop-args vop) nil)
+                                                          (reference-tn-refs (vop-results vop) t)
+                                                          vop)
+                                     (delete-vop vop)
+                                     t))))
+                           ((and (not write-p)
+                                 before
+                                 (>= (vop-info-cost res) *efficiency-note-cost-threshold*)
+                                 (let ((coerced (find-earlier-coercion op-tn res sc before)))
+                                   (when coerced
+                                     (change-tn-ref-tn op coerced)
+                                     t))))
+                           (t
+                            (let ((temp (make-representation-tn ptype scn)))
+                              (change-tn-ref-tn op temp)
+                              (cond
+                                ((not write-p)
+                                 (or
+                                  (coerce-from-constant op-tn op temp load-scs)
+                                  (emit-move (or (maybe-move-from-fixnum+-1 op-tn temp
+                                                                            op)
+                                                 res)
+                                             op-tn temp)))
+                                ((and (null (tn-reads op-tn))
+                                      (eq (tn-kind op-tn) :normal)))
+                                (t
+                                 (emit-move (or (maybe-move-from-fixnum+-1 temp op-tn op)
+                                                res)
+                                            temp op-tn))))))
                      t)))))
       ;; Search the non-stack load SCs first.
       (dotimes (scn sb-vm:sc-number-limit)
@@ -556,6 +600,7 @@
          (how (vop-info-move-args info))
          (args (vop-args vop))
          (fp-tn (tn-ref-tn args))
+         #-c-stack-is-control-stack
          (nfp-tn (if (eq how :local-call)
                      (tn-ref-tn (tn-ref-across args))
                      nil))
@@ -580,8 +625,14 @@
         (change-tn-ref-tn val pass-tn)
         (let* ((this-fp
                  (cond ((or (eq how :fixed)
-                            (not (sc-number-stack-p pass-sc))) fp-tn)
+                            (not (sc-number-stack-p pass-sc)))
+                        fp-tn)
+                       #+c-stack-is-control-stack
+                       (t
+                        (sb-impl::unreachable))
+                       #-c-stack-is-control-stack
                        (nfp-tn)
+                       #-c-stack-is-control-stack
                        (t
                         (aver (eq how :known-return))
                         (setq nfp-tn (make-number-stack-pointer-tn))
@@ -598,12 +649,12 @@
                (new (emit-move-arg-template node block res val-tn this-fp
                                             pass-tn vop))
                (after
-                (cond ((eq how :local-call)
-                       (aver (eq (vop-name prev) 'allocate-frame))
-                       prev)
-                      (prev (vop-next prev))
-                      (t
-                       (ir2-block-start-vop block)))))
+                 (cond ((eq how :local-call)
+                        (aver (eq (vop-name prev) 'allocate-frame))
+                        prev)
+                       (prev (vop-next prev))
+                       (t
+                        (ir2-block-start-vop block)))))
           (coerce-some-operands (vop-args new) pass-tn
                                 (vop-info-arg-load-scs res)
                                 after)
@@ -628,17 +679,19 @@
                                                   ,most-positive-fixnum)))
              (template-or-lose 'sb-vm::move-from-fixnum-1))))))
 
-(defun coerce-from-constant (x-tn-ref y &optional load-scs)
+(defun coerce-from-constant (x x-tn-ref y &optional load-scs)
   (when (and (sc-is y sb-vm::descriptor-reg sb-vm::control-stack)
              (tn-ref-type x-tn-ref))
-    (multiple-value-bind (constantp value) (type-singleton-p (tn-ref-type x-tn-ref))
+    (multiple-value-bind (constantp value) (if (constant-tn-p x)
+                                               (values t (tn-value x))
+                                               (type-singleton-p (tn-ref-type x-tn-ref)))
       (when constantp
         (let ((constant (find-constant value)))
           (cond #+(or arm64 x86-64)
                 ((eql value 0f0)
                  (let* ((tn (tn-ref-tn x-tn-ref))
                         (new-tn (make-tn 0 :constant (tn-primitive-type tn)
-                                         (svref *backend-sc-numbers* sb-vm:immediate-sc-number))))
+                                         (sc-or-lose 'sb-vm::immediate))))
                    (setf (tn-type new-tn) (tn-ref-type x-tn-ref)
                          (tn-leaf new-tn) constant)
                    (change-tn-ref-tn x-tn-ref new-tn)
@@ -776,9 +829,11 @@
 
 ;;; If there's already a move VOP that does the same job
 ;;; jump to it instead.
-(defun reuse-move-coercion (vop coerce x y block)
+(defun reuse-move-coercion (vop coerce x-ref y-ref block)
   (when (>= (vop-info-cost coerce) *efficiency-note-cost-threshold*)
-    (let* ((branch (vop-next vop))
+    (let* ((x (tn-ref-tn x-ref))
+           (y (tn-ref-tn y-ref))
+           (branch (vop-next vop))
            (dest (cond ((not branch)
                         (ir2-block-%label (ir2-block-next block)))
                        ((eq (vop-name branch) 'branch)
@@ -798,17 +853,20 @@
                    (new-y (tn-ref-tn (vop-args existing-vop)))
                    move)
               (when (and (eq dest existing-dest)
+                         (eq (tn-primitive-type x) (tn-primitive-type new-y))
                          (setf move
                                (find-move-vop x nil (tn-sc new-y) (tn-primitive-type new-y) #'sc-move-vops)))
-                (let* ((temp-p (tn-ref-next (tn-reads new-y)))
-                       (temp (if temp-p
-                                 (make-representation-tn (tn-primitive-type new-y)
-                                                         (sc-number (tn-sc new-y)))
-                                 ;; Reuse if nothing else reads from it
-                                 new-y)))
-                  (when temp-p
-                    (emit-move-template (vop-node existing-vop) (vop-block existing-vop) move new-y temp existing-vop)
-                    (change-tn-ref-tn (vop-args existing-vop) temp))
+                (let ((temp (make-representation-tn (tn-primitive-type new-y)
+                                                    (sc-number (tn-sc new-y)))))
+                  (emit-move-template (vop-node existing-vop) (vop-block existing-vop) move new-y temp existing-vop)
+                  (change-tn-ref-tn (vop-args existing-vop) temp)
+                  (setf (tn-ref-type (vop-args existing-vop))
+                        (type-union (tn-ref-type (vop-args existing-vop))
+                                    (tn-ref-type x-ref)))
+                  (setf (tn-ref-type (vop-results existing-vop))
+                        (type-union (tn-ref-type (vop-results existing-vop))
+                                    (tn-ref-type y-ref)))
+
                   (let* ((new-block (split-ir2-block-before existing-vop))
                          (1block (ir2-block-block block)))
 
@@ -843,8 +901,10 @@
       (cond
         ((eq (vop-info-name info) 'move)
          (let* ((args (vop-args vop))
-                (x (tn-ref-tn args))
-                (y (tn-ref-tn (vop-results vop)))
+                (x-ref args)
+                (y-ref (vop-results vop))
+                (x (tn-ref-tn x-ref))
+                (y (tn-ref-tn y-ref))
                 (res (find-move-vop x nil (tn-sc y) (tn-primitive-type y)
                                     #'sc-move-vops)))
 
@@ -852,20 +912,29 @@
                        (eq (tn-kind y) :normal))
                   (delete-vop vop))
                  ((eq res info))
-                 ((coerce-from-constant args y))
+                 ((coerce-from-constant x x-ref y))
                  (res
                   (or
                    (jump-over-move-coercion vop x y block)
-                   (let ((res (or (maybe-move-from-fixnum+-1 x y
-                                                             args)
-                                  res)))
-                     (unless (reuse-move-coercion vop res x y block)
-                       (when (>= (vop-info-cost res)
-                                 *efficiency-note-cost-threshold*)
-                         (maybe-emit-coerce-efficiency-note res args y))
-
-                       (emit-move-template node (vop-block vop) res x y vop)
-                       (delete-vop vop)))))
+                   (let* ((res (or (maybe-move-from-fixnum+-1 x y x-ref)
+                                   res))
+                          (costly (>= (vop-info-cost res)
+                                      *efficiency-note-cost-threshold*))
+                          (coerced (and costly
+                                        (find-earlier-coercion x res (tn-sc y) vop))))
+                     (cond (coerced
+                            (emit-move-template node (vop-block vop)
+                                                (find-move-vop coerced nil (tn-sc y)
+                                                               (tn-primitive-type y)
+                                                               #'sc-move-vops)
+                                                coerced y vop)
+                            (delete-vop vop))
+                           ((reuse-move-coercion vop res x-ref y-ref block))
+                           (t
+                            (when costly
+                              (maybe-emit-coerce-efficiency-note res x-ref y))
+                            (emit-move-template node (vop-block vop) res x y vop)
+                            (delete-vop vop))))))
                  (t
                   (coerce-vop-operands vop)))))
         ((vop-info-move-args info)
@@ -1007,11 +1076,9 @@
                       (cond #+(or arm64 x86-64)
                             ((eql (tn-value tn) 0f0)
                              ;; Can be loaded using just SINGLE-FLOAT-WIDETAG.
-                             (setf (tn-sc tn)
-                                   (svref *backend-sc-numbers* sb-vm:immediate-sc-number)))
+                             (setf (tn-sc tn) (sc-or-lose 'sb-vm::immediate)))
                             (t
-                             (setf (tn-sc tn)
-                                   (svref *backend-sc-numbers* sb-vm:constant-sc-number)
+                             (setf (tn-sc tn) (sc-or-lose 'sb-vm::constant)
                                    (tn-offset tn)
                                    (or (position (tn-leaf tn)
                                                  (ir2-component-constants 2comp))
@@ -1067,5 +1134,6 @@
       (frob ir2-component-normal-tns nil)
       (frob ir2-component-wired-tns t)
       (frob ir2-component-restricted-tns t)
+      (frob ir2-component-alias-tns nil)
       (unwire-nfp-save-tn 2comp component)))
   (values))

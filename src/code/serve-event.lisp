@@ -1,7 +1,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -124,7 +124,7 @@
 
 ;;; Remove an old handler from *descriptor-handlers*.
 (defun remove-fd-handler (handler)
-  "Removes HANDLER from the list of active handlers."
+  "Remove HANDLER from the list of active handlers."
   (filter-handlers (delete handler handlers)))
 
 ;;; Search *descriptor-handlers* for any reference to fd, and nuke 'em.
@@ -258,13 +258,12 @@ waiting."
                                      (+ (* 1000 to-sec) (truncate to-usec 1000))
                                      -1)
                    when (or #+win32 (eq direction :output)
-                            #+win32 (sb-win32:handle-listen fd (or to-sec 0) (or to-usec 0))
+                            #+win32 (sb-win32:handle-listen fd (or to-sec -1) (or to-usec 0))
                             #-win32
                             (sb-unix:unix-simple-poll fd direction to-msec))
                    do (return-from wait-until-fd-usable t)
                    else
-                   do (when to-sec (maybe-update-timeout))
-                   #+win32 (sb-thread:thread-yield)))))))
+                   do (when to-sec (maybe-update-timeout))))))))
 
 ;;; Wait for up to timeout seconds for an event to happen. Make sure all
 ;;; pending events are processed before returning.
@@ -280,11 +279,11 @@ T if SERVE-EVENT did something and NIL if not."
 
 ;;; Serve a single set of events.
 (defun serve-event (&optional timeout)
-  "Receive pending events on all FD-STREAMS and dispatch to the appropriate
-handler functions. If timeout is specified, server will wait the specified
-time (in seconds) and then return, otherwise it will wait until something
-happens. Server returns T if something happened and NIL otherwise. Timeout
-0 means polling without waiting."
+  "Receive pending events on all FD-STREAMs, and dispatch to the
+appropriate handler functions. If timeout is specified, server will
+wait the specified time (in seconds) and then return, otherwise it
+will wait until something happens. Server returns T if something
+happened and NIL otherwise. Timeout 0 means polling without waiting."
   (multiple-value-bind (to-sec to-usec stop-sec stop-usec signalp)
       (decode-timeout timeout)
     (declare (ignore stop-sec stop-usec))

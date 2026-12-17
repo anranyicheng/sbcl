@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -92,7 +92,9 @@
 (define-thread-local *load-pathname* nil)
 #+ansi-compliant-load-truename (define-thread-local *load-truename* nil)
 
-(defvar *default-external-format* :utf-8)
+(defvar *default-external-format* :utf-8
+  "Most functions interacting with external formats (OPEN, notably)
+  use this default.")
 (defvar *default-source-external-format*
   #+win32 '(:default :newline :crlf)
   #-win32 :default)
@@ -130,6 +132,11 @@
 (declaim (type (cons hash-table) *code-coverage-info*))
 
 (define-load-time-global sb-vm::*tls-symbol-map* 0)
+
+(define-load-time-global *setf-fdefinition-hook* nil
+  "A list of functions that (SETF FDEFINITION), (SETF MACRO-FUNCTION),
+  (SETF COMPILER-MACRO-FUNCTION) invoke before storing the
+  new value. The functions take the function name and the new value.")
 
 (in-package "SB-DEBUG")
 

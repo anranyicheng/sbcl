@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -80,10 +80,161 @@
                 (:arg-types ,type ,type)
                 (:results (res :scs ,reg))
                 (:result-types ,type))))
-  (def-move-if move-if/descriptor * (descriptor-reg any-reg zero))
-  (def-move-if move-if/word (:or unsigned-num signed-num) (unsigned-reg signed-reg zero))
   (def-move-if move-if/char character (character-reg zero))
   (def-move-if move-if/sap system-area-pointer (sap-reg zero)))
+
+(flet ((value (tn &optional fixnum)
+         (cond ((location= tn zr-tn)
+                0)
+               ((constant-tn-p tn)
+                (let ((v (tn-value tn)))
+                  (and (integerp v)
+                       (if fixnum
+                           (fixnumize v)
+                           v)))))))
+  (define-vop (move-if/descriptor)
+    (:args (then :scs (descriptor-reg any-reg zero (immediate
+                                                    (fixnump (tn-value tn)))))
+           (else :scs (descriptor-reg any-reg zero (immediate
+                                                    (let* ((then (tn-ref-tn (vop-args sb-assem::*current-vop*)))
+                                                           (else (tn-value tn))
+                                                           (then (value then)))
+                                                      (and (fixnump else)
+                                                           (or (not then)
+                                                               (zerop then)
+                                                               (and (/= else then)
+                                                                    (= (abs else) (abs then))))))))))
+
+    (:results (res :scs (descriptor-reg any-reg)))
+    (:info flags)
+    (:generator 0
+      (let* ((flags (conditional-flags-flags flags))
+             (not-p (eq (first flags) 'not)))
+        (when not-p (pop flags))
+        (aver (not (rest flags)))
+        (setf flags (if not-p
+                        (negate-condition (car flags))
+                        (car flags)))
+        (let ((then-value (value then t))
+              (else-value (value else t)))
+          (cond ((and then-value else-value
+                      (let* ((min (min else-value then-value))
+                             (max (max else-value then-value)))
+                        (cond ((= (abs else-value) (abs then-value))
+                               (load-immediate-word tmp-tn max)
+                               (inst cneg res tmp-tn (if (= min then-value)
+                                                         flags
+                                                         (negate-condition flags)))
+                               t)))))
+                (t
+                 (cond ((and then-value
+                             (not (eql then-value 0)))
+                        (setf then (load-immediate-word tmp-tn then-value)))
+                       ((and else-value
+                             (not (eql else-value 0)))
+                        (setf else (load-immediate-word tmp-tn else-value))))
+                 (inst csel res then else flags)))))))
+
+  (define-vop (move-if/word)
+    (:args (then :scs (unsigned-reg signed-reg zero immediate))
+           (else :scs (unsigned-reg signed-reg zero (immediate
+                                                     (let* ((then (tn-ref-tn (vop-args sb-assem::*current-vop*)))
+                                                            (else (tn-value tn))
+                                                            (then (value then)))
+                                                       (or (not then)
+                                                           (zerop then)
+                                                           (or (= then 1) (= else 1)
+                                                               (= then -1) (= else -1))
+                                                           (= (abs (- else then)) 1)
+                                                           (and (/= else then)
+                                                                (= (abs else) (abs then)))
+                                                           (= (ldb (byte 64 0) else)
+                                                              (ldb (byte 64 0) (lognot then)))))))))
+    (:arg-types (:or unsigned-num signed-num) (:or unsigned-num signed-num))
+    (:results (res :scs (unsigned-reg signed-reg)))
+    (:result-types (:or unsigned-num signed-num))
+    (:info flags)
+    (:generator 0
+      (let* ((flags (conditional-flags-flags flags))
+             (not-p (eq (first flags) 'not)))
+        (when not-p (pop flags))
+        (aver (not (rest flags)))
+        (setf flags (if not-p
+                        (negate-condition (car flags))
+                        (car flags)))
+        (let ((then-value (value then))
+              (else-value (value else)))
+          (cond ((and then-value else-value
+                      (let ((min (min else-value then-value))
+                            (max (max else-value then-value)))
+                        (cond ((= then-value else-value)
+                               (load-immediate-word res then-value)
+                               t)
+                              ((and (= min 0)
+                                    (= max 1))
+                               (inst cset res (if (= max then-value)
+                                                  flags
+                                                  (negate-condition flags)))
+                               t)
+                              ((and (= min -1)
+                                    (= max 0))
+                               (inst csetm res (if (= min then-value)
+                                                   flags
+                                                   (negate-condition flags)))
+                               t)
+                              ((= max (1+ min))
+                               (load-immediate-word tmp-tn min)
+                               (inst cinc res tmp-tn (if (= max then-value)
+                                                         flags
+                                                         (negate-condition flags)))
+                               t)
+                              ((= (abs else-value) (abs then-value))
+                               (load-immediate-word tmp-tn max)
+                               (inst cneg res tmp-tn (if (= min then-value)
+                                                         flags
+                                                         (negate-condition flags)))
+                               t)
+                              ((= else-value 1)
+                               (load-immediate-word tmp-tn then-value)
+                               (inst csinc res tmp-tn zr-tn flags)
+                               t)
+                              ((= then-value 1)
+                               (load-immediate-word tmp-tn else-value)
+                               (inst csinc res tmp-tn zr-tn (negate-condition flags))
+                               t)
+                              ((= else-value -1)
+                               (load-immediate-word tmp-tn then-value)
+                               (inst csinv res tmp-tn zr-tn flags)
+                               t)
+                              ((= then-value -1)
+                               (load-immediate-word tmp-tn else-value)
+                               (inst csinv res tmp-tn zr-tn (negate-condition flags))
+                               t)
+                              ((= (ldb (byte 64 0) else-value)
+                                  (ldb (byte 64 0) (lognot then-value)))
+                               (load-immediate-word tmp-tn then-value)
+                               (inst cinv res tmp-tn (negate-condition flags))
+                               t)))))
+                ((eql else-value 1)
+                 (inst csinc res then zr-tn flags)
+                 t)
+                ((eql then-value 1)
+                 (inst csinc res else zr-tn (negate-condition flags))
+                 t)
+                ((eql else-value -1)
+                 (inst csinv res then zr-tn flags)
+                 t)
+                ((eql then-value -1)
+                 (inst csinv res else zr-tn (negate-condition flags))
+                 t)
+                (t
+                 (cond ((and then-value
+                             (not (eql then-value 0)))
+                        (setf then (load-immediate-word tmp-tn then-value)))
+                       ((and else-value
+                             (not (eql else-value 0)))
+                        (setf else (load-immediate-word tmp-tn else-value))))
+                 (inst csel res then else flags))))))))
 
 (define-vop (move-if/double move-if)
   (:args (then :scs (double-reg)) (else :scs (double-reg)))
@@ -115,27 +266,27 @@
 
 (define-vop (if-eq)
   (:args (x :scs (any-reg descriptor-reg))
-         (y :scs (any-reg descriptor-reg)
-            :load-if (sc-case y
-                       ((any-reg descriptor-reg))
-                       (immediate
-                        (not (or
-                              (eql (tn-value y) 0f0)
-                              (and (integerp (tn-value y))
-                                   (abs-add-sub-immediate-p (fixnumize (tn-value y)))))))
-                       (t t))))
+         (y :scs (any-reg descriptor-reg
+                          (immediate
+                           (let ((v (tn-value tn)))
+                             (or (eql v 0f0)
+                                 (and (fixnump v)
+                                      (or (= v most-negative-fixnum)
+                                          (abs-add-sub-immediate-p (fixnumize v))
+                                          (and (sb-c::type-not-other-pointer-p
+                                                (tn-ref-type (vop-args sb-assem::*current-vop*)))
+                                               (= v most-positive-fixnum))))))))))
   (:arg-refs x-ref)
   (:vop-var vop)
   (:conditional :eq)
-  (:policy :fast-safe)
   (:translate eq)
-  (:generator 7
+  (:generator 2
     (let ((value (sc-case y
                    (immediate
                     (let ((value (tn-value y)))
-                     (if (eql value 0f0)
-                         single-float-widetag
-                         (fixnumize (tn-value y)))))
+                      (if (eql value 0f0)
+                          single-float-widetag
+                          (fixnumize (tn-value y)))))
                    (t y))))
       (cond ((and
               (location= y null-tn)
@@ -150,6 +301,13 @@
                   (0
                    (inst tst x (ash 1 bit))
                    t)))))
+            ;; Find some extreme values by detecting overflow
+            ((eql value (ash -1 63))
+             (inst cmp zr-tn x)
+             (change-vop-flags vop '(:vs)))
+            ((eql value (fixnumize most-positive-fixnum))
+             (inst cmn x (fixnumize 1))
+             (change-vop-flags vop '(:vs)))
             ((or (not (integerp value))
                  (add-sub-immediate-p value))
              (inst cmp x value))
@@ -162,34 +320,40 @@
              `(define-vop (,eq-name ,eql-name)
                 (:translate eq)
                 (:variant-cost ,cost))))
-  (def fast-if-eq-character fast-char=/character 3)
-  (def fast-if-eq-character/c fast-char=/character/c 2)
-  (def fast-if-eq-integer/c fast-if-eql-integer/c 2)
-  (def fast-if-eq-signed fast-if-eql/signed 5)
-  (def fast-if-eq-unsigned fast-if-eql/unsigned 5))
+  (def if-eq-character char=/character 2)
+  (def if-eq-character/c char=/character/c 1)
+  (def if-eq-integer/c if-eql-integer/c 1)
+  (def if-eq-signed if-eql/signed 5)
+  (def if-eq-unsigned if-eql/unsigned 5)
+  (def if-eq/s128-unsigned if-eql/s128-unsigned 8)
+  (def if-eq/unsigned-s128 if-eql/unsigned-s128 8)
+  (def if-eq/s128-signed if-eql/s128-signed 9)
+  (def if-eq/signed-s128 if-eql/signed-s128 9))
 
 (define-vop (jump-table)
   (:args (index :scs (signed-reg unsigned-reg any-reg)
+                :sc-costs (any-reg 1)
                 :target offset))
   (:info targets otherwise min max)
-  (:temporary (:sc unsigned-reg) table)
-  (:temporary (:sc any-reg :from (:argument 0)) offset)
+  (:temporary (:sc any-reg :from (:argument 0)
+               :unused-if (zerop min)) offset)
+  (:tag (:untagged))
   (:generator 0
     (let ((fixnump (sc-is index any-reg)))
       (flet ((fix (x)
                (if fixnump
                    (fixnumize x)
                    x)))
-        (inst adr table (cdr (register-inline-constant :jump-table (coerce targets 'vector))))
         (unless (zerop min)
           (inst add-sub offset index (- (fix min)))
           (setf index offset))
         (when otherwise
           (inst cmp index (add-sub-immediate (fix (- max min))))
           (inst b :hi otherwise))
+        (inst adr tmp-tn (cdr (register-inline-constant :jump-table (coerce targets 'vector))))
         (cond (fixnump
-               (inst add table table (lsl index (- word-shift n-fixnum-tag-bits)))
-               (inst ldr table (@ table)))
+               (inst add tmp-tn tmp-tn (lsl index (- word-shift n-fixnum-tag-bits)))
+               (inst ldr tmp-tn (@ tmp-tn)))
               (t
-               (inst ldr table (@ table (extend index :lsl word-shift)))))
-        (inst br table)))))
+               (inst ldr tmp-tn (@ tmp-tn (extend index :lsl word-shift)))))
+        (inst br tmp-tn)))))

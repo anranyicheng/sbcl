@@ -1,7 +1,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -235,6 +235,9 @@
     (t
      (%simple-fun-arglist (%fun-fun function)))))
 
+;; Ok then,
+;; https://github.com/melisgl/autoload/blob/98e6958511f5cd7e0bb222e822adf46702b4b028/src/autoload.lisp#L313
+;; says "The SETF has been removed. Hopefully, it'll be reinstated."
 (defun (setf %fun-lambda-list) (new-value function)
   (typecase function
     (interpreted-function
@@ -243,7 +246,6 @@
            new-value)
      #+sb-eval
      (setf (sb-eval:interpreted-function-debug-lambda-list function) new-value))
-    ;; FIXME: Eliding general funcallable-instances for now.
     ((or simple-fun closure)
      (setf (%simple-fun-arglist (%fun-fun function)) new-value)))
   new-value)
@@ -293,7 +295,9 @@
     (interpreted-function (sb-interpreter:%fun-ftype function))
     (t (%simple-fun-type (%fun-fun function)))))
 
-(defun sb-c::ftype-from-definition (name)
+(defun ftype-from-definition (name)
+  (when (typep name '(cons (eql specialized-xep)))
+    (return-from ftype-from-definition (specifier-type `(function ,@(cddr name)))))
   (let ((function (fboundp name)))
     (cond
       ((not function)
@@ -304,16 +308,19 @@
        ;; (warn "ftype-from-fdefn called on macro ~s" name)
        (specifier-type '(function (t t) t)))
       (t
-        ;; Never signal the PARSE-UNKNOWN-TYPE condition.
-        ;; This affects 2 regression tests, both very contrived:
-        ;;  - in defstruct.impure ASSERT-ERROR (BUG127--FOO (MAKE-BUG127-E :FOO 3))
-        ;;  - in compiler.impure at :IDENTIFY-SUSPECT-VOPS
-        (let* ((ftype (%fun-ftype function))
-               (context
+       ;; Never signal the PARSE-UNKNOWN-TYPE condition.
+       ;; This affects 2 regression tests, both very contrived:
+       ;;  - in defstruct.impure ASSERT-ERROR (BUG127--FOO (MAKE-BUG127-E :FOO 3))
+       ;;  - in compiler.impure at :IDENTIFY-SUSPECT-VOPS
+       (let* ((ftype (%fun-ftype function))
+              (context
                 (sb-kernel::make-type-context
                  ftype nil sb-kernel::+type-parse-signal-inhibit+)))
-          (declare (dynamic-extent context))
-          (values (sb-kernel::basic-parse-typespec ftype context)))))))
+         (declare (dynamic-extent context))
+         (handler-case
+             (values (sb-kernel::basic-parse-typespec ftype context))
+           ((or sb-c:compiler-error error) ()
+             (specifier-type 'function))))))))
 
 ;;; Return the lambda expression for SIMPLE-FUN if compiled to memory
 ;;; and rentention of forms was enabled via the EVAL-STORE-SOURCE-FORM policy

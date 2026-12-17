@@ -11,7 +11,7 @@
 ;;;; supported all the environments implied by the reader conditionals
 ;;;; in the source code (e.g. #+CLOE-RUNTIME) before that
 ;;;; modification, it sure doesn't now. It might perhaps, by blind
-;;;; luck, be appropriate for some other CMU-CL-derived system, but
+;;;; luck, be appropriate for some other CMUCL-derived system, but
 ;;;; really it only attempts to be appropriate for SBCL.
 
 ;;;; This software is derived from software originally released by the
@@ -961,7 +961,13 @@ code to be loaded.
             ;; longer be empty and the compiler won't produce
             ;; warnings.
             type)
+           #+sb-xc-host
            ((sb-xc:typep init type)
+            type)
+           #-sb-xc-host
+           ((let ((ctype (specifier-type type)))
+              (and (not (contains-unknown-type-p ctype))
+                   (%%typep init ctype)))
             type)
            ((sb-xc:typep init '(simple-array * (*)))
             ;; The cross-compiler must not inquire of the host
@@ -1980,9 +1986,9 @@ code to be loaded.
                            *loop-ansi-universe*))
 
 (sb-xc:defmacro loop-finish ()
-  "Cause the iteration to terminate \"normally\", the same as implicit
-termination by an iteration driving clause, or by use of WHILE or
-UNTIL -- the epilogue code (if any) will be run, and any implicitly
+  "Terminate the iteration \"normally\", the same as implicit
+termination by an iteration driving clause, or by use of `WHILE` or
+`UNTIL` -- the epilogue code (if any) will be run, and any implicitly
 collected result will be returned as the value of the LOOP."
   '(go end-loop))
 

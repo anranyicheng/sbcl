@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -70,7 +70,7 @@
 ;;; done on the basis of the primitive types of the operands, and the
 ;;; primitive type of a value is used to constrain the possible
 ;;; representations of that value.
-(defstruct (primitive-type (:constructor make-primitive-type (name scs specifier))
+(defstruct (primitive-type (:constructor make-primitive-type (name scs specifier scs-mask allowed-scs-mask))
                            (:copier nil)
                            (:predicate nil))
   ;; the name of this PRIMITIVE-TYPE
@@ -78,6 +78,8 @@
   ;; a list of the SC numbers for all the SCs that a TN of this type
   ;; can be allocated in
   (scs nil :type list :read-only t)
+  (scs-mask 0 :type (unsigned-byte #.sb-vm:sc-number-limit) :read-only t)
+  (allowed-scs-mask 0 :type (unsigned-byte #.sb-vm:sc-number-limit) :read-only t)
   ;; the Lisp type equivalent to this type. If this type could never be
   ;; returned by PRIMITIVE-TYPE, then this is the NIL (or empty) type.
   ;; TYPE-SPECIFIER is too general - this doesn't allow CLASS/CLASSOID.
@@ -85,6 +87,12 @@
 
 (defprinter (primitive-type)
   name)
+
+(!set-load-form-method primitive-type (:xc :target)
+                       (lambda (sc env)
+                         (declare (ignore env))
+                         `(locally (declare (notinline primitive-type-or-lose))
+                            (primitive-type-or-lose ',(primitive-type-name sc)))))
 
 ;;;; IR1 annotations used for IR2 conversion
 
@@ -244,7 +252,10 @@
   ;;
   ;; If this is :STACK, then this LVAR represents the stack pointer
   ;; used to undo stack allocation of dynamic extent objects.
-  (kind :fixed :type (member :delayed :fixed :unknown :unused :stack))
+  ;;
+  ;; :DIRECT means it's between (mv-call x (uknown-call))
+  (kind :fixed :type (member :delayed :fixed :unknown :unused :stack :pass-through
+                             :direct))
   ;; The primitive-type of the first value of this LVAR. This is
   ;; primarily for internal use during LTN, but it also records the
   ;; type restriction on delayed references. In multiple-value
@@ -459,7 +470,9 @@
   old-fp
   return-pc
   return-pc-pass
-  closure-save-tn)
+  closure-save-tn
+  #-c-stack-is-control-stack
+  number-stack-p)
 
 ;;; A RETURN-INFO is used by GTN to represent the return strategy and
 ;;; locations for all the functions in a given TAIL-SET. It is stored
@@ -499,19 +512,12 @@
   (home nil :type (or tn null) :read-only t)
   ;; the saved control stack pointer
   (save-sp nil :type (or tn null) :read-only t)
-  ;; the list of dynamic state save TNs
-  #-unbind-in-unwind
-  (dynamic-state (list* (make-stack-pointer-tn)
-                        (make-dynamic-state-tns))
-                 :type list)
   ;; the target label for NLX entry
   (target (gen-label) :type label :read-only t)
   (block-tn nil :type (or tn null) :read-only t))
 (defprinter (ir2-nlx-info)
   home
-  save-sp
-  #-unbind-in-unwind
-  dynamic-state)
+  save-sp)
 
 ;;;; VOPs and templates
 
@@ -675,7 +681,7 @@
   ;;    used by NLX entry vops.
   ;; -- If :COMPUTE-ONLY, just compute the save set, don't do any saving.
   ;;    This is used to get the live variables for debug info.
-  (save-p nil :type (member t nil :force-to-stack :compute-only))
+  (save-p nil :type (member t nil :force-to-stack :compute-only #+sb-simd-pack-512 :avx512))
   ;; info for automatic emission of move-arg VOPs by representation
   ;; selection. If NIL, then do nothing special. If non-null, then
   ;; there must be a more arg. Each more arg is moved to its passing
@@ -745,8 +751,14 @@
   (gc-barrier nil)
   (translate nil)
   ;; A bit mask of arguments for which this VOP checks the type
-  (check-type 0 :type fixnum))
-(!set-load-form-method vop-info (:xc :target) :ignore-it)
+  (check-type 0 :type fixnum)
+  (boxing-variant nil :type (or null vop-info))
+  ;; Which args prefer the same tagging as the results?
+  (related-args -1 :type fixnum)
+  ;; :commutative is for multiplication, where it can be (* tagged untagged) => tagged
+  (tag nil :type (member nil :tagged :untagged :commutative))
+  (arg-tags 0 :type (unsigned-byte 32))
+  (result-tags 0 :type fixnum))
 
 (declaim (inline vop-name))
 (defun vop-name (vop)
@@ -824,12 +836,7 @@
   ;; the number of elements in the SB. If finite, this is the total
   ;; size. If unbounded, this is the size that the SB is initially
   ;; allocated at.
-  (size 0 :type index :read-only t))
-
-;;; A FINITE-SB holds information needed by the packing algorithm for
-;;; finite SBs.
-(defstruct (finite-sb-template (:include storage-base) (:copier nil)
-                               (:predicate nil) (:conc-name finite-sb-))
+  (size 0 :type index :read-only t)
   ;; for indirecting access of read/write slots of this SB into
   ;; a proxy object specific to one compiler invocation.
   (index 0 :type (mod #+sb-xc-host 8 ; arbitrary limit
@@ -840,6 +847,15 @@
   ;; current-size must always be a multiple of this. It is assumed
   ;; to be a power of two.
   (size-alignment 1 :type index :read-only t))
+
+(!set-load-form-method storage-base (:xc #+sb-devel :target)
+                       (lambda (sc env)
+                         (declare (ignore env))
+                         `(locally (declare (notinline sb-or-lose))
+                            (sb-or-lose ',(sb-name sc)))))
+
+;;; A FINITE-SB holds information needed by the packing algorithm for
+;;; finite SBs.
 (defstruct (finite-sb (:copier nil) (:predicate nil) (:conc-name fsb-)
                       (:constructor make-finite-sb (conflicts always-live live-tns)))
   ;; the number of locations currently allocated in this SB
@@ -868,7 +884,7 @@
   ;; length was used on the previously packed component.
   (last-block-count 0 :type index)
   (wired-map 0 :type sb-vm:finite-sc-offset-map))
-(declaim (freeze-type storage-base finite-sb-template finite-sb))
+(declaim (freeze-type storage-base finite-sb))
 
 ;;; Give this a per-thread initial value so that it can be declaimed ALWAYS-BOUND.
 ;;; The compiler will never see that value. It does not have to be type-correct,
@@ -878,42 +894,43 @@
 
 ;;; All these are SETFable
 (defmacro finite-sb-current-size (sb)
-  `(fsb-current-size (svref *finite-sbs* (finite-sb-index ,sb))))
+  `(fsb-current-size (truly-the finite-sb (svref *finite-sbs* (sb-index ,sb)))))
 (defmacro finite-sb-last-offset (sb)
-  `(fsb-last-offset (svref *finite-sbs* (finite-sb-index ,sb))))
+  `(fsb-last-offset (truly-the finite-sb (svref *finite-sbs* (sb-index ,sb)))))
 (defmacro finite-sb-conflicts (sb)
-  `(fsb-conflicts (svref *finite-sbs* (finite-sb-index ,sb))))
+  `(fsb-conflicts (truly-the finite-sb (svref *finite-sbs* (sb-index ,sb)))))
 (defmacro finite-sb-always-live (sb)
-  `(fsb-always-live (svref *finite-sbs* (finite-sb-index ,sb))))
+  `(fsb-always-live (truly-the finite-sb (svref *finite-sbs* (sb-index ,sb)))))
 (defmacro finite-sb-wired-map (sb)
-  `(fsb-wired-map (svref *finite-sbs* (finite-sb-index ,sb))))
+  `(fsb-wired-map (truly-the finite-sb (svref *finite-sbs* (sb-index ,sb)))))
 
 (defmacro finite-sb-live-tns (sb)
-  `(fsb-live-tns (svref *finite-sbs* (finite-sb-index ,sb))))
+  `(fsb-live-tns (truly-the finite-sb (svref *finite-sbs* (sb-index ,sb)))))
 (defmacro finite-sb-last-block-count (sb)
-  `(fsb-last-block-count (svref *finite-sbs* (finite-sb-index ,sb))))
+  `(fsb-last-block-count (truly-the finite-sb (svref *finite-sbs* (sb-index ,sb)))))
 
 ;;; the STORAGE-CLASS structure holds the storage base that storage is allocated
 ;;; in and information used to select locations within the SB
 (defstruct (storage-class (:conc-name "SC-") (:copier nil) (:predicate nil))
   ;; name, for printing and reference
-  (name nil :type symbol)
+  (name nil :type symbol :read-only t)
   ;; the number used to index SC cost vectors
-  (number 0 :type sc-number)
+  (number 0 :type sc-number :read-only t)
   ;; the storage base that this SC allocates storage from
-  (sb nil :type (or storage-base null))
+  (sb (missing-arg) :type storage-base :read-only t)
   ;; the size of elements in this SC, in units of locations in the SB
-  (element-size 0 :type index)
+  (element-size 0 :type index :read-only t)
   ;; if our SB is finite, a vector of the locations in this SC
   (locations (missing-arg) :type sc-locations :read-only t)
   ;; information for the assembler when moving to/from the locations
   (operand-size nil :type (or null keyword) :read-only t)
   ;; a list of the alternate (save) SCs for this SC
-  (alternate-scs nil :type list)
+  (alternate-scs nil :type list :read-only t)
   ;; a list of the constant SCs that can me moved into this SC
-  (constant-scs nil :type list)
+  (constant-scs nil :type list :read-only t)
+  (unbounded-alternate-sc nil :type (or null storage-class) :read-only t)
   ;; true if the values in this SC needs to be saved across calls
-  (save-p nil :type boolean)
+  (save-p nil :type boolean :read-only t)
   ;; vectors mapping from SC numbers to information about how to load
   ;; from the index SC to this one. MOVE-FUNS holds the names of
   ;; the functions used to do loading, and LOAD-COSTS holds the cost
@@ -921,9 +938,11 @@
   ;; then the entries are NIL. LOAD-COSTS is initialized to have a 0
   ;; for this SC.
   (move-funs (make-array sb-vm:sc-number-limit :initial-element nil)
-             :type sc-vector)
+             :type sc-vector
+             :read-only t)
   (load-costs (make-array sb-vm:sc-number-limit :initial-element nil)
-              :type sc-vector)
+              :type sc-vector
+              :read-only t)
   ;; a vector mapping from SC numbers to possibly
   ;; representation-specific move and coerce VOPs. Each entry is a
   ;; list of VOP-INFOs for VOPs that move/coerce an object in the
@@ -943,30 +962,48 @@
   ;; already be live TNs wired in those locations holding the values
   ;; that we are setting up for unknown-values return.
   (move-vops (make-array sb-vm:sc-number-limit :initial-element nil)
-             :type sc-vector)
+             :type sc-vector
+             :read-only t)
   ;; the costs corresponding to the MOVE-VOPS. Separate because this
   ;; info is needed at meta-compile time, while the MOVE-VOPs don't
   ;; exist till load time. If no move is defined, then the entry is
   ;; NIL.
   (move-costs (make-array sb-vm:sc-number-limit :initial-element nil)
-              :type sc-vector)
+              :type sc-vector
+              :read-only t)
   ;; similar to Move-VOPs, except that we only ever use the entries
   ;; for this SC and its alternates, since we never combine complex
   ;; representation conversion with argument passing.
   (move-arg-vops (make-array sb-vm:sc-number-limit :initial-element nil)
-                 :type sc-vector)
+                 :type sc-vector
+                 :read-only t)
+  #-c-stack-is-control-stack
   ;; true if this SC or one of its alternates in in the NUMBER-STACK SB.
-  (number-stack-p nil :type boolean)
+  (number-stack-p nil :type boolean :read-only t)
   ;; alignment restriction. The offset must be an even multiple of this.
   ;; this must be a power of two.
-  (alignment 1 :type (and index (integer 1)))
+  (alignment 1 :type (and index (integer 1)) :read-only t)
   ;; a vector of locations that we avoid packing in during normal
   ;; register allocation to ensure that these locations will be free
   ;; for operand loading. This prevents load-TN packing from thrashing
   ;; by spilling a lot.
   (reserve-locations (missing-arg) :type sc-locations :read-only t))
+
+(!set-load-form-method storage-class (:xc :target)
+                       (lambda (sc env)
+                         (declare (ignore env))
+                         `(locally (declare (notinline sc-or-lose))
+                            (sc-or-lose ',(sc-name sc)))))
+
 (defprinter (storage-class :conc-name "SC-")
   name)
+
+#+c-stack-is-control-stack
+(declaim (inline sc-number-stack-p))
+#+c-stack-is-control-stack
+(defun sc-number-stack-p (sc)
+  (the storage-class sc)
+  nil)
 
 ;;;; TNs
 

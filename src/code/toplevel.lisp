@@ -5,7 +5,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -30,17 +30,31 @@
 (defun userinit-pathname ()
   (merge-pathnames ".sbclrc" (user-homedir-pathname)))
 
-(define-load-time-global *sysinit-pathname-function* #'sysinit-pathname
-  "Designator for a function of zero arguments called to obtain a
-pathname designator for the default sysinit file, or NIL. If the
-function returns NIL, no sysinit file is used unless one has been
-specified on the command-line.")
+(define-load-time-global *sysinit-pathname-function* nil
+    "Controls the sysinit file defaulting of the
+SB-MANUAL:@DEFAULT-TOPLEVEL. This is NIL or a designator for a
+function of zero arguments.
 
-(define-load-time-global *userinit-pathname-function* #'userinit-pathname
-  "Designator for a function of zero arguments called to obtain a
-pathname designator or a stream for the default userinit file, or NIL.
-If the function returns NIL, no userinit file is used unless one has
-been specified on the command-line.")
+- If NIL, the default behavior described in
+  SB-MANUAL:@INITIALIZATION-FILES is in effect.
+
+- If a function, it is called by the default toplevel to obtain a
+  pathname designator for the default sysinit file or NIL. If the
+  function returns NIL, no sysinit file is used unless one has been
+  specified on the command line.")
+
+(define-load-time-global *userinit-pathname-function* nil
+    "Controls the userinit file defaulting of the
+SB-MANUAL:@DEFAULT-TOPLEVEL. This is NIL or a designator for a
+function of zero arguments.
+
+- If NIL, the default behavior described in
+  SB-MANUAL:@INITIALIZATION-FILES is in effect.
+
+- If a function, it is called by the default toplevel to obtain a
+  pathname designator for the default userinit file or NIL. If the
+  function returns NIL, no userinit file is used unless one has been
+  specified on the command line.")
 
 
 ;;;; miscellaneous utilities for working with with TOPLEVEL
@@ -182,16 +196,17 @@ means to wait indefinitely.")
   (declare (muffle-conditions compiler-note))
   ;; KLUDGE: This whole thing to avoid consing floats
   (flet ((split-float ()
-           (let ((whole-seconds (truly-the fixnum (%unary-truncate seconds))))
+           (let ((whole-seconds (truncate seconds)))
              (values whole-seconds
-                     (truly-the (integer 0 #.(expt 10 9))
-                                (%unary-truncate (* (- seconds (float whole-seconds seconds))
-                                                    1f9)))))))
+                     (truncate (* (- seconds (float whole-seconds seconds))
+                                  1f9))))))
     (declare (inline split-float))
     (typecase seconds
-      ((single-float 0f0 #.(float most-positive-fixnum 1f0))
+      (fixnum
+       (values seconds 0))
+      ((single-float 0f0 #.sb-kernel::most-positive-fixnum-single-float)
        (split-float))
-      ((double-float 0d0 #.(float most-positive-fixnum 1d0))
+      ((double-float 0d0 #.sb-kernel::most-positive-fixnum-double-float)
        (split-float))
       (ratio
        (split-ratio-for-sleep seconds))
@@ -234,8 +249,8 @@ means to wait indefinitely.")
   (sb-win32:millisleep (truncate (* seconds 1000))))
 
 (defun sleep (seconds)
-  "This function causes execution to be suspended for SECONDS. SECONDS may be
-any non-negative real number."
+  "Suspend execution of the current thread for SECONDS.
+SECONDS may be any non-negative real number."
   (declare (explicit-check))
   (when (or (not (realp seconds))
             (minusp seconds))
@@ -417,9 +432,22 @@ any non-negative real number."
     "--end-runtime-options" "--merge-core-pages" "--no-merge-core-pages")
   #'equalp)
 
+(defvar *posix-argv*)
+(setf
+ (documentation '*posix-argv* 'variable)
+ "A list of strings related to the UNIX command line (`argv` in \\C).
+
+ SB-MANUAL:@RUNTIME-OPTIONS are processed and removed by the runtime.
+ The default toplevel also removes SB-MANUAL:@TOPLEVEL-OPTIONS that it
+ processes.")
+
 ;;; the default system top level function
 (defun toplevel-init ()
   (/show0 "entering TOPLEVEL-INIT")
+  ;; If we couldn't decode argv, there will be a warning to process,
+  ;; and we'll drop into a vanilla REPL.
+  (when (null *posix-argv*)
+    (finish-initialization-warnings))
   (let ( ;; value of --sysinit option
         (sysinit nil)
         ;; t if --no-sysinit option given
@@ -533,6 +561,17 @@ any non-negative real number."
                         (return)))))))
     (/show0 "done with LOOP WHILE OPTIONS DO in TOPLEVEL-INIT")
 
+    ;; Let the author of a script decide if their program will tell
+    ;; its user about non-fatal Lisp initialization issues. (We could
+    ;; do this for other toplevel flag combinations; I just don't know
+    ;; what connotations people read into differences among
+    ;;   sbcl --script file
+    ;;   sbcl ... --non-interactive --load file
+    ;;   sbcl ... --noprint < file
+    ;; etc.)
+    (unless script
+      (finish-initialization-warnings))
+
     ;; Delete all the options that we processed, so that only
     ;; user-level options are left visible to user code.
     (when *posix-argv*
@@ -575,9 +614,13 @@ any non-negative real number."
                                       "The specified ~A file ~A was not found."
                                       kind specified-pathname)))))))
             (unless no-sysinit
-              (process-init-file "sysinit" sysinit *sysinit-pathname-function*))
+              (process-init-file "sysinit" sysinit
+                                 (or *sysinit-pathname-function*
+                                     #'sysinit-pathname)))
             (unless no-userinit
-              (process-init-file "userinit" userinit *userinit-pathname-function*))
+              (process-init-file "userinit" userinit
+                                 (or *userinit-pathname-function*
+                                     #'userinit-pathname)))
             (when finally-quit
               (push (list :quit) reversed-options))
             (process-eval/load-options (nreverse reversed-options))
@@ -607,7 +650,7 @@ any non-negative real number."
 
     (/show0 "falling into TOPLEVEL-REPL from TOPLEVEL-INIT")
     (toplevel-repl noprint)
-    ;; (classic CMU CL error message: "You're certainly a clever child.":-)
+    ;; (classic CMUCL error message: "You're certainly a clever child.":-)
     (critically-unreachable "after TOPLEVEL-REPL")))
 
 ;;; hooks to support customized toplevels like ACL-style toplevel from

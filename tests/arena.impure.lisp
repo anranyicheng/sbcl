@@ -392,6 +392,14 @@
       (assert (< frac 1))))))
 
 (test-util:with-test (:name :thread-arena-inheritance)
+  (setq sb-thread::*arena-inheritance* nil) ; set it to NOT the default
+  (with-arena (*arena*)
+    (let ((thread
+           (sb-thread:make-thread
+            (lambda ()
+              (assert (not (arena-p (thread-current-arena))))))))
+      (sb-thread:join-thread thread)))
+  (setq sb-thread::*arena-inheritance* t) ; set it back to the default
   (with-arena (*arena*)
     (let ((thread
            (sb-thread:make-thread
@@ -727,3 +735,36 @@
            (sb-thread:join-thread thread)
            (assert (heap-allocated-p (sb-thread:thread-name thread))))
       (destroy-arena arena))))
+
+(defstruct fleemazoid a b c d e f g)
+(defun get-a-slot (inst sym) (slot-value (the fleemazoid inst) sym))
+;; Just in case we decide that this file can run in --evaluator-mode interpret
+;; (which it currently can't) ensure that slot-value uses the layout slot mapper.
+(compile 'get-a-slot)
+(test-util:with-test (:name :slot-mapper-not-in-arena)
+  (let ((a (sb-vm:new-arena 65536)))
+    (sb-vm:with-arena (a)
+      (get-a-slot (make-fleemazoid :c "hi-c") 'c))
+    (destroy-arena a)
+    ;; There's no way to know when the background compile is done, we can't really
+    ;; do any better than to wait a little. Deciding based on whether the finalizer's
+    ;; work queue is empty constitutes a data race- it grabs an item and then compiles,
+    ;; so you don't know when COMPILE is actually done.
+    (sleep .1)
+    (let ((fun (sb-kernel::layout-slot-mapper (sb-kernel:find-layout 'fleemazoid))))
+      (assert (sb-kernel:simple-fun-p fun))
+      (let ((name (sb-kernel:%simple-fun-name fun)))
+        (assert (sb-ext:heap-allocated-p name))))))
+
+(defun weak-pointer-to-arena-referent (arena)
+  (let ((string (make-string 3 :initial-element #\a)))
+    (values (make-weak-pointer string)
+            ;; returned so that it isn't deleted as unused
+            (with-arena (arena) (list string)))))
+(test-util:with-test (:name :non-moving-gc-keeps-arena-referents)
+  (let* ((a (new-arena 1048576))
+         (wp (weak-pointer-to-arena-referent a)))
+    (sb-sys:scrub-control-stack) ; so that only the arena refers to the string
+    (gc :gen (1+ +pseudo-static-generation+))
+    (assert (weak-pointer-value wp))
+    (destroy-arena a)))

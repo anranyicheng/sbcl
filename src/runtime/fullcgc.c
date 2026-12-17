@@ -2,7 +2,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -21,7 +21,7 @@
 #include "immobile-space.h"
 #include "queue.h"
 #include "os.h"
-#include "validate.h"
+#include "thread.h"
 #include "var-io.h"
 
 #include <stdio.h>
@@ -30,81 +30,29 @@
 #include <sys/resource.h> // for getrusage()
 #endif
 
-struct unbounded_queue {
-  struct Qblock* head_block;
-  struct Qblock* tail_block;
-  struct Qblock* recycler;
-  long tot_count; // Not used
-} scav_queue;
+static struct unbounded_queue work_queue;
+static int leaf_marked;
+static struct arena* arena;
 
-/* Initialized to number of pages in page table
- * and decremented before use. */
-static page_index_t free_page;
-
-/* The whole-page allocator works backwards from the end of dynamic space.
- * If it collides with 'next_free_page', then you lose.
- * TODO: It would be reasonably simple to have this request more memory from
- * the OS instead of failing on overflow */
-static void* get_free_page() {
-    --free_page;
-    if (free_page < next_free_page)
-        lose("Needed more space to GC");
-    set_page_type(page_table[free_page], PAGE_TYPE_UNBOXED);
-    char* mem = page_address(free_page);
-    prepare_pages(1, free_page, free_page, PAGE_TYPE_UNBOXED, -1);
-    return mem;
-}
+void gc_set_traced_arena(struct arena* a) { arena = a; }
+extern int in_arena_p(lispobj,struct arena*);
+extern int arena_set_mark_bit(lispobj,struct arena*);
+extern int markedp_in_arena(lispobj,struct arena*);
 
 static void gc_enqueue(lispobj object)
 {
     gc_dcheck(is_lisp_pointer(object));
     gc_dcheck(widetag_of(native_pointer(object)) != SIMPLE_FUN_WIDETAG);
-    struct Qblock* block = scav_queue.tail_block;
-    if (block->count == QBLOCK_CAPACITY) {
-        struct Qblock* next;
-        next = scav_queue.recycler;
-        if (next) {
-            scav_queue.recycler = next->next;
-        } else {
-            next = (struct Qblock*)get_free_page();
-        }
-        block = block->next = next;
-        block->next = 0;
-        block->tail = block->count = 0;
-        scav_queue.tail_block = block;
-    }
-    block->elements[block->tail] = object;
-    if (++block->tail == QBLOCK_CAPACITY) block->tail = 0;
-    ++block->count;
+    gc_worklist_enqueue(&work_queue, object);
 }
 
 static lispobj gc_dequeue()
 {
-    struct Qblock* block = scav_queue.head_block;
-    gc_assert(block->count);
-    int index = block->tail - block->count;
-    lispobj object = block->elements[index + (index<0 ? QBLOCK_CAPACITY : 0)];
-    if (--block->count == 0) {
-        struct Qblock* next = block->next;
-        if (next) {
-            scav_queue.head_block = next;
-            block->next = scav_queue.recycler;
-            scav_queue.recycler = block;
-        }
-    }
-    return object;
+    return gc_worklist_dequeue(&work_queue);
 }
 
 static inline sword_t dword_index(uword_t ptr, uword_t base) {
     return (ptr - base) >> (1+WORD_SHIFT);
-}
-
-/* The "canonical" pointer to an object is usually just the object itself.
- * This is true even for SIMPLE-FUN- we don't need to regard only the code base
- * as canonical. */
-static inline lispobj canonical_ptr(lispobj pointer)
-{
-    return pointer;
 }
 
 static __attribute__((unused)) sword_t fixedobj_index_bit_bias, text_index_bit_bias;
@@ -122,13 +70,18 @@ static inline sword_t ptr_to_bit_index(lispobj pointer) {
 #endif
     return -1;
 }
-#define interesting_pointer_p(x) ptr_to_bit_index(x)>=0
+#define interesting_pointer_p(x) \
+  ((ptr_to_bit_index(x)>=0) || (arena && in_arena_p(x,arena)))
 
 /* Return true if OBJ has already survived the current GC. */
 static inline bool pointer_survived_gc_yet(lispobj pointer)
 {
-    sword_t mark_index = ptr_to_bit_index(canonical_ptr(pointer));
-    if (mark_index < 0) return 1; // "uninteresting" objects always survive GC
+    sword_t mark_index = ptr_to_bit_index(pointer);
+    if (mark_index < 0) {
+        // 1=in arena and is marked, 0=is not marked, -1=not in arena
+        if (arena) return markedp_in_arena(pointer, arena)!=0;
+        return 1; // all "uninteresting" objects always survive GC
+    }
     return (fullcgcmarks[mark_index / N_WORD_BITS] >> (mark_index % N_WORD_BITS)) & 1;
 }
 
@@ -165,46 +118,84 @@ lispobj stray_pointer_source_obj;
 int (*stray_pointer_detector_fn)(lispobj); // return value is unused
 static void __mark_obj(lispobj pointer)
 {
-    lispobj* base;
-
-    pointer = canonical_ptr(pointer);
+    lispobj* base = native_pointer(pointer);
+    unsigned char widetag;
     sword_t mark_index = ptr_to_bit_index(pointer);
     if (mark_index < 0) {
+        if (arena) {
+            int result = arena_set_mark_bit(pointer, arena);
+            // 1=in arena and was marked, 0=was not marked, -1=not in arena
+            if (result == 0) {
+                widetag = widetag_of(base);
+                goto enqueue_if_needed;
+            }
+        }
+        // stray pointer detection is the older and less capable mechanism for
+        // tracing through an arena.
         if (stray_pointer_detector_fn) stray_pointer_detector_fn(pointer);
         return; // uninteresting pointer
     }
     uword_t wordindex = mark_index / N_WORD_BITS;
     uword_t bit = (uword_t)1 << (mark_index % N_WORD_BITS);
     if (fullcgcmarks[wordindex] & bit) return; // already marked
-    if (lowtag_of(pointer) == FUN_POINTER_LOWTAG
-        && embedded_obj_p(widetag_of((lispobj*)FUNCTION(pointer)))) {
-        lispobj* code = (void*)fun_code_header(FUNCTION(pointer));
-        mark_index -= ((char*)FUNCTION(pointer) - (char*)code) >> (1+WORD_SHIFT);
-        pointer = make_lispobj(code, OTHER_POINTER_LOWTAG);
-        base = code;
+    // We almost always always need the widetag. The only case where we don't
+    // is with LIST_POINTER_LOWTAG, so just go ahead and read it.
+    widetag = widetag_of(base);
+    if (widetag == SIMPLE_FUN_WIDETAG) {
+        struct code* codeblob = fun_code_header(FUNCTION(pointer));
+        /* Rather than calling ptr_to_bit_index which would perform range checks again,
+         * we can subtract from the mark_index an amount that accounts for the backward
+         * displacement from this simple-fun to its containing codeblob. */
+        mark_index -= ((char*)base - (char*)codeblob) >> (1+WORD_SHIFT);
         wordindex = mark_index / N_WORD_BITS;
         bit = (uword_t)1 << (mark_index % N_WORD_BITS);
-        if (fullcgcmarks[wordindex] & bit) return; // already marked
-    } else
-        base = native_pointer(pointer);
+        base = (lispobj*)codeblob; // The codeblob gets enqueued, not the simple-fun
+        pointer = make_lispobj(base, OTHER_POINTER_LOWTAG);
+        widetag = CODE_HEADER_WIDETAG;
+    }
     fullcgcmarks[wordindex] |= bit;
-    // FIXME: restore the code for #ifdef LISP_FEATURE_UBSAN
-    if (widetag_of(base) == CODE_HEADER_WIDETAG) {
-        struct code* code = (void*)base;
+    if (widetag == CODE_HEADER_WIDETAG) {
         /* mark all simple-funs which speeds up pointer_survived_gc_yet.
          * Just add the offset in dwords from base to each fun to compute
          * the mark bit index (rather than calling ptr_to_bit_index) */
-        for_each_simple_fun(i, fun, code, 0, {
+        for_each_simple_fun(i, fun, (struct code*)base, 0, {
             unsigned int offset = ((char*)fun - (char*)base) >> (1+WORD_SHIFT);
             uword_t funmark = mark_index + offset;
             fullcgcmarks[funmark / N_WORD_BITS] |= (uword_t)1 << (funmark % N_WORD_BITS);
         })
     }
-    if (listp(pointer) || !leaf_obj_widetag_p(widetag_of(base))) gc_enqueue(pointer);
+ enqueue_if_needed:
+    if (listp(pointer) || !leaf_obj_widetag_p(widetag))
+        gc_enqueue(pointer);
+    else
+        /* An unboxed object might be a weak key, test_weak_triggers
+           needs to know if anything was marked. */
+        leaf_marked = 1;
 }
 
 inline void gc_mark_obj(lispobj thing) {
     if (is_lisp_pointer(thing)) __mark_obj(thing);
+}
+
+/* Mark an object without enqueueing it, needed in two circumstances:
+ *  - for weak hash tables entries that get splatted, we need to feed the list
+ *    of available k/v cells back to Lisp for reuse. This is done using ordinary
+ *    lists because we can't legally manipulate the table's "next" vector.
+ *    The world being stopped does not imply that GC has freedome to perform observable
+ *    effects on a table which may be in the middle of doing a PUTHASH.
+ *    (without-gcing was fully banished from the hash-table code long ago)
+ *  - for finalizers we have to inform Lisp of the items that got splatted.
+ *    Those too are fed back using ordinary lists.
+ *
+ * We MUST NOT arrange to visit the CAR and CDR of 'thing' because all worklist
+ * procesing is done. There is an assertion that the worklist is empty after this.
+ */
+void gc_mark_obj_no_enq(lispobj thing) {
+    gc_assert(is_lisp_pointer(thing));
+    sword_t mark_index = ptr_to_bit_index(thing);
+    uword_t wordindex = mark_index / N_WORD_BITS;
+    uword_t bit = (uword_t)1 << (mark_index % N_WORD_BITS);
+    fullcgcmarks[wordindex] |= bit;
 }
 
 static inline void mark_pair(lispobj* where)
@@ -226,13 +217,7 @@ void gc_mark_range(lispobj* where, long count) {
 
 void prepare_for_full_mark_phase()
 {
-    free_page = page_table_pages;
-    struct Qblock* block = (struct Qblock*)get_free_page();
-    scav_queue.head_block = block;
-    scav_queue.tail_block = block;
-    scav_queue.recycler   = 0;
-    block->next = 0;
-    block->tail = block->count = 0;
+    gc_queue_init(&work_queue);
     /* Consume as many bits as cover the entire dynamic space regardless
      * of its current usage.  Same for the other spaces.
      * This previously tried to be clever about using only as many bits for
@@ -257,12 +242,27 @@ void prepare_for_full_mark_phase()
     fullcgcmarks = (void*)os_allocate(markbits_size);
 }
 
-void scav_static_range(lispobj* where, lispobj* end)
+void enqueue_static_like_range(lispobj* where, lispobj* end)
 {
     while (where < end) {
         lispobj obj = compute_lispobj(where);
         gc_enqueue(obj);
         where += listp(obj) ? 2 : headerobj_size(where);
+    }
+}
+
+static int test_all_weak_triggers() {
+    while (1)
+    {
+        leaf_marked = 0;
+        if (test_weak_triggers(pointer_survived_gc_yet, gc_mark_obj)) {
+            if (work_queue.head_block->count)
+                return 1;
+            if (leaf_marked) {
+                continue;
+            }
+        }
+        return 0;
     }
 }
 
@@ -276,11 +276,11 @@ void execute_full_mark_phase()
     trace_object(T_SYMBOL_SLOTS_START);
 #endif
     trace_object(NIL_SYMBOL_SLOTS_START);
-    scav_static_range((lispobj*)STATIC_SPACE_OBJECTS_START, static_space_free_pointer);
-    scav_static_range((lispobj*)PERMGEN_SPACE_START, permgen_space_free_pointer);
+    enqueue_static_like_range((lispobj*)STATIC_SPACE_OBJECTS_START, static_space_free_pointer);
+    enqueue_static_like_range((lispobj*)PERMGEN_SPACE_START, permgen_space_free_pointer);
 #ifndef LISP_FEATURE_IMMOBILE_SPACE
     // if NO immobile-space, then text space is equivalent to static space
-    scav_static_range((lispobj*)TEXT_SPACE_START, text_space_highwatermark);
+    enqueue_static_like_range((lispobj*)TEXT_SPACE_START, text_space_highwatermark);
 #endif
     gc_mark_obj(lisp_package_vector);
     gc_mark_obj(lisp_init_function);
@@ -293,10 +293,10 @@ void execute_full_mark_phase()
             trace_object(native_pointer(ptr));
         else
             mark_pair((lispobj*)(ptr - LIST_POINTER_LOWTAG));
-    } while (scav_queue.head_block->count ||
-             (test_weak_triggers(pointer_survived_gc_yet, gc_mark_obj) &&
-              scav_queue.head_block->count));
+
+    } while (work_queue.head_block->count || test_all_weak_triggers());
     stray_pointer_source_obj = 0;
+    gc_queue_destroy(&work_queue);
 
 #ifdef HAVE_GETRUSAGE
     getrusage(RUSAGE_SELF, &after);
@@ -305,8 +305,7 @@ void execute_full_mark_phase()
              (a.field.tv_usec-b.field.tv_usec)) / 1000000.0
     if (gencgc_verbose)
         fprintf(stderr,
-                "[Mark phase: %d pages used, ET=%f+%f sys+usr]\n",
-                (int)(page_table_pages - free_page),
+                "[Mark phase: ET=%f+%f sys+usr]\n",
                 timediff(before, after, ru_stime), timediff(before, after, ru_utime));
 #endif
 }
@@ -452,14 +451,6 @@ static uword_t sweep_possibly_large(lispobj* where, lispobj* end,
 void dispose_markbits() {
     os_deallocate((void*)fullcgcmarks, markbits_size);
     fullcgcmarks = 0; markbits_size = 0;
-    page_index_t page;
-    // Give back all private-use pages and indicate need-to-zero
-    for (page = free_page; page < page_table_pages; ++page) {
-        gc_assert((page_table[page].type & PAGE_TYPE_MASK) == PAGE_TYPE_UNBOXED);
-        gc_assert(!page_bytes_used(page));
-        set_page_need_to_zero(page, 1);
-        set_page_type(page_table[page], FREE_PAGE_FLAG);
-      }
 }
 
 void execute_full_sweep_phase()
@@ -498,4 +489,31 @@ void execute_full_sweep_phase()
     }
     dispose_markbits();
 #endif
+}
+
+void gc_trace_from_specified_roots(struct hopscotch_table* roots)
+{
+    prepare_for_full_mark_phase();
+    long ptr;
+    int index;
+    // Gray everything in 'roots'
+    for_each_hopscotch_key(index, ptr, (*roots)) { gc_mark_obj(ptr); }
+    hopscotch_destroy(roots);
+    // Everything in STARTING_THREADS is transitively reachable so there is nothing
+    // extra to do for them, unlike with gencgc which pins the startup info.
+    gc_mark_range(lisp_sig_handlers, NSIG);
+    struct thread* th;
+    for_each_thread(th) {
+        bindingstack_vals_visit(th->binding_stack_start, get_binding_stack_pointer(th),
+                                gc_mark_obj);
+        /* do the tls as well */
+        lispobj* from = &th->lisp_thread;
+        lispobj* to = (lispobj*)(SYMBOL(FREE_TLS_INDEX)->value + (char*)th);
+        sword_t nwords = to - from;
+        gc_mark_range(from, nwords);
+#ifdef LISP_FEATURE_TLS_BASED_MV_RETURN
+        gc_mark_range(th->mv_return_values, thread_mv_cell_count(th));
+#endif
+    }
+    execute_full_mark_phase();
 }

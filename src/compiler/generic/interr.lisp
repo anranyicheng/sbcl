@@ -5,7 +5,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -104,6 +104,7 @@
    ("invalid argument count" invalid-arg-count 1)
    ("invalid argument count" local-invalid-arg-count 2)
    ("bogus argument to VALUES-LIST" bogus-arg-to-values-list 1)
+   ("attempt to return too many values" too-many-return-values 1)
    ("An attempt was made to use an undefined SYMBOL-VALUE." unbound-symbol 1)
    ("attempt to RETURN-FROM a block that no longer exists" invalid-unwind 0)
    ("attempt to THROW to a non-existent tag" unseen-throw-tag 1)
@@ -137,7 +138,9 @@
    ("FILL-POINTER error" fill-pointer 1)
    ("MPRINT" mprint 1)
    ("Operation not of type" op-not-type2 2)
-   ("Operation not of type" op-not-type1 1))
+   ("Operation not of type" op-not-type1 1)
+   #+debug-stack-stores
+   ("Bad stack store" bad-stack-store 1))
   ;; (II) All the type specifiers X for which there is a unique internal
   ;;      error code corresponding to a primitive object-not-X-error.
   function
@@ -181,6 +184,8 @@
   #+long-float ((complex long-float) object-not-complex-long-float)
   #+sb-simd-pack simd-pack
   #+sb-simd-pack-256 simd-pack-256
+  #+sb-simd-pack-512 simd-pack-512
+  #+sb-simd-pack-512 simd-pack-512-mask
   weak-pointer
   instance
   #+sb-unicode

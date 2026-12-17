@@ -2,7 +2,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -14,7 +14,6 @@
 #include "genesis/sbcl.h"
 #include "runtime.h"
 #include "globals.h"
-#include "validate.h"
 #include "os.h"
 #include "arch.h"
 #include "lispregs.h"
@@ -26,6 +25,7 @@
 #include "gc.h"
 #include "var-io.h"
 #include "code.h"
+#include "core.h"
 #include "align.h"
 
 #include "genesis/static-symbols.h"
@@ -111,8 +111,6 @@ void arch_skip_instruction(os_context_t *context)
 #endif
         case trap_PendingInterrupt:
         case trap_Halt:
-        case trap_SingleStepAround:
-        case trap_SingleStepBefore:
             /* only needed to skip the Code */
             break;
 
@@ -236,14 +234,6 @@ arch_handle_fun_end_breakpoint(os_context_t *context)
     OS_CONTEXT_PC(context) = (int)handle_fun_end_breakpoint(context);
 }
 
-void
-arch_handle_single_step_trap(os_context_t *context, int trap)
-{
-    arch_skip_instruction(context);
-    /* On x86 the fdefn / function is always in EAX, so we pass 0
-     * as the register_offset. */
-    handle_single_step_trap(context, trap, 0);
-}
 
 #ifndef LISP_FEATURE_WIN32
 void
@@ -294,7 +284,7 @@ sigill_handler(int signal, siginfo_t *siginfo, os_context_t *context) {
 void
 arch_install_interrupt_handlers()
 {
-    /* Note: The old CMU CL code here used sigtrap_handler() to handle
+    /* Note: The old CMUCL code here used sigtrap_handler() to handle
      * SIGILL as well as SIGTRAP. I couldn't see any reason to do
      * things that way. So, I changed to separate handlers when
      * debugging a problem on OpenBSD, where SBCL wasn't catching
@@ -369,4 +359,8 @@ arch_write_linkage_table_entry(int index, void *target_addr, int datap)
     *reloc_addr = 0x90;
 }
 
+void tune_asm_routines_for_microarch(void)
+{
+    memory_fault_emulation_trap = get_asm_routine_by_name("MEMORY-FAULT-TRAP", 0);
+}
 #include "x86-arch-shared.inc"

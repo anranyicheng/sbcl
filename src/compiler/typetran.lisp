@@ -6,7 +6,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -100,7 +100,11 @@
   '(or array
     (and number (not (or fixnum #+64-bit single-float)))
     fdefn (and symbol (not null))
-    weak-pointer system-area-pointer code-component))
+    weak-pointer system-area-pointer code-component
+    #+sb-simd-pack simd-pack
+    #+sb-simd-pack-256 simd-pack-256
+    #+sb-simd-pack-512 simd-pack-512
+    #+sb-simd-pack-512 simd-pack-512-mask))
 
 (defun type-other-pointer-p (type)
   (csubtypep type (specifier-type 'other-pointer)))
@@ -175,7 +179,7 @@
               ((type= otype (type-union (specifier-type 'null) type))
                ;; If the object type is known to be (OR NULL <type>),
                ;; it is almost always cheaper to test for not EQ to NIL.
-               `(not (null object)))
+               `(if object t nil))
               ((typep type 'alien-type-type)
                ;; We don't transform alien type tests until here, because
                ;; once we do that the rest of the type system can no longer
@@ -193,6 +197,7 @@
                `(arrayp object))
               ((and (neq current-predicate 'simple-array-p)
                     (neq current-predicate 'arrayp)
+                    (neq current-predicate '%other-pointer-subtype-p)
                     (csubtypep intersect (specifier-type 'simple-array))
                     (not (types-equal-or-intersect (type-difference otype type)
                                                    (specifier-type 'simple-array))))
@@ -439,15 +444,19 @@
              `(and ,@(when low
                        (if (consp low)
                            `((> (truly-the ,base ,n-object) ,(car low)))
-                           `((>= (truly-the ,base ,n-object) ,low))))
+                           (if (memq base '(integer rational))
+                               `((not (< (truly-the ,base ,n-object) ,low)))
+                               `((>= (truly-the ,base ,n-object) ,low)))))
                    ,@(when high
                        (if (consp high)
                            `((< (truly-the ,base ,n-object) ,(car high)))
-                           `((<= (truly-the ,base ,n-object) ,high)))))))
+                           (if (memq base '(integer rational))
+                               `((not (> (truly-the ,base ,n-object) ,high)))
+                               `((<= (truly-the ,base ,n-object) ,high))))))))
       (cond ((or (eql high -0d0)
                  (eql high -0f0))
              (wrap-if low (gen low nil)
-                     `(float-sign-bit-set-p ,n-object)))
+                      `(float-sign-bit-set-p ,n-object)))
             ((or (eql low 0d0)
                  (eql low 0f0))
              (wrap-if high (gen nil high)
@@ -511,17 +520,13 @@
                          (= (logcount (1+ high)) 1)
                          (> high most-positive-word))
                     `(unsigned-byte-x-p ,object ,(integer-length high)))
-                   ;; (signed-byte n-word-bits^x)
+                   ;; (signed-byte x>n-word-bits)
                    ((and
                      low
                      (eql high (- -1 low))
                      (= (logcount (1+ high)) 1)
                      (> high (ash most-positive-word -1))
-                     (multiple-value-bind (q r) (truncate (1+ (integer-length high)) sb-vm:n-word-bits)
-                       (when (zerop r)
-                         `(or (fixnump ,object)
-                              (and (bignump ,object)
-                                   (<= (%bignum-length ,object) ,q)))))))))
+                     `(signed-byte-x-p ,object ,(1+ (integer-length high)))))))
            `(and (typep ,object ',base)
                  ,(transform-numeric-bound-test object type base))))
       (:complex
@@ -677,9 +682,119 @@
              other
              `((typep ,object '(or ,@(mapcar #'type-specifier other))))))))))
 
+(defun group-array-element-type-tests (object types &optional (object-type *universal-type*))
+  (let (groups other any-grouped)
+    (dolist (type types)
+      (if (and (array-type-p type)
+               (not (unknown-type-p (array-type-element-type type)))
+               (neq (array-type-specialized-element-type type) *wild-type*)
+               ;; Exclude complex vectors with dedicated widetags
+               (not (and (equal (array-type-dimensions type) '(*))
+                         (or (not (array-type-complexp type))
+                             (and (eq (array-type-complexp type) t)
+                                  (sb-vm:saetp-complex-typecode
+                                   (find-saetp-by-ctype
+                                    (array-type-specialized-element-type type))))))))
+          (let* ((key (cons (array-type-dimensions type)
+                            (array-type-complexp type)))
+                 (entry (assoc key groups :test #'equal)))
+            (if entry
+                (push type (cdr entry))
+                (push (list key type) groups)))
+          (push type other)))
+    (dolist (entry groups)
+      (if (cddr entry)
+          (setf any-grouped t)
+          (push (cadr entry) other)))
+    (when any-grouped
+      (values
+       `(or
+         ,@(loop for ((dims . complexp) . sub-types) in groups
+                 when (cdr sub-types)
+                 collect
+                 (let* ((typecodes
+                          (loop for type in sub-types
+                                collect (sb-vm:saetp-typecode
+                                         (find-saetp-by-ctype
+                                          (array-type-specialized-element-type type)))))
+                        (match `(or ,@(loop for tc in typecodes
+                                            collect `(eq widetag ,tc))))
+                        (base-type (unless (eq dims '*)
+                                     (make-array-type dims :complexp complexp
+                                                           :element-type *wild-type*)))
+                        (not-vector-p (not (types-equal-or-intersect
+                                            (if base-type
+                                                (type-intersection base-type object-type)
+                                                object-type)
+                                            (specifier-type 'vector))))
+                        (test
+                          (if complexp
+                              `(and ,@(unless base-type
+                                        (if (eq complexp t)
+                                            `((%other-pointer-subtype-p
+                                               ,object
+                                               '(,sb-vm:complex-base-string-widetag
+                                                 #+sb-unicode ,sb-vm:complex-character-string-widetag
+                                                 ,sb-vm:complex-bit-vector-widetag
+                                                 ,sb-vm:complex-vector-widetag
+                                                 ,sb-vm:complex-array-widetag)))
+                                            `((%other-pointer-p ,object))))
+                                    (let ((data ,(if (eq complexp t)
+                                                     `(%array-data (truly-the array ,object))
+                                                     object)))
+                                      (loop
+                                       (let ((widetag (%other-pointer-widetag data)))
+                                         (if ,match
+                                             (return t)
+                                             (if (or (eq widetag sb-vm:simple-array-widetag)
+                                                     (>= widetag sb-vm:complex-base-string-widetag))
+                                                 (setf data (%array-data (truly-the array data)))
+                                                 (return nil)))))))
+                              `(and ,@(unless base-type
+                                        (if not-vector-p
+                                            `((%other-pointer-subtype-p ,object '(,sb-vm:simple-array-widetag)))
+                                            `((%other-pointer-p ,object))))
+                                    ,(if not-vector-p
+                                         `(let ((widetag (%other-pointer-widetag
+                                                          (%array-data (truly-the simple-array ,object)))))
+                                            ,match)
+                                         `(let ((widetag (%other-pointer-widetag ,object)))
+                                            (when (eq widetag sb-vm:simple-array-widetag)
+                                              (setq widetag
+                                                    (%other-pointer-widetag
+                                                     (%array-data (truly-the simple-array ,object)))))
+                                            ,match))))))
+                   (if base-type
+                       `(and (typep ,object ',(type-specifier base-type)) ,test)
+                       test)))
+         ,@(and other
+                `((typep ,object '(or ,@(mapcar #'type-specifier other))))))
+       (null other)))))
+
 (defun source-transform-union-numeric-typep (object types)
   (cond ((not (every #'numeric-type-p types))
          nil)
+        ((and (= (length types) 2)
+              ;; (or (integer * fixnum-x) (integer fixnum-y))
+              ;; only check for bignump and not its value.
+              (destructuring-bind (b a) types
+                (and (integer-type-p a)
+                     (integer-type-p b)
+                     (flet ((check (a b)
+                              (let* ((a-hi (numeric-type-high a))
+                                     (a-lo (numeric-type-low a))
+                                     (b-hi (numeric-type-high b))
+                                     (b-lo (numeric-type-low b)))
+                                (when (and (fixnump a-hi)
+                                           (fixnump b-lo)
+                                           (not a-lo)
+                                           (not b-hi))
+                                  `(or (and (fixnump ,object)
+                                            (or (>= ,object ,b-lo)
+                                                (<= ,object ,a-hi)))
+                                       (bignump ,object))))))
+                       (or (check a b)
+                           (check b a)))))))
         ((and (= (length types) 2)
               ;; (and subtype-of-integer (not (eql x)))
               ;; don't test a range.
@@ -709,27 +824,6 @@
                                     (if typecheck
                                         `(and ,a ,b)
                                         `(and ,b ,a)))))))
-                       (or (check a b)
-                           (check b a)))))))
-        ((and (= (length types) 2)
-              ;; (or (integer * fixnum-x) (integer fixnum-y))
-              ;; only check for bignump and not its value.
-              (destructuring-bind (b a) types
-                (and (integer-type-p a)
-                     (integer-type-p b)
-                     (flet ((check (a b)
-                              (let* ((a-hi (numeric-type-high a))
-                                     (a-lo (numeric-type-low a))
-                                     (b-hi (numeric-type-high b))
-                                     (b-lo (numeric-type-low b)))
-                                (when (and (fixnump a-hi)
-                                           (fixnump b-lo)
-                                           (not a-lo)
-                                           (not b-hi))
-                                  `(or (and (fixnump ,object)
-                                            (or (>= ,object ,b-lo)
-                                                (<= ,object ,a-hi)))
-                                       (bignump ,object))))))
                        (or (check a b)
                            (check b a)))))))))
 
@@ -787,7 +881,7 @@
                (t (other type)))))
     (flet ((typehash (x) (ldb (byte 32 0) (layout-clos-hash (classoid-layout x)))))
       (let* ((hashes (map '(array (unsigned-byte 32) 1) #'typehash (structs)))
-             (lexpr (or (make-perfect-hash-lambda hashes (mapcar 'classoid-name (structs)))
+             (lexpr (or (make-perfect-hash-lambda hashes)
                         (return-from transform-frozen-struct-union-typep nil)))
              (phashfun (compile-perfect-hash lexpr hashes))
              (min-size (length (structs)))
@@ -814,8 +908,12 @@
 ;;; single LISTP call.
 (defun source-transform-union-typep (object object-lvar type)
   (let* ((otype (lvar-type object-lvar))
-         (intersect (type-intersection type otype)))
-    (cond ((let* ((real-intersect (type-intersection intersect (specifier-type 'real)))
+         (intersect (type-intersection type otype))
+         (not-predicate (backend-type-predicate (type-difference otype type))))
+    (cond (not-predicate
+           ;; (typep number '(and number (not float))) => (not float)
+           `(not (,not-predicate ,object)))
+          ((let* ((real-intersect (type-intersection intersect (specifier-type 'real)))
                   (real-type (type-intersection type (specifier-type 'real)))
                   (predicate
                     ;; Remove bounds from numeric types
@@ -840,58 +938,74 @@
                  (if (eq remaining *empty-type*)
                      `(,predicate ,object)
                      `(or (,predicate ,object)
-                          (typep object ',(type-specifier remaining))))))))
+                          (typep ,object ',(type-specifier remaining))))))))
           (;; Handle (and real (not fixnum)) without comparisons
            ;; by doing (and (not (fixnump x)) (realp x))
            (when (or (numeric-union-type-p type)
                      (find-if #'numeric-union-type-p (union-type-types type)))
-             (let ((numeric-type (if (numeric-union-type-p type)
-                                     type
-                                     (let ((numeric (remove-if-not #'numeric-union-type-p (union-type-types type))))
-                                       (when numeric
-                                         (sb-kernel::%type-union numeric))))))
-               (when numeric-type
-                 (flet ((add-missing (whole test)
-                          (when (csubtypep numeric-type whole)
-                            (let ((diff (type-difference whole numeric-type)))
-                              (when (numeric-type-p diff)
-                                `(and (not (typep ,object ',(type-specifier diff)))
-                                      (or (,test ,object)
-                                          ,@(when (union-type-p type)
-                                              (let ((left (remove-if #'numeric-union-type-p (union-type-types type))))
-                                                (and left
-                                                     `((typep ,object '(or ,@(mapcar #'type-specifier left))))))))))))))
-                   (or (add-missing (specifier-type 'real) 'realp)
-                       (add-missing (specifier-type 'number) 'numberp)
-                       (add-missing (specifier-type 'rational) 'rationalp)))))))
-          ;; Turn disjoint singlegton numeric types into a single
+             (flet ((numeric-p (type)
+                      (or (numeric-union-type-p type)
+                          ;; (eql complex) goes to a member type
+                          (csubtypep type (specifier-type 'number))
+                          (and (negation-type-p type)
+                               (csubtypep (negation-type-type type) (specifier-type 'number))))))
+               (let ((numeric-type (if (numeric-union-type-p type)
+                                       type
+                                       (let ((numeric (remove-if-not #'numeric-p (union-type-types type))))
+                                         (when numeric
+                                           (sb-kernel::%type-union numeric))))))
+                 (when (and numeric-type
+                            (not (csubtypep numeric-type (specifier-type 'integer))))
+                   (flet ((add-missing (whole test &optional lowered)
+                            (when (csubtypep numeric-type whole)
+                              (let ((diff (type-difference whole numeric-type)))
+                                (when (or (member-type-p diff)
+                                          (and (numeric-union-type-p diff)
+                                               (not (numeric-type-without-bounds-p diff))
+                                               (or (not lowered)
+                                                   (numeric-type-p diff)
+                                                   (csubtypep diff lowered))))
+                                  `(or (and (not (typep ,object ',(type-specifier diff)))
+                                            (,test ,object))
+                                       ,@(when (union-type-p type)
+                                           (let ((left (remove-if #'numeric-p (union-type-types type))))
+                                             (and left
+                                                  `((typep ,object '(or ,@(mapcar #'type-specifier left)))))))))))))
+                     (or (add-missing (specifier-type 'real) 'realp)
+                         (add-missing (specifier-type 'number) 'numberp)
+                         (add-missing (specifier-type 'rational) 'rationalp
+                                      (specifier-type 'integer)))))))))
+          ;; Turn disjoint singleton numeric types into a single
           ;; call to MEMBER
           ((flet ((transform-numeric (type)
-                    (when (eq (numeric-type-complexp type) :real)
-                      (let ((singletons))
-                        (sb-kernel::map-numeric-union-ranges
-                         (lambda (low high)
-                           (when (and low high
-                                      (eql low high))
-                             (push low singletons)))
-                         type)
-                        (when singletons
-                          (let* (left-over
-                                 (class (numeric-type-class type))
-                                 (type-name (ecase class
-                                              ((integer rational)
-                                               class)
-                                              (float
-                                               (numeric-type-format type)))))
-                            (sb-kernel::map-numeric-union-ranges
-                             (lambda (low high)
-                               (unless (and low high
-                                            (eql low high))
-                                 (push (list type-name (or low '*) (or high '*)) left-over)))
-                             type)
-                            `(boolean-or (member ,object '(,@singletons))
-                                         ,@ (and left-over
-                                                 `((typep ,object '(or ,@left-over)))))))))))
+                    ;; Check for rationals and integer separately if they do not have the same bounds
+                    (cond ((and (eq (numeric-type-class type) 'rational)
+                                (let ((integer (type-intersection type (specifier-type 'integer))))
+                                  (when (numeric-type-p integer)
+                                    (let ((rest (sb-kernel::numeric-union-remove-integers type)))
+                                      (unless (eq rest type)
+                                        `(boolean-or
+                                          (typep ,object ',(type-specifier integer))
+                                          (typep ,object ',(type-specifier rest)))))))))
+                          ((and (eq (numeric-type-complexp type) :real)
+                                (not (member (numeric-type-format type) '(double-float #-64-bit single-float))))
+                           (let (singletons left-over)
+                             (sb-kernel::map-numeric-union-ranges
+                              (lambda (low high class)
+                                (if (and low
+                                         (eql low high))
+                                    (push low singletons)
+                                    (push
+                                     (let ((bounds (list (or low '*) (or high '*))))
+                                       (if (eq class 'ratio)
+                                           `(and (rational ,@bounds) (not integer))
+                                           (list* class bounds)))
+                                     left-over)))
+                              type)
+                             (when singletons
+                               `(boolean-or (member ,object '(,@singletons))
+                                            ,@(and left-over
+                                                   `((typep ,object '(or ,@left-over)))))))))))
              (if (numeric-union-type-p type)
                  (transform-numeric type)
                  (let (tests
@@ -950,6 +1064,7 @@
                    ((transform-frozen-struct-union-typep object types))
                    ((group-vector-type-length-tests object types))
                    ((group-vector-length-type-tests object types))
+                   ((group-array-element-type-tests object types otype))
                    ((source-transform-union-numeric-typep object types))
                    ;; Check for CONSP/SINGLE/DOUBLE-FLOAT-P once.
                    ((let* (single-floats
@@ -995,8 +1110,12 @@
                                             (typep ,object '(or ,@(mapcar #'type-specifier more-union-types)))))
                               (widetags
                                `(boolean-or
-                                 (%other-pointer-subtype-p ,object ',widetags)
-                                 (typep ,object '(or ,@(mapcar #'type-specifier more-types)))))
+                                 (typep ,object '(or ,@(mapcar #'type-specifier more-types)))
+                                 ,(or (and (singleton-p widetags)
+                                           (loop for (predicate widetag) on sb-vm::*other-pointer-type-vops* by #'cddr
+                                                 when (equal widetags widetag)
+                                                 return `(,predicate ,object)))
+                                      `(%other-pointer-subtype-p ,object ',widetags))))
                               ((and (cdr more-types)
                                     (every #'intersection-type-p more-types)
                                     (let ((common (intersection-type-types (car more-types))))
@@ -1006,20 +1125,42 @@
                                             always int
                                             do (setf common int)
                                             finally
-                                            (return `(and
-                                                      (typep ,object '(and ,@(mapcar #'type-specifier common)))
-                                                      (or ,@(loop for type in more-types
-                                                                  for types = (intersection-type-types type)
-                                                                  collect
-                                                                  `(typep ,object '(and ,@(mapcar #'type-specifier
-                                                                                           (set-difference types common))))))))))))
+                                            (let* ((not-vector (specifier-type '(not vector)))
+                                                   (rest-ctypes
+                                                     (loop for type in more-types
+                                                           collect (sb-kernel::%type-intersection
+                                                                    (ordered-set-difference (intersection-type-types type) common)))))
+                                              ;; (and (or (simple-array t) (simple-array fixnum)) (not vector))
+                                              (when (and (member not-vector common)
+                                                         (every (lambda (x)
+                                                                  (and (array-type-p x)
+                                                                       (not (array-type-complexp x))))
+                                                                rest-ctypes))
+                                                (multiple-value-bind (grouped all-grouped-p)
+                                                    (group-array-element-type-tests
+                                                     object rest-ctypes (type-intersection otype not-vector))
+                                                  (when (and grouped all-grouped-p)
+                                                    (let ((rem (remove not-vector common)))
+                                                      (return (if rem
+                                                                  `(and (typep ,object '(and ,@(mapcar #'type-specifier rem)))
+                                                                        ,grouped)
+                                                                  grouped))))))
+                                              (let ((common-test `(typep ,object '(and ,@(mapcar #'type-specifier common))))
+                                                    (rest-test `(typep ,object '(or ,@(mapcar #'type-specifier rest-ctypes)))))
+                                                (return
+                                                  (if (every (lambda (x)
+                                                               (and (negation-type-p x)
+                                                                    (not (sb-kernel::hairy-type-p (negation-type-type x)))))
+                                                             common)
+                                                      `(and ,rest-test ,common-test)
+                                                      `(and ,common-test ,rest-test)))))))))
                               (t
                                `(boolean-or
                                  ,@(mapcar (lambda (x)
                                              `(typep ,object ',(type-specifier x)))
                                            more-types)))))))))))))
 
-(defun source-transform-intersection-typep (object type)
+(defun source-transform-intersection-typep (object type object-type)
   (let (types
         negated)
     ;; Group negated types into a union type which might be better
@@ -1035,14 +1176,7 @@
                 (t
                  (push type types))))
     (cond (negated
-           (flet (#+nil ;; not always more compact
-                  (widetag-test (base-tags)
-                    (and (every #'array-type-p negated)
-                         (multiple-value-bind (widetags more)
-                             (sb-kernel::widetags-from-union-type negated)
-                           (cond ((not more)
-                                  `(%other-pointer-subtype-p ,object ',(set-difference base-tags widetags)))))))
-                  (test (types negated)
+           (flet ((test (types negated)
                     `(and ,@(and types
                                  `((typep ,object
                                           '(and ,@(mapcar #'type-specifier types)))))
@@ -1056,34 +1190,46 @@
                     ;; If it is "exactly" an ancestral type, it is always more efficient
                     ;; to test LAYOUT= of the type rather than using STRUCTURE-IS-A
                     ;; and then ruling out descendant types individually.
-                    (let ((whole (classoid-all-subclassoids type)))
-                      (dolist (neg negated)
-                        (when (typep neg 'structure-classoid)
-                          (dolist (remove (classoid-all-subclassoids neg))
-                            (if (member remove whole)
-                                (setq whole (remove remove whole))
-                                (return-from maybe-exactly-struct-type nil))))) ; just give up
+                    (let ((whole (classoid-all-subclassoids type))
+                          leftover)
+                      (labels ((subtract-neg (neg)
+                                 (cond ((typep neg 'structure-classoid)
+                                        (dolist (remove (classoid-all-subclassoids neg))
+                                          (if (member remove whole)
+                                              (setq whole (remove remove whole))
+                                              (return-from maybe-exactly-struct-type nil)))) ; just give up
+                                       ((union-type-p neg)
+                                        (mapc #'subtract-neg (union-type-types neg)))
+                                       (t
+                                        (push neg leftover)))))
+                        (mapc #'subtract-neg negated))
                       (when (singleton-p whole) ; a winner
-                        (let ((layout (info :type :compiler-layout (classoid-name (car whole)))))
-                          ;; funcallable structures should never get here.
-                          `(and (%instancep ,object)
-                                ,(if (vop-existsp :translate layout-eq)
-                                     `(layout-eq ,object ,layout ,sb-vm:instance-pointer-lowtag)
-                                     `(eq (%instance-layout ,object) ,layout))))))))
+                        (let* ((layout (info :type :compiler-layout (classoid-name (car whole))))
+                               ;; funcallable structures should never get here.
+                               (layout-test
+                                 `(and (%instancep ,object)
+                                       ,(if (vop-existsp :translate layout-eq)
+                                            `(layout-eq ,object ,layout ,sb-vm:instance-pointer-lowtag)
+                                            `(eq (%instance-layout ,object) ,layout)))))
+                          (if leftover
+                              `(and ,layout-test
+                                    (not (typep ,object
+                                                '(or ,@(mapcar #'type-specifier (nreverse leftover))))))
+                              layout-test))))))
 
              (cond
-               ;; (and array (not vector))
-               ((and (eq (car types) (specifier-type 'array))
-                     (not (cdr types))
-                     (if (and (eq (car negated) (specifier-type 'vector))
-                              (not (cdr negated)))
-                         `(%other-pointer-subtype-p ,object '(,sb-vm:simple-array-widetag ,sb-vm:complex-array-widetag))
-                         #+nil
-                         (widetag-test sb-vm::+array-widetags+))))
-               #+nil
-               ((and (eq (car types) (specifier-type 'vector))
-                     (not (cdr types))
-                     (widetag-test sb-vm::+vector-widetags+)))
+               ((and (eq (car negated) (specifier-type 'vector))
+                     (not (cdr negated))
+                     (let ((type (and (not (cdr types))
+                                      (car types))))
+                       (cond ((eq type (specifier-type 'array))
+                              ;; (and array (not vector))
+                              `(%other-pointer-subtype-p ,object '(,sb-vm:simple-array-widetag ,sb-vm:complex-array-widetag)))
+                             ((eq type (specifier-type 'simple-array))
+                              ;; All non-vector simple-arrays have the same widetag
+                              `(%other-pointer-subtype-p ,object '(,sb-vm:simple-array-widetag)))
+                             ((array-type-p type)
+                              (test-array-element-type-not-vector object type object-type))))))
                ;; Extract (and symbol (not null))
                ((and (memq (specifier-type 'symbol) types)
                      (let* ((mtype (find-if #'member-type-p negated))
@@ -1091,10 +1237,10 @@
                        (when (member nil members)
                          `(and (non-null-symbol-p ,object)
                                ,(test (delq1 (specifier-type 'symbol) types)
-                                  (append (delq1 mtype negated)
-                                          (let ((rem (remove nil members)))
-                                            (when rem
-                                              `((member ,@rem)))))))))))
+                                      (append (delq1 mtype negated)
+                                              (let ((rem (remove nil members)))
+                                                (when rem
+                                                  `((member ,@rem)))))))))))
                ((and (typep types '(cons structure-classoid null))
                      (eq (classoid-state (car types)) :sealed)
                      (maybe-exactly-struct-type (car types) negated)))
@@ -1190,7 +1336,7 @@
       `(simd-pack-p ,object)
       `(and (simd-pack-p ,object)
             ,(if (= (logcount mask) 1)
-                 `(eql (%simd-pack-tag ,object) ,(sb-vm::simd-pack-mask->tag mask))
+                 `(eql (%simd-pack-tag ,object) ,(sb-kernel::simd-pack-mask->tag mask))
                  `(logbitp (%simd-pack-tag ,object) ,mask))))))
 
 #+sb-simd-pack-256
@@ -1200,8 +1346,18 @@
         `(simd-pack-256-p ,object)
         `(and (simd-pack-256-p ,object)
               ,(if (= (logcount mask) 1)
-                   `(eql (%simd-pack-256-tag ,object) ,(sb-vm::simd-pack-mask->tag mask))
+                   `(eql (%simd-pack-256-tag ,object) ,(sb-kernel::simd-pack-mask->tag mask))
                    `(logbitp (%simd-pack-256-tag ,object) ,mask))))))
+
+#+sb-simd-pack-512
+(defun source-transform-simd-pack-512-typep (object type)
+  (let ((mask (simd-pack-512-type-tag-mask type)))
+    (if (= mask sb-kernel::+simd-pack-wild+)
+        `(simd-pack-512-p ,object)
+        `(and (simd-pack-512-p ,object)
+              ,(if (= (logcount mask) 1)
+                   `(eql (%simd-pack-512-tag ,object) ,(sb-kernel::simd-pack-mask->tag mask))
+                   `(logbitp (%simd-pack-512-tag ,object) ,mask))))))
 
 ;;; Return the predicate and type from the most specific entry in
 ;;; *TYPE-PREDICATES* that is a supertype of TYPE.
@@ -1226,63 +1382,69 @@
 ;;; the array has a header.
 (defun test-array-dimensions (original-obj type stype simple-array-header-p object-type)
   (declare (type array-type type stype))
-  (let* ((obj `(truly-the ,(type-specifier stype) ,original-obj))
-         (dims (array-type-dimensions type))
-         (header-test (if simple-array-header-p
-                          `(simple-array-header-p ,original-obj)
-                          `(array-header-p ,original-obj)))
-         (object-dims (let ((int (type-intersection object-type (specifier-type 'array))))
-                        (if (eq int *empty-type*)
-                            '*
-                            (ctype-array-dimensions int))))
-         (object-rank (unless (eq object-dims '*)
-                        (length object-dims))))
+  (let ((dims (array-type-dimensions type)))
     (unless (or (eq dims '*)
                 (equal dims (array-type-dimensions stype)))
-      (cond ((cdr dims)
-             (values `(,@(unless (eql object-rank (length dims))
-                           (if (and simple-array-header-p
-                                    (vop-existsp :translate simple-array-header-of-rank-p)
-                                    (eq (array-type-dimensions stype) '*))
-                               `((simple-array-header-of-rank-p ,original-obj ,(length dims)))
-                               `(,(if simple-array-header-p
-                                      `(simple-array-header-p ,original-obj)
-                                      `(arrayp ,original-obj))
-                                 ,@(when (eq (array-type-dimensions stype) '*)
-                                     (if (vop-existsp :translate array-rank=)
-                                         `((array-rank= ,obj ,(length dims)))
-                                         `((= (array-rank ,obj) ,(length dims))))))))
-                       ,@(loop for d in dims
-                               for i from 0
-                               unless (or (eq '* d)
-                                          (and (listp object-dims)
-                                               (eql (nth i object-dims) d)))
-                               collect `(= (%array-dimension ,obj ,i) ,d)))
-                     t))
-            ((not dims)
-             (values `(,header-test
-                       (= (array-rank ,obj) 0))
-                     t))
-            ((not (array-type-complexp type))
-             (if (csubtypep stype (specifier-type 'vector))
-                 (values (unless (eq '* (car dims))
-                           `((= (vector-length ,obj) ,@dims)))
-                         nil)
-                 (values (if (eq '* (car dims))
-                             `((simple-rank-1-array-*-p ,original-obj))
-                             `((simple-rank-1-array-*-p ,original-obj)
-                               (= (vector-length (truly-the (simple-array * (*)) ,original-obj)) ,@dims)))
-                         nil
-                         nil
-                         t)))
-            (t
-             (values (unless (eq '* (car dims))
-                       `((= (if ,header-test
-                                (%array-dimension ,obj 0)
-                                (vector-length ,obj))
-                            ,@dims)))
-                     nil
-                     (car dims)))))))
+     (let* ((obj `(truly-the ,(type-specifier stype) ,original-obj))
+            (header-test (if simple-array-header-p
+                             `(simple-array-header-p ,original-obj)
+                             `(array-header-p ,original-obj)))
+            (object-dims (let ((int (type-intersection object-type (specifier-type 'array))))
+                           (if (eq int *empty-type*)
+                               '*
+                               (ctype-array-dimensions int))))
+            (object-rank (unless (eq object-dims '*)
+                           (length object-dims))))
+       (cond ((cdr dims)
+              (values `(,@(cond ((not (eql object-rank (length dims)))
+                                 (if (and simple-array-header-p
+                                          (vop-existsp :translate simple-array-header-of-rank-p)
+                                          (eq (array-type-dimensions stype) '*))
+                                     `((simple-array-header-of-rank-p ,original-obj ,(length dims)))
+                                     `(,(if simple-array-header-p
+                                            `(simple-array-header-p ,original-obj)
+                                            `(arrayp ,original-obj))
+                                       ,@(when (eq (array-type-dimensions stype) '*)
+                                           (if (vop-existsp :translate array-rank=)
+                                               `((array-rank= ,obj ,(length dims)))
+                                               `((= (array-rank ,obj) ,(length dims))))))))
+                                ((not (csubtypep object-type
+                                                 (if simple-array-header-p
+                                                     (specifier-type 'simple-array)
+                                                     (specifier-type 'array))))
+                                 `((,(if simple-array-header-p 'simple-array-p 'arrayp)
+                                    ,original-obj))))
+                        ,@(loop for d in dims
+                                for i from 0
+                                unless (or (eq '* d)
+                                           (and (listp object-dims)
+                                                (eql (nth i object-dims) d)))
+                                collect `(= (%array-dimension ,obj ,i) ,d)))
+                      t))
+             ((not dims)
+              (values `(,header-test
+                        (= (array-rank ,obj) 0))
+                      t))
+             ((not (array-type-complexp type))
+              (if (csubtypep stype (specifier-type 'vector))
+                  (values (unless (eq '* (car dims))
+                            `((= (vector-length ,obj) ,@dims)))
+                          nil)
+                  (values (if (eq '* (car dims))
+                              `((simple-rank-1-array-*-p ,original-obj))
+                              `((simple-rank-1-array-*-p ,original-obj)
+                                (= (vector-length (truly-the (simple-array * (*)) ,original-obj)) ,@dims)))
+                          nil
+                          nil
+                          t)))
+             (t
+              (values (unless (eq '* (car dims))
+                        `((= (if ,header-test
+                                 (%array-dimension ,obj 0)
+                                 (vector-length ,obj))
+                             ,@dims)))
+                      nil
+                      (car dims))))))))
 
 ;;; Return forms to test that OBJ has the element-type specified by type
 ;;; specified by TYPE, where STYPE is the type we have checked against (which
@@ -1383,10 +1545,26 @@
                                                            (return nil)))))))))))
                               t))))))))))
 
+(defun test-array-element-type-not-vector (obj type object-type)
+  (declare (type array-type type))
+  (let ((eltype (array-type-specialized-element-type type)))
+    (unless (or (eq eltype *wild-type*)
+                (csubtypep object-type
+                           (make-array-type '*
+                                            :element-type eltype
+                                            :specialized-element-type eltype)))
+      (let* ((typecode (sb-vm:saetp-typecode (find-saetp-by-ctype eltype)))
+             (complexp (array-type-complexp type)))
+        (cond ((not complexp)
+               `(and (%other-pointer-p ,obj)
+                     (let ((widetag (%other-pointer-widetag object)))
+                       (and (eq widetag sb-vm:simple-array-widetag)
+                            (eq ,typecode (%other-pointer-widetag (%array-data object))))))))))))
+
 ;;; If we can find a type predicate that tests for the type without
 ;;; dimensions, then use that predicate and test for dimensions.
 ;;; Otherwise, just do %TYPEP.
-(defun source-transform-array-typep (object type &optional (object-type *universal-type*))
+(defun source-transform-array-typep (object type object-type)
   ;; Intercept (SIMPLE-ARRAY * (*)) because otherwise it tests
   ;; (AND SIMPLE-ARRAY (NOT ARRAY-HEADER)) to weed out rank 0 and >1.
   ;; By design the simple arrays of of rank 1 occupy a contiguous
@@ -1579,16 +1757,13 @@
        (type (make-symbol "TYPE")))
     (declare (ignorable layout))
 
+    (acond
     ;; Easiest case first: single bit test.
-    (cond ((member name '(condition pathname structure-object))
-           (let ((flag (case name
-                         (condition +condition-layout-flag+)
-                         (pathname  +pathname-layout-flag+)
-                         (t         +structure-layout-flag+))))
+          ((sb-vm::struct-typep-bit-test-p name)
             (if (vop-existsp :translate structure-typep)
                 `(structure-typep object ,layout)
                 `(and (%instancep object)
-                      (logtest (,get-flags (%instance-layout object)) ,flag)))))
+                      (logtest (,get-flags (%instance-layout object)) ,it))))
 
           ;; Next easiest: Sealed and no subtypes. Typically for DEFSTRUCT only.
           ;; Even if you don't seal a DEFCLASS, we're allowed to assume that things
@@ -1683,27 +1858,34 @@
                             c
                             (return-from %source-transform-typep-simple))))
                      (careful-specifier-type type)))))
-   (when ctype
-     (or
-      (cond ((eq ctype *universal-type*) `(progn ,object t))
-            ((eq ctype *empty-type*) `(progn ,object nil)))
-      (and (not (intersection-type-p ctype))
-           (multiple-value-bind (constantp value) (type-singleton-p ctype)
-             (and constantp
-                  `(eql ,object ',value))))
-      (handler-case
-          (or
-           (let ((pred (backend-type-predicate ctype)))
-             (when pred `(,pred ,object)))
-           (let* ((negated (type-negation ctype))
-                  (pred (backend-type-predicate negated)))
-             (cond (pred
-                    `(not (,pred ,object)))
-                   ((numeric-type-p negated)
-                    `(not (typep ,object ',(type-specifier negated)))))))
-        #+sb-xc-host
-        (sb-kernel::cross-type-warning
-            nil))))))
+    (when ctype
+      (or
+       (cond ((eq ctype *universal-type*) `(progn ,object t))
+             ((eq ctype *empty-type*) `(progn ,object nil)))
+       (and (not (intersection-type-p ctype))
+            (multiple-value-bind (constantp value) (type-singleton-p ctype)
+              (and constantp
+                   `(eql ,object ',value))))
+       (handler-case
+           (or
+            (when (eq ctype (specifier-type 'boolean))
+              `(let ((object ,object))
+                 (if (eq object nil)
+                     t
+                     (eq object t))))
+            (let ((pred (backend-type-predicate ctype)))
+              (when pred `(,pred ,object)))
+            (let* ((negated (type-negation ctype))
+                   (pred (backend-type-predicate negated)))
+              (cond (pred
+                     `(not (,pred ,object)))
+                    ((numeric-type-p negated)
+                     `(not (typep ,object ',(type-specifier negated))))))
+            (when (classoid-p ctype)
+              `(%instance-typep ,object ',type)))
+         #+sb-xc-host
+         (sb-kernel::cross-type-warning
+             nil))))))
 
 ;;; If the specifier argument is a quoted constant, then we consider
 ;;; converting into a simple predicate or other stuff. If the type is
@@ -1733,14 +1915,16 @@
        ((or union-type numeric-union-type)
         (source-transform-union-typep object object-lvar ctype))
        (intersection-type
-        (source-transform-intersection-typep object ctype))
+        (source-transform-intersection-typep object ctype (lvar-type object-lvar)))
        (member-type
-        `(if (member ,object ',(member-type-members ctype)) t))
+        (let ((members (member-type-members ctype)))
+          (if (<= (length members) 3) ;; Transform a test for BOOLEAN quicker
+              `(boolean-or ,@(loop for m in members
+                                   collect `(eql ,object ',m)))
+              `(if (member ,object ',members) t))))
        (args-type
         (compiler-warn "illegal type specifier for TYPEP: ~S" type)
         (return-from transform-typep (values nil t)))
-       (classoid
-        `(%instance-typep ,object ',type))
        (array-type
         (source-transform-array-typep object ctype (lvar-type object-lvar)))
        (cons-type
@@ -1753,6 +1937,9 @@
        #+sb-simd-pack-256
        (simd-pack-256-type
         (source-transform-simd-pack-256-typep object ctype))
+       #+sb-simd-pack-512
+       (simd-pack-512-type
+        (source-transform-simd-pack-512-typep object ctype))
        (t nil)))
    `(%typep ,object ',type)))
 
@@ -1867,7 +2054,7 @@
                     (error "~a is not a subtype of VECTOR." type)))))
     (simplify type)))
 
-(defun strip-array-dimensions-and-complexity (type &optional simple)
+(defun strip-array-dimensions-and-complexity (type &optional simple strip-et)
   (labels ((process-compound-type (types)
              (let (array-types)
                (dolist (type types)
@@ -1878,16 +2065,21 @@
            (strip (type)
              (cond ((array-type-p type)
                     (let ((dim (array-type-dimensions type)))
-                      (make-array-type
-                       (if (eq dim '*)
-                           dim
-                           (make-list (length dim)
-                                      :initial-element '*))
-                       :complexp (if simple
-                                     nil
-                                     :maybe)
-                       :element-type (array-type-element-type type)
-                       :specialized-element-type (array-type-specialized-element-type type))))
+                      (multiple-value-bind (et set)
+                          (if strip-et
+                              (values *wild-type* *wild-type*)
+                              (values (array-type-element-type type)
+                                      (array-type-specialized-element-type type)))
+                       (make-array-type
+                        (if (eq dim '*)
+                            dim
+                            (make-list (length dim)
+                                       :initial-element '*))
+                        :complexp (if simple
+                                      nil
+                                      :maybe)
+                        :element-type et
+                        :specialized-element-type set))))
                    ((union-type-p type)
                     (process-compound-type (union-type-types type)))
                    ((intersection-type-p type)
@@ -2017,34 +2209,39 @@
            ;; specifier, NOT the dimension of the input. This is a rational choice
            ;; because one could not argue that incorrect code should have taken the
            ;; bad input's length when COERCE was asked for an exact type of output.
-           `(truly-the ,result
-               (if ,already-type-p
-                   x
-                   ,(cond ((eq dimension '*)
-                           (cond ((and (lvar-matches x :fun-names '(reverse nreverse
-                                                                    sb-impl::list-reverse
-                                                                    sb-impl::vector-reverse
-                                                                    sb-impl::list-nreverse
-                                                                    sb-impl::vector-nreverse))
-                                       (almost-immediately-used-p x (lvar-use x) :flushable t))
-                                  (splice-fun-args x :any 1)
+           (or
+            (and (eq dimension '*)
+                 (cmatch (node)
+                   ((coerce (:lvar lvar (reverse x)) *)
+                    (when (lvar-almost-immediately-used-p lvar :flushable t)
+                      `(truly-the ,result
                                   ;; The make-array transform can handle this
-                                  `(make-array (length x) ,@specialization :initial-contents (reverse x)))
-                                 (t
-                                  #+ubsan
-                                  ;; Passing :INITIAL-CONTENTS avoids allocating ubsan shadow bits,
-                                  ;; but redundantly checks the length of the input in MAKE-ARRAY's
-                                  ;; transform because we don't or can't infer that LENGTH gives the
-                                  ;; same answer each time it is called on X. There may be a way to
-                                  ;; extract more efficiency - at least eliminate the unreachable
-                                  ;; error-signaling code on mismatch - but I don't care to try.
-                                  `(make-array (length x) ,@specialization :initial-contents x)
-                                  #-ubsan ; better: do not generate a redundant LENGTH check
-                                  `(replace (make-array (length x) ,@specialization) x))))
-                          ((policy node (= safety 0)) ; Disregard the input length
-                           `(replace (make-array ,dimension ,@specialization) x))
-                          (t
-                           `(make-array ,dimension ,@specialization :initial-contents x))))))))
+                                  (make-array (length x) ,@specialization :initial-contents (reverse x)))))
+                   ((coerce (nreverse x) *)
+                    `(truly-the ,result
+                                (if ,already-type-p
+                                    (nreverse x)
+                                    (make-array (length x) ,@specialization :initial-contents (reverse x)))))
+                   (t
+                    nil)))
+            `(truly-the ,result
+                        (if ,already-type-p
+                            x
+                            ,(cond ((eq dimension '*)
+                                    #+ubsan
+                                    ;; Passing :INITIAL-CONTENTS avoids allocating ubsan shadow bits,
+                                    ;; but redundantly checks the length of the input in MAKE-ARRAY's
+                                    ;; transform because we don't or can't infer that LENGTH gives the
+                                    ;; same answer each time it is called on X. There may be a way to
+                                    ;; extract more efficiency - at least eliminate the unreachable
+                                    ;; error-signaling code on mismatch - but I don't care to try.
+                                    `(make-array (length x) ,@specialization :initial-contents x)
+                                    #-ubsan ; better: do not generate a redundant LENGTH check
+                                    `(replace (make-array (length x) ,@specialization) x))
+                                   ((policy node (= safety 0)) ; Disregard the input length
+                                    `(replace (make-array ,dimension ,@specialization) x))
+                                   (t
+                                    `(make-array ,dimension ,@specialization :initial-contents x)))))))))
       ((type= tspec (specifier-type 'list))
        `(coerce-to-list x))
       ((csubtypep tspec (specifier-type 'extended-sequence))
@@ -2072,9 +2269,36 @@
         tval)))))
 
 (when-vop-existsp (:translate unsigned-byte-x-p)
-  (deftransform unsigned-byte-x-p
-      ((object x) (t t) * :important nil :node node)
+  (deftransform unsigned-byte-x-p ((object x) (t t) * :important nil :node node)
     (ir1-transform-type-predicate object (make-numeric-type 'unsigned-byte (lvar-value x)) node)))
+
+(deftransform signed-byte-x-p ((object x) (t t) * :important nil :node node)
+  (block nil
+    (catch 'give-up-ir1-transform
+      (return (ir1-transform-type-predicate object
+                                            (make-numeric-type 'signed-byte (lvar-value x)) node)))
+    (delay-ir1-transform node :ir1-phases)
+    (let ((x (lvar-value x))
+          (unsigned (lvar-subtypep object unsigned-byte)))
+      (multiple-value-bind (q r) (truncate x sb-vm:n-word-bits)
+        `(if (fixnump object)
+             t
+             (if (bignump object)
+                 ,(if (zerop r)
+                      `(<= (%bignum-length (truly-the bignum object)) ,q)
+                      (multiple-value-bind (digits left) (truncate (1- x) sb-vm:n-word-bits)
+                        `(let ((len (%bignum-length (truly-the bignum object))))
+                           (cond
+                             ((< len ,(1+ digits)) t)
+                             ((> len ,(1+ digits)) nil)
+                             (t
+                              (let ((digit (sb-bignum:%bignum-ref (truly-the bignum object) ,digits)))
+                                ,(if unsigned
+                                     (if (zerop left)
+                                         `(eq digit 0)
+                                         `(typep digit '(unsigned-byte ,left)))
+                                     `(typep (mask-signed-field sb-vm:n-word-bits digit)
+                                             '(signed-byte ,(1+ left))))))))))))))))
 
 (deftransform %other-pointer-p ((object))
   (let ((type (lvar-type object)))
@@ -2145,6 +2369,9 @@
 (deftransform sequencep ((x) ((not extended-sequence)))
   `(typep x '(or list vector)))
 
+(deftransform simple-array-p ((x) ((not vector)) * :important nil)
+  `(%other-pointer-subtype-p x '(,sb-vm:simple-array-widetag)))
+
 ;;; See if we can strength-reduce (EQ (TYPE-OF A) (TYPE-OF B)) on structure-objects.
 ;;; This transform is not valid if the objects could be STANDARD-OBJECT because
 ;;; an obsolete instance should invoke the obsolete trap.
@@ -2196,3 +2423,136 @@
 (deftransform class-of ((object) (structure-object) * :node node :important nil)
   (delay-ir1-transform node :ir1-phases)
   `(classoid-pcl-class (layout-classoid (%instance-layout object))))
+
+(defun widetag-ctype (widetag)
+  (declare (type (unsigned-byte 8) widetag))
+  (svref
+   (load-time-value
+    (let ((table (make-array 64 :initial-element nil)))
+      (flet ((def (widetag specifier)
+               (setf (svref table (ash widetag -2))
+                     (specifier-type specifier))))
+        (def sb-vm:bignum-widetag 'bignum)
+        (def sb-vm:ratio-widetag 'ratio)
+        (def sb-vm:single-float-widetag 'single-float)
+        (def sb-vm:double-float-widetag 'double-float)
+        (def sb-vm:complex-rational-widetag '(complex rational))
+        (def sb-vm:complex-single-float-widetag '(complex single-float))
+        (def sb-vm:complex-double-float-widetag '(complex double-float))
+
+        (def sb-vm:symbol-widetag '(and symbol (not null)))
+        (def sb-vm:sap-widetag 'system-area-pointer)
+        (def sb-vm:code-header-widetag 'code-component)
+        (def sb-vm:instance-widetag 'instance)
+        (def sb-vm:funcallable-instance-widetag 'funcallable-instance)
+        (def sb-vm:character-widetag 'character)
+        (def sb-vm:weak-pointer-widetag 'weak-pointer)
+        (def sb-vm:fdefn-widetag 'fdefn)
+        #+sb-simd-pack
+        (def sb-vm:simd-pack-widetag 'simd-pack)
+        #+sb-simd-pack-256
+        (def sb-vm:simd-pack-256-widetag 'simd-pack-256)
+        #+sb-simd-pack-512
+        (def sb-vm:simd-pack-512-widetag 'simd-pack-512)
+        #+sb-simd-pack-512
+        (def sb-vm:simd-pack-512-mask-widetag 'simd-pack-512-mask)
+
+        (def sb-vm:simple-array-widetag '(and simple-array (not vector)))
+
+        (def sb-vm:simple-array-nil-widetag '(simple-array nil (*)))
+        (def sb-vm:simple-vector-widetag '(simple-array t (*)))
+        (def sb-vm:simple-bit-vector-widetag '(simple-array bit (*)))
+        (def sb-vm:simple-array-unsigned-byte-2-widetag
+             '(simple-array (unsigned-byte 2) (*)))
+        (def sb-vm:simple-array-unsigned-byte-4-widetag
+             '(simple-array (unsigned-byte 4) (*)))
+        (def sb-vm:simple-array-unsigned-byte-7-widetag
+             '(simple-array (unsigned-byte 7) (*)))
+        (def sb-vm:simple-array-unsigned-byte-8-widetag
+             '(simple-array (unsigned-byte 8) (*)))
+        (def sb-vm:simple-array-unsigned-byte-15-widetag
+             '(simple-array (unsigned-byte 15) (*)))
+        (def sb-vm:simple-array-unsigned-byte-16-widetag
+             '(simple-array (unsigned-byte 16) (*)))
+        (def sb-vm:simple-array-unsigned-byte-31-widetag
+             '(simple-array (unsigned-byte 31) (*)))
+        (def sb-vm:simple-array-unsigned-byte-32-widetag
+             '(simple-array (unsigned-byte 32) (*)))
+        (def sb-vm:simple-array-unsigned-fixnum-widetag
+             `(simple-array (unsigned-byte ,sb-vm:n-positive-fixnum-bits) (*)))
+        #+64-bit
+        (def sb-vm:simple-array-unsigned-byte-63-widetag
+             '(simple-array (unsigned-byte 63) (*)))
+        #+64-bit
+        (def sb-vm:simple-array-unsigned-byte-64-widetag
+             '(simple-array (unsigned-byte 64) (*)))
+        (def sb-vm:simple-array-signed-byte-8-widetag
+             '(simple-array (signed-byte 8) (*)))
+        (def sb-vm:simple-array-signed-byte-16-widetag
+             '(simple-array (signed-byte 16) (*)))
+        (def sb-vm:simple-array-signed-byte-32-widetag
+             '(simple-array (signed-byte 32) (*)))
+        (def sb-vm:simple-array-fixnum-widetag
+             '(simple-array fixnum (*)))
+        #+64-bit
+        (def sb-vm:simple-array-signed-byte-64-widetag
+             '(simple-array (signed-byte 64) (*)))
+        (def sb-vm:simple-array-single-float-widetag
+             '(simple-array single-float (*)))
+        (def sb-vm:simple-array-double-float-widetag
+             '(simple-array double-float (*)))
+        (def sb-vm:simple-array-complex-single-float-widetag
+             '(simple-array (complex single-float) (*)))
+        (def sb-vm:simple-array-complex-double-float-widetag
+             '(simple-array (complex double-float) (*)))
+
+        (def sb-vm:simple-base-string-widetag '(simple-array base-char (*)))
+        #+sb-unicode
+        (def sb-vm:simple-character-string-widetag
+             '(simple-array character (*)))
+
+        (def sb-vm:complex-base-string-widetag
+             '(and (vector base-char) (not simple-array)))
+        #+sb-unicode
+        (def sb-vm:complex-character-string-widetag
+             '(and (vector character) (not simple-array)))
+        (def sb-vm:complex-bit-vector-widetag
+             '(and bit-vector (not simple-array)))
+        (def sb-vm:complex-vector-widetag
+             '(and vector
+                   (not simple-array)
+                   (not (vector base-char))
+                   #+sb-unicode (not (vector character))
+                   (not bit-vector)))
+        (def sb-vm:complex-array-widetag
+             '(and array (not vector) (not simple-array))))
+      table)
+    t)
+   (ash widetag -2)))
+
+(defun type-from-widetags (widetags)
+  (let (result)
+    (loop for w in widetags
+          for type = (or (widetag-ctype w)
+                         (return-from type-from-widetags))
+          do (setf result
+                   (if result
+                       (type-union result type)
+                       type)))
+    result))
+
+(deftransform %other-pointer-subtype-p ((object widetags) (t (constant-arg cons)) * :important nil :node node)
+  (ir1-transform-type-predicate object
+                                (or (type-from-widetags (lvar-value widetags))
+                                    (give-up-ir1-transform))
+                                node))
+
+(deftransform array-header-p ((object) (t) * :important nil :node node)
+  (ir1-transform-type-predicate object
+                                (specifier-type '(and array (not (simple-array * (*)))))
+                                node))
+
+(deftransform simple-array-header-p ((object) (t) * :important nil :node node)
+  (ir1-transform-type-predicate object
+                                (specifier-type '(and simple-array (not vector)))
+                                node))

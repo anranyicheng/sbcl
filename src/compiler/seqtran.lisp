@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -142,22 +142,18 @@
 ;;; MAP is %MAP plus a check to make sure that any length specified in
 ;;; the result type matches the actual result. We also wrap it in a
 ;;; TRULY-THE for the most specific type we can determine.
-(deftransform map ((result-type-arg fun seq &rest seqs) * * :node node)
+(deftransform map ((result-type-arg fun seq &rest seqs) ((constant-arg t) &rest t) * :node node)
   (let* ((seq-names (make-gensym-list (length seqs)))
-         (constant-result-type-arg-p (constant-lvar-p result-type-arg))
          (nil-p)
          ;; what we know about the type of the result. (Note that the
          ;; "result type" argument is not necessarily the type of the
          ;; result, since NIL means the result has NULL type.)
-         (result-type (if constant-result-type-arg-p
-                          (let ((result-type-arg-value
-                                  (lvar-value result-type-arg)))
-                            (cond (result-type-arg-value)
-                                  (t
-                                   (setf nil-p t)
-                                   'null)))
-                          'consed-sequence))
+         (result-type (cond ((lvar-value result-type-arg))
+                            (t
+                             (setf nil-p t)
+                             'null)))
          (result-ctype (ir1-transform-specifier-type result-type)))
+    (check-sequence-result-type result-ctype node)
     `(lambda (result-type-arg fun seq ,@seq-names)
        (the* (,result-type :context map)
              (truly-the
@@ -400,19 +396,17 @@
 
 
 ;;; Arrays with a fill-pointer check bounds differently in ELT.
-(deftransform elt ((s i) (simple-array t) *)
-  '(aref s i))
+(deftransform elt ((array index) (simple-array t) * :node node)
+  (aref-transform array index node))
 
-(deftransform elt ((s i) (list t) * :policy (< safety 3))
-  (when (eql (lvar-type s) (specifier-type 'null))
-    (give-up-ir1-transform))
-  '(nth i s))
+(deftransform elt ((s i) (list t))
+  '(elt-list s i))
 
-(deftransform %setelt ((s i v) ((simple-array * (*)) t t) *)
-  '(setf (aref s i) v))
+(deftransform %setelt ((array index new-value) ((simple-array * (*)) t t) * :node node)
+  (setf-aref-transform array index node))
 
-(deftransform %setelt ((s i v) (list t t) * :policy (< safety 3))
-  '(setf (car (nthcdr i s)) v))
+(deftransform %setelt ((s i v) (list t t))
+  '(%setelt-list s i v))
 
 (deftransform %check-vector-sequence-bounds ((vector start end)
                                              (vector t t) *
@@ -423,9 +417,6 @@
          (if (<= 0 start (or end length) length)
              (or end length)
              (sequence-bounding-indices-bad-error vector start end)))))
-
-(sb-xc:deftype eq-comparable-type ()
-  '(or fixnum #+64-bit single-float (not number)))
 
 ;;; True if EQL comparisons involving type can be simplified to EQ.
 (defun eq-comparable-type-p (type)
@@ -703,6 +694,20 @@
                   test)
         test))))
 
+(defun lower-test (test type1 type2)
+  (cond ((and (memq test '(equalp =))
+              (csubtypep type1 (specifier-type 'integer))
+              (csubtypep type2 (specifier-type 'integer)))
+         (setf test (if (or (csubtypep type1 (specifier-type 'fixnum))
+                            (csubtypep type2 (specifier-type 'fixnum)))
+                        'eq
+                        'eql)))
+        ((and (eq test 'char=)
+              (csubtypep type1 (specifier-type 'character))
+              (csubtypep type2 (specifier-type 'character)))
+         (setf test 'eq)))
+  test)
+
 (defun change-test-based-on-item-and-sequence-type (test item sequence key)
   (let* ((test (if test
                    (lvar-fun-is test '(eql equal equalp char= char-equal =))
@@ -713,17 +718,44 @@
       (unless (eq test 'eq)
         (let ((elt (sequence-element-type sequence key)))
           (setf test (change-test-based-on-item test elt))
-          (cond ((and (memq test '(equalp =))
-                      (csubtypep (lvar-type item) (specifier-type 'integer))
-                      (csubtypep elt (specifier-type 'integer)))
-                 (setf test (if (or (csubtypep (lvar-type item) (specifier-type 'fixnum))
-                                    (csubtypep elt (specifier-type 'fixnum)))
-                                'eq
-                                'eql)))
-                ((and (eq test 'char=)
-                      (csubtypep (lvar-type item) (specifier-type 'character))
-                      (csubtypep elt (specifier-type 'character)))
-                 (setf test 'eq))))))
+          (setf test (lower-test test (lvar-type item) elt)))))
+    (unless (eq test test-origin)
+      test)))
+
+(defun change-test-based-on-sequence-type (test sequence key)
+  (let* ((test (if test
+                   (lvar-fun-is test '(eql equal equalp char= char-equal =))
+                   'eql))
+         (test-origin test))
+    (when test
+      (unless (eq test 'eq)
+        (let ((elt (sequence-element-type sequence key)))
+          (setf test (change-test-based-on-item test elt))
+          (unless (eq test 'eq)
+            (cond ((and (memq test '(equalp =))
+                        (csubtypep elt (specifier-type 'integer)))
+                   (setf test (if (csubtypep elt (specifier-type 'fixnum))
+                                  'eq
+                                  'eql)))
+                  ((and (eq test 'char=)
+                        (csubtypep elt (specifier-type 'character)))
+                   (setf test 'eq)))))))
+    (unless (eq test test-origin)
+      test)))
+
+(defun change-test-based-on-two-sequences-types (test sequence1 sequence2 key)
+  (let* ((test (if test
+                   (lvar-fun-is test '(eql equal equalp char= char-equal =))
+                   'eql))
+         (test-origin test))
+    (when test
+      (unless (eq test 'eq)
+        (let ((elt1 (sequence-element-type sequence1 key))
+              (elt2 (sequence-element-type sequence2 key)))
+          (setf test (change-test-based-on-item test elt1))
+          (unless (eq test 'eq)
+            (setf test (change-test-based-on-item test elt2))
+            (setf test (lower-test test elt1 elt2))))))
     (unless (eq test test-origin)
       test)))
 
@@ -735,8 +767,9 @@
                    (test (symbolicate "%" name "-TEST"))
                    (key-test (symbolicate "%" name "-KEY-TEST")))
                `(progn
-                  (deftransform ,name ((item list &key key test test-not) * * :node node)
-                    (transform-list-item-seek ',name item list key test test-not node))
+                  ,@(unless (eq name 'member) ; tries its own thing first
+                      `((deftransform ,name ((item list &key key test test-not) * * :node node)
+                          (transform-list-item-seek ',name item list key test test-not node))))
                   (deftransform ,basic ((item list) * * :important nil :node node)
                     (transform-list-item-seek ',name item list nil nil nil node 'eql))
                   (deftransform ,basic ((item list) (eq-comparable-type t) * :important nil)
@@ -783,6 +816,87 @@
   (def assoc  t)
   (def member t)
   (def rassoc t))
+
+;; In situations where MEMBER is used only as a boolean, if we see (MEMBER x `(...))
+;; where it did not simplify to QUOTE, the instead of constructing a list  we can
+;; forward all args of LIST or LIST* to a new lambda that performs the membership
+;; test without consing. There are (at most) three collections of elements:
+;; (1) a bounded set of constants: These can use a hash-based, or range-based,
+;;     or bit-test-based comparison, or at worse an IF/ELSE chain.
+;;     It'll produce whatever the MEMBER optimizer would ordinarily do.
+;; (2) a bounded set of non-constants: this becomes an IF/ELSE chain.
+;; (3) a variable tail if present becomes another MEMBER call.
+;; If the list elements are all constants, it should have been folded to a constant
+;; list by the #\` optimizer, however the user might have hand-written an expression
+;; such as (MEMBER X (LIST 'a 'b 'c)) but more likely that came from a macro,
+;; in which case LIST would not have been folded.
+;;
+;; TODOs:
+;; - For non-constant lists, in general FIND gets more aggressive open-coding so
+;;   we should prefer to transform MEMBER to FIND,  taking care to avoid the semantic
+;;   difference where NIL is found, which for MEMBER is "true" since it returns a cons.
+;; - Consider similar ways that FIND-IF, MEMBER-IF can avoid constructing the list
+(defun try-member-predicate-transform (list-lvar key test test-not)
+  (let ((list-ctor (lvar-uses list-lvar)))
+    ;; I see no reason to attempt this transform with KEY or TEST-NOT.
+    (unless (and (and (null key) (null test-not))
+                 (combination-p list-ctor)
+                 (lvar-fun-is (combination-fun list-ctor)
+                              '(sb-impl::|List| sb-impl::|List*| list list*)))
+      (return-from try-member-predicate-transform))
+    (binding*
+        ((parameters (make-gensym-list (length (combination-args list-ctor))))
+         ((literals non-literals dotted-tail)
+          (let* ((star (lvar-fun-is (combination-fun list-ctor)
+                                    '(sb-impl::|List*| list*)))
+                 (args (combination-args list-ctor))
+                 (last (car (last args)))
+                 (formals parameters))
+            (collect ((literals) (non-literals))
+              (dolist (lvar (if star (butlast args) args))
+                (cond ((and (constant-lvar-p lvar)
+                            (let ((value (lvar-value lvar)))
+                              (when (dumpable-leaflike-p value)
+                                (literals value)
+                                t))))
+                      (t
+                       (non-literals (car formals))))
+                (pop formals))
+              (cond ((not star)
+                     (values (literals) (non-literals) nil))
+                    ((constant-lvar-p last) ; `(a b ,x y z) has a dotted tail of (y z)
+                     (unless (proper-list-p (lvar-value last))
+                       (return-from try-member-predicate-transform))
+                     (values (nconc (literals) (lvar-value last)) (non-literals) nil))
+                    (t
+                     (values (literals) (non-literals) (car formals)))))))
+         ;; SET-DIFFERENCE does not promise to be order-preserving, but
+         ;; it doesn't matter.
+         (ignore (set-difference parameters (cons dotted-tail non-literals))))
+      (splice-fun-args list-lvar :any nil)
+      (when ignore (setq ignore `((declare (ignore ,@ignore)))))
+      (if (not test)
+          `(lambda (item ,@parameters)
+             ,@ignore
+             (or ,@(if literals `((member item ',literals)))
+                 (when (or ,@(mapcar (lambda (varname) `(eql item ,varname))
+                                     non-literals))
+                   '(t)) ; return a non-nil list as MEMBER requires
+                 ,@(if dotted-tail `((member item ,dotted-tail)))))
+          `(lambda (item ,@parameters &key test)
+             ,@ignore
+             (or ,@(if literals `((member item ',literals :test test)))
+                 (when (or ,@(mapcar (lambda (varname) `(funcall test item ,varname))
+                                     non-literals))
+                   '(t))
+                 ,@(if dotted-tail `((member item ,dotted-tail :test test)))))))))
+
+(deftransform member ((item list &key key test test-not) * * :node node)
+  ;; If the list argument is a runtime-constructed list, and the result of MEMBER
+  ;; is used only for its truth value, try to avoid constructing the list.
+  (or (and (if-p (node-dest node))
+           (try-member-predicate-transform list key test test-not))
+      (transform-list-item-seek 'member item list key test test-not node)))
 
 ;;; A similar transform used to apply to MEMBER and ASSOC, but since
 ;;; TRANSFORM-LIST-ITEM-SEEK now takes care of them those transform
@@ -938,10 +1052,7 @@
          (element-type (type-specifier element-ctype))
          (saetp (unless (eq *wild-type* element-ctype)
                   (find-saetp-by-ctype element-ctype))))
-    (cond ((eq *wild-type* element-ctype)
-           (delay-ir1-transform node :constraint)
-           `(vector-fill seq item start end))
-          ((and (csubtypep type (specifier-type 'simple-base-string))
+    (cond ((and (csubtypep type (specifier-type 'simple-base-string))
                 (not start)
                 (not end)
                 (policy node (>= speed space)))
@@ -1032,40 +1143,46 @@
                 ((eq fun-name 'quickfill)
                  ;; array is simple, and out-of-bounds can't happen
                  `(,basher ,bash-value seq 0 (vector-length seq)))
-                ;; FIXME: isn't this (NOT (CONSERVATIVE-ARRAY-TYPE-COMPLEXP (lvar-type seq))) ?
-                ((csubtypep (lvar-type seq) (specifier-type '(simple-array * (*))))
-                  `(block nil
-                     (tagbody
-                        (let* ((len (vector-length seq))
-                               (end (cond (end
-                                           (when (> end len)
-                                             (go bad-index))
-                                           end)
-                                          (len))))
-                          (return (,basher ,bash-value seq
-                                           ,(if (or (not start)
-                                                    (and (constant-lvar-p start)
-                                                         (eql (lvar-value start) 0)))
-                                                0
-                                                `(if (> start end)
-                                                     (go bad-index)
-                                                     start))
-                                           (- end start))))
-                      bad-index
-                        (sequence-bounding-indices-bad-error seq start end))))
+                ;; isn't this (NOT (CONSERVATIVE-ARRAY-TYPE-COMPLEXP (lvar-type seq))) ?
+                ((lvar-subtypep seq (simple-array * (*)))
+                 (let ((check-bounds-p (policy node (plusp insert-array-bounds-checks))))
+                   `(block nil
+                      (tagbody
+                         (let* ((len (vector-length seq))
+                                (end (cond (end
+                                            ,@(when check-bounds-p
+                                                `((when (> end len)
+                                                    (go bad-index))))
+                                            end)
+                                           (len))))
+                           (return (,basher ,bash-value seq
+                                            ,(if (or (not start)
+                                                     (and (constant-lvar-p start)
+                                                          (eql (lvar-value start) 0)))
+                                                 0
+                                                 (if check-bounds-p
+                                                     `(if (> start end)
+                                                          (go bad-index)
+                                                          start)
+                                                     'start))
+                                            (- end start))))
+                       bad-index
+                         ,@(when check-bounds-p
+                             `((sequence-bounding-indices-bad-error seq start end)))))))
                 (t
-                  `(with-array-data ((data seq)
-                                     (start start)
-                                     (end end)
-                                     :check-fill-pointer t)
-                     (declare (type (simple-array ,element-type 1) data))
-                     (declare (type index start end))
-                     (declare (optimize (safety 0) (speed 3)))
-                     (,basher ,bash-value data start (- end start))
-                     seq)))
+                 `(with-array-data ((data seq)
+                                    (start start)
+                                    (end end)
+                                    :check-fill-pointer t)
+                    (declare (type (simple-array ,element-type 1) data))
+                    (declare (type index start end))
+                    (declare (optimize (safety 0) (speed 3)))
+                    (,basher ,bash-value data start (- end start))
+                    seq)))
               `((declare (type ,element-type item))))))
           ;; OK, it's not a "bashable" array type.
-          ((policy node (> speed space))
+          ((and (policy node (> speed space))
+                (not (eq element-ctype *wild-type*)))
            (values
             `(with-array-data ((data seq)
                                (start start)
@@ -1093,6 +1210,7 @@
           ((csubtypep type (specifier-type 'string))
            '(string-fill seq item start end))
           (t
+           (delay-ir1-transform node :constraint)
            '(vector-fill seq item start end)))))
 
 (deftransform fill ((seq item &key (start 0) (end nil))
@@ -1430,6 +1548,9 @@
 (defoptimizer (fill ir2-hook) ((sequence item &key start end) node)
   (check-sequence-ranges sequence start end node))
 
+(defoptimizer (string-fill ir2-hook) ((sequence item start end) node)
+  (check-sequence-ranges sequence start end node))
+
 (defoptimizer (search ir2-hook) ((sub-sequence1 main-sequence2 &key start1 end1 start2 end2 &allow-other-keys) node)
   (check-sequence-ranges sub-sequence1 start1 end1 node :suffix 1 :name 'sub-sequence1)
   (check-sequence-ranges main-sequence2 start2 end2 node :suffix 2 :name 'main-sequence2))
@@ -1637,6 +1758,8 @@
 (deftransform replace ((seq1 seq2 &key (start1 0) end1)
                        ((or null (simple-array * (*))) list &key (:start1 t) (:end1 t)) *
                        :node node)
+  (delay-ir1-optimizer node :constraint)
+  (check-replace-element-types node seq1 seq2 :abort t)
   (upgraded-element-type-specifier-or-give-up seq1)
   `(let* ((len1 (length seq1))
           (start1 ,(if start1
@@ -1687,14 +1810,24 @@
                        :node node)
   (transform-replace nil node)))
 
-(defoptimizer (replace ir2-hook) ((seq1 seq2 &key start1 end1 start2 end2) node)
+(defun check-replace-element-types (node seq1 seq2 &key start2 end2 abort)
   (flet ((element-type (lvar)
-           (type-array-element-type (lvar-type lvar))))
+           (type-array-element-type (lvar-type lvar)))
+         (w (format &rest args)
+           (cond (abort
+                  (let ((*compiler-error-context* node))
+                    (apply #'compiler-warn format args)
+                    t)
+                  (setf (combination-kind node) :error)
+                  (abort-ir1-transform node))
+                 (t
+                  (let ((*compiler-error-context* node))
+                    (apply #'compiler-warn format args)
+                    t)))))
     (let ((type1 (element-type seq1))
           (type2 (element-type seq2)))
-      (check-sequence-ranges seq1 start1 end1 node :suffix 1 :name 'target-sequence1)
-      (check-sequence-ranges seq2 start2 end2 node :suffix 2 :name 'source-sequence2)
-      (cond ((eq type1 *wild-type*))
+      (cond ((eq type1 *wild-type*)
+             nil)
             ((block nil
                (when (constant-lvar-p seq2)
                  (let ((sequence (lvar-value seq2))
@@ -1711,50 +1844,113 @@
                    (when (and (<= start (length sequence))
                               (or (not end)
                                   (<= end (length sequence))))
-                       (map nil (lambda (x)
-                                  (unless (ctypep x type1)
-                                    (let ((*compiler-error-context* node))
-                                      (compiler-warn "The source sequence has an element ~s incompatible with the target array element type ~a."
-                                                     x
-                                                     (type-specifier type1)))
-                                    (return-from replace-ir2-hook-optimizer))
-                                  x)
-                            (subseq sequence start end)))))))
-            ((eq type2 *wild-type*))
+                     (map nil (lambda (x)
+                                (unless (ctypep x type1)
+                                  (let ((*compiler-error-context* node))
+                                    (compiler-warn "The source sequence has an element ~s incompatible with the target array element type ~a."
+                                                   x
+                                                   (type-specifier type1)))
+                                  (return-from check-replace-element-types t))
+                                x)
+                          (subseq sequence start end)))))))
+            ((eq type2 *wild-type*)
+             nil)
             ((not (types-equal-or-intersect type1 type2))
              (let ((*compiler-error-context* node))
                (compiler-warn "Incompatible array element types: ~a and ~a"
                               (type-specifier type1)
-                              (type-specifier type2))))))))
+                              (type-specifier type2))
+               t))))))
 
-(defoptimizer (%make-array ir2-hook) ((dimensions widetag n-bits &key initial-contents &allow-other-keys) node)
+(defoptimizer (replace ir2-hook) ((seq1 seq2 &key start1 end1 start2 end2) node)
+  (check-sequence-ranges seq1 start1 end1 node :suffix 1 :name 'target-sequence1)
+  (check-sequence-ranges seq2 start2 end2 node :suffix 2 :name 'source-sequence2)
+  (check-replace-element-types node seq1 seq2 :start2 start2 :end2 end2))
+
+(defun make-array-vector-dimensions-interval (dims)
+  (cond ((lvar-subtypep dims integer)
+         (type-approximate-interval (lvar-type dims) t))
+        ((constant-lvar-p dims)
+         (let ((val (lvar-value dims)))
+           (when (typep val '(cons unsigned-byte null))
+             (let ((n (car val)))
+               (make-interval :low n :high n)))))
+        ((cmatch (dims :transform nil)
+           ((:or (list (:type unsigned-byte n))
+                 (list* (:type unsigned-byte n) (:type null)))
+            (type-approximate-interval (lvar-type n) t))))))
+
+(defun check-initial-contents-dimensions (dimensions initial-contents node)
+  (flet ((w (format &rest args)
+           (let ((*compiler-error-context* node))
+             (apply #'compiler-warn format args))))
+    (let ((int (make-array-vector-dimensions-interval dimensions)))
+      (when int
+        (let ((c-int (if (lvar-subtypep initial-contents integer)
+                         (type-approximate-interval (lvar-type initial-contents) t)
+                         (multiple-value-bind (max min) (sequence-lvar-dimensions initial-contents)
+                           (when (and max min)
+                             (make-interval :low min :high max))))))
+          (when (and c-int
+                     (not (interval-intersect-p int c-int)))
+            (w "Bad :initial-contents of length (integer ~a ~a) for a vector of length (integer ~a ~a)"
+               (interval-low c-int) (interval-high c-int) (interval-low int) (interval-high int))))))))
+
+(defoptimizer (%make-array ir2-hook) ((dimensions widetag n-bits &key initial-element initial-contents displaced-to &allow-other-keys) node)
   (when (and (constant-lvar-p widetag)
-             initial-contents)
+             (or initial-contents
+                 displaced-to))
     (let* ((saetp (find (lvar-value widetag) sb-vm:*specialized-array-element-type-properties*
                         :key #'sb-vm:saetp-typecode))
-           (element-type (sb-vm:saetp-ctype saetp))
-           (initial-contents-type (lvar-type initial-contents))
-           (initial-contents-element-type (type-array-element-type initial-contents-type)))
-      (cond ((not (or (eq initial-contents-element-type *wild-type*)
-                      (types-equal-or-intersect element-type initial-contents-element-type)))
-             (let ((*compiler-error-context* node))
-               (compiler-warn "Incompatible :initial-contents ~s for :element-type ~a."
-                              (type-specifier initial-contents-type)
-                              (sb-vm:saetp-specifier saetp))))
-            ((constant-lvar-p initial-contents)
-             (let ((initial-contents (lvar-value initial-contents)))
-               (when (sequencep initial-contents)
-                 (map nil (lambda (x)
-                            (unless (or (ctypep x element-type)
-                                        (and (not (csubtypep (lvar-type dimensions) (specifier-type 'sequence)))
-                                             (sequencep x)))
-                              (let ((*compiler-error-context* node))
-                                (compiler-warn ":initial-contents has an element ~s incompatible with :element-type ~a."
-                                               x
-                                               (type-specifier element-type)))
-                              (return-from %make-array-ir2-hook-optimizer))
-                            x)
-                      initial-contents))))))))
+           (element-type (sb-vm:saetp-ctype saetp)))
+      (flet ((w (format &rest args)
+               (let ((*compiler-error-context* node))
+                 (apply #'compiler-warn format args)
+                 (return-from %make-array-ir2-hook-optimizer))))
+        (when displaced-to
+          (let* ((displaced-type (lvar-type displaced-to))
+                 (types (ctype-array-specialized-element-types displaced-type)))
+            (unless (or (eq types *wild-type*)
+                        (or (not types)
+                            (find element-type types)))
+              (w "Incompatible :displaced-to ~s for :element-type ~a."
+                 (type-specifier displaced-type)
+                 (sb-vm:saetp-specifier saetp)))))
+        (when initial-contents
+          (let* ((initial-contents-type (lvar-type initial-contents))
+                 (initial-contents-element-type (type-array-element-type initial-contents-type)))
+            (cond ((not (or (eq initial-contents-element-type *wild-type*)
+                            (types-equal-or-intersect element-type initial-contents-element-type)))
+                   (w "Incompatible :initial-contents ~s for :element-type ~a."
+                      (type-specifier initial-contents-type)
+                      (sb-vm:saetp-specifier saetp)))
+                  ((constant-lvar-p initial-contents)
+                   (let ((initial-contents (lvar-value initial-contents)))
+                     (when (sequencep initial-contents)
+                       (map nil (lambda (x)
+                                  (unless (or (ctypep x element-type)
+                                              (and (not (csubtypep (lvar-type dimensions) (specifier-type 'sequence)))
+                                                   (sequencep x)))
+                                    (w ":initial-contents has an element ~s incompatible with :element-type ~a."
+                                       x
+                                       (type-specifier element-type)))
+                                  x)
+                            initial-contents))))))
+          (when (and (not (node-intersectp node (array * ())))
+                     (not (lvar-intersectp initial-contents sequence)))
+            (w ":initial-contents ~a is not a sequence"
+               (type-specifier (lvar-type initial-contents))))
+          (check-initial-contents-dimensions dimensions initial-contents node))
+        (when (and initial-element
+                   (not (types-equal-or-intersect element-type (lvar-type initial-element))))
+          (w "Incompatible :initial-element ~a for upgraded-element-type ~a"
+             (type-specifier (lvar-type initial-element))
+             (type-specifier element-type)))))))
+
+(defoptimizers ir2-hook (sb-vm::initial-contents-list-error
+                         sb-vm::initial-contents-error)
+    ((initial-contents dimensions) node)
+  (check-initial-contents-dimensions dimensions initial-contents node))
 
 (defun check-sequence-item (item seq node format-string)
   (let ((seq-type (lvar-type seq))
@@ -1782,7 +1978,7 @@
   (check-sequence-ranges seq start end node)
   (check-sequence-item new seq node "Can't substitute ~a into ~a"))
 
-(defoptimizer (vector-fill ir2-hook) ((seq item start end) node)
+(defoptimizers ir2-hook (vector-fill string-fill vector-fill/t) ((seq item start end) node)
   (check-sequence-ranges seq start end node)
   (check-sequence-item item seq node "Can't fill ~a into ~a"))
 
@@ -1792,28 +1988,70 @@
 (defoptimizer (vector-push-extend ir2-hook) ((item vector &optional min-extension) node)
   (check-sequence-item item vector node "Can't push ~a into ~a"))
 
+(defun check-concatenate-sequence-type (type result-element-type sequence node &key (description "concatenate")
+                                                                                    (constants t))
+  (when result-element-type
+    (let ((constant (and (constant-lvar-p sequence)
+                         (lvar-value sequence))))
+      (if (and constant
+               (proper-sequence-p constant))
+          (map nil
+               (lambda (elt)
+                 (multiple-value-bind (fits really) (ctypep elt result-element-type)
+                   (when (and really (not fits))
+                     (let ((*compiler-error-context* node))
+                       (compiler-warn "Can't ~a ~s into ~s"
+                                      description
+                                      elt
+                                      (if (ctype-p type)
+                                          (type-specifier (make-array-type '(*)
+                                                                           :specialized-element-type type
+                                                                           :element-type type))
+                                          type))
+                       (return-from check-concatenate-sequence-type)))))
+               constant)
+          (let ((element-type (sequence-elements-type sequence nil nil constants)))
+            (when (and element-type
+                       (not (eq element-type *wild-type*))
+                       (not (types-equal-or-intersect element-type result-element-type)))
+              (let ((*compiler-error-context* node))
+                (compiler-warn "Can't ~a elements of type ~s into ~s"
+                               description
+                               (type-specifier element-type)
+                               (if (ctype-p type)
+                                   (type-specifier (make-array-type '(*)
+                                                                    :specialized-element-type type
+                                                                    :element-type type))
+                                   type)))))))))
+
+(defun check-concatenate-element-type (type result-element-type element-type node &key (description "concatenate"))
+  (when (and result-element-type
+             element-type
+             (not (eq element-type *wild-type*))
+             (not (types-equal-or-intersect element-type result-element-type)))
+    (let ((*compiler-error-context* node))
+      (compiler-warn "Can't ~a elements of type ~s into ~s"
+                     description
+                     (type-specifier element-type)
+                     (if (ctype-p type)
+                         (type-specifier (make-array-type '(*)
+                                                          :specialized-element-type type
+                                                          :element-type type))
+                         type)))))
+
 (defun check-concatenate (type sequences node &optional (description "concatenate"))
   (let ((result-element-type (if (ctype-p type)
                                  type
-                                 (type-array-element-type (or (careful-specifier-type type)
-                                                              (return-from check-concatenate))))))
+                                 (let ((ctype (careful-specifier-type type)))
+                                   (when (or (not ctype)
+                                             (check-sequence-result-type ctype node nil))
+                                     (return-from check-concatenate))
+                                   (type-array-element-type ctype)))))
     (unless (or (eq result-element-type *wild-type*)
                 (eq result-element-type *universal-type*))
-      (loop for i from 0
-            for sequence in sequences
-            for sequence-type = (lvar-type sequence)
-            for element-type = (type-array-element-type sequence-type)
-            do (unless (or (eq element-type *wild-type*)
-                           (types-equal-or-intersect element-type result-element-type))
-                 (let ((*compiler-error-context* node))
-                   (compiler-warn "Can't ~a ~s into ~s"
-                                  description
-                                  (type-specifier sequence-type)
-                                  (if (ctype-p type)
-                                      (type-specifier (make-array-type '(*)
-                                                                       :specialized-element-type type
-                                                                       :element-type type))
-                                      type))))))))
+      (loop for sequence in sequences
+            do (check-concatenate-sequence-type type result-element-type
+                                                sequence node :description description)))))
 
 (defoptimizer (%concatenate-to-string ir2-hook) ((&rest args) node)
   (check-concatenate 'string args node))
@@ -1831,7 +2069,7 @@
 
 (defoptimizer (merge ir2-hook) ((type sequence1 sequence2 predicate &key &allow-other-keys) node)
   (when (constant-lvar-p type)
-   (check-concatenate (lvar-value type) (list sequence1 sequence2) node "merge")))
+    (check-concatenate (lvar-value type) (list sequence1 sequence2) node "merge")))
 
 ;;; Expand simple cases of UB<SIZE>-BASH-COPY inline.  "simple" is
 ;;; defined as those cases where we are doing word-aligned copies from
@@ -1945,15 +2183,27 @@
                   (type (integer 0 #.array-dimension-limit) j i))
          (setf (aref ,dst (1- j)) (aref ,src (1- i))))))
 
+(defun check-sequence-result-type (result-type node &optional (give-up t))
+  (unless (and (not (eql result-type *empty-type*))
+               (types-equal-or-intersect result-type (specifier-type 'sequence)))
+    (let ((*compiler-error-context* node))
+      (compiler-warn "Bad type for a sequence: ~s"
+                     (type-specifier result-type)))
+    (setf (combination-kind node) :error)
+    (if give-up
+        (give-up-ir1-transform)
+        t)))
+
 ;;; MAKE-SEQUENCE, SUBSEQ, COPY-SEQ
 
-(deftransform make-sequence ((result-type size &key initial-element) * *)
+(deftransform make-sequence ((result-type size &key initial-element) * * :node node)
   (multiple-value-bind (spec type)
       (and (constant-lvar-p result-type)
            (let ((spec (lvar-value result-type)))
              (values spec (ir1-transform-specifier-type spec))))
     (unless type
       (give-up-ir1-transform))
+    (check-sequence-result-type type node)
     (if (type= type (specifier-type 'list))
         `(%make-list size initial-element)
         (multiple-value-bind (elt-type dim complexp)
@@ -2080,42 +2330,60 @@
   '(sb-sequence:copy-seq seq))
 
 (deftransforms (copy-seq) ((seq) * * :node node)
-  (or (combination-case seq
-        (remove *
-         ;; Vectors are always copied anyway.
-         (unless (csubtypep (lvar-type seq) (specifier-type 'vector))
+  (or (cmatch (node :transform nil)
+        ((copy-seq (remove &rest args))
+         (unless (lvar-subtypep seq vector)
+           ;; Vectors are always copied anyway.
            (change-full-call combination 'copy-remove))
          'seq)
-        (remove-if *
-         (unless (csubtypep (lvar-type seq) (specifier-type 'vector))
+        ((copy-seq (remove-if &rest args))
+         (unless (lvar-subtypep seq vector)
            (change-full-call combination 'copy-remove-if))
          'seq)
-        (remove-if-not *
-         (unless (csubtypep (lvar-type seq) (specifier-type 'vector))
+        ((copy-seq (remove-if-not &rest args))
+         (unless (lvar-subtypep seq vector)
            (change-full-call combination 'copy-remove-if-not))
          'seq))
       (give-up-ir1-transform)))
 
-(make-defs ((($fun $proper)
-             (copy-list nil)
-             (list-copy-seq t)))
- (deftransform $fun ((seq) * * :node node)
-   (or (combination-case (seq :cast (specifier-type 'list))
-         (remove *
-          (change-full-call combination 'copy-remove)
-          'seq)
-         (remove-if *
-          (change-full-call combination 'copy-remove-if)
-          'seq)
-         (remove-if-not *
-          (change-full-call combination 'copy-remove-if-not)
-          'seq))
-       (when (policy node (or (> speed space) (> instrument-consing 1)))
-         ;; If speed is more important than space, or cons profiling is wanted,
-         ;; then inline the whole copy loop.
-         (delay-ir1-transform node :constraint)
-         `(copy-list-macro seq :check-proper-list $proper))
-       (give-up-ir1-transform))))
+(defun quote-list (list)
+  (loop for e in list
+        collect (list 'quote e)))
+
+(make-defs ((($fun $proper $sys-tlab-form)
+             (copy-list nil (sys-tlab-copy-list seq))
+             (list-copy-seq t (copy-list-macro seq :check-proper-list t))))
+  (deftransform $fun ((seq) * * :node node)
+    (or (cmatch (node :transform nil)
+          (($fun (remove &rest args))
+           (change-full-call combination 'copy-remove)
+           'seq)
+          (($fun (remove-if &rest args))
+           (change-full-call combination 'copy-remove-if)
+           'seq)
+          (($fun (remove-if-not &rest args))
+           (change-full-call combination 'copy-remove-if-not)
+           'seq))
+        (and (constant-lvar-p seq)
+             (let ((list (lvar-value seq)))
+               (when (proper-or-dotted-list-p list)
+                 (multiple-value-bind (length dotted) (dotted-list-length list)
+                   (when (<= length 10)
+                     (if dotted
+                         (let ((last (last list)))
+                           `(list* ,@(quote-list (butlast list))
+                                   ',(car last)
+                                   ',(cdr last)))
+                         `(list ,@(quote-list list))))))))
+        (cond ((policy node (> instrument-consing 1))
+               ;; Cons profiling needs the loop inlined to attribute conses to
+               ;; the caller (and inherits any lexical TLAB declaration).
+               (delay-ir1-transform node :constraint)
+               '(copy-list-macro seq :check-proper-list $proper))
+              ((sb-vm::env-system-tlab-p (node-lexenv node))
+               (delay-ir1-transform node :constraint)
+               '$sys-tlab-form))
+        (give-up-ir1-transform))))
 
 ;; Vectors are always copied
 (make-defs ((($fun $with)
@@ -2123,7 +2391,7 @@
              (copy-remove-if remove-if)
              (copy-remove-if-not remove-if-not)))
   (defoptimizer ($fun rewrite-full-call) ((x seq &rest args) node)
-    (when (csubtypep (lvar-type seq) (specifier-type 'vector))
+    (when (lvar-subtypep seq vector)
       '$with)))
 
 (deftransform search ((pattern text &key start1 start2 end1 end2 test test-not
@@ -2205,7 +2473,7 @@
                 `((unless (<= start1 end1 len1)
                     (oops pattern start1 end1))
                   (unless (<= start2 end2 len2)
-                    (oops pattern start2 end2))))
+                    (oops text start2 end2))))
             (when (= end1 start1)
               (return-from search (if from-end
                                       end2
@@ -2375,7 +2643,9 @@
                  `(when (types-equal-or-intersect type (specifier-type ',type))
                     (setf result (type-union result (specifier-type ',type))))))
       (intersect cons)
-      (intersect array)
+      (let ((int (type-intersection type (specifier-type 'array))))
+        (unless (eq int *empty-type*)
+          (setf result (type-union result (strip-array-dimensions-and-complexity int nil t)))))
       (intersect pathname)
       (intersect number)
       ;; Ignore char case
@@ -2513,6 +2783,93 @@
   (multiple-value-bind (min max)
       (index-into-sequence-derive-type sequence start end)
     (make-numeric-type 'integer 0 (- max min))))
+
+;;; This transform has to deal with unused bits in the
+;;; last data word of a simple-bit-vector can be random.
+(deftransform count ((item sequence &key (start 0) end test)
+                     (bit bit-vector &rest t)
+                     * :policy (>= speed space) :important nil)
+  (when (and test
+             (not (lvar-fun-is test '(eq eql))))
+    (give-up-ir1-transform))
+  (if (and (or (not start) (lvar-value-is start 0))
+           (eq end nil)
+           (lvar-subtypep sequence simple-bit-vector))
+      `(let* ((length (vector-length sequence))
+              (count 0)
+              (words (floor length sb-vm:n-word-bits)))
+         (declare (index count))
+         (declare (optimize (speed 3) (safety 0)))
+         (dotimes (i words)
+           (incf count (logcount (%vector-raw-bits sequence i))))
+         (let ((remainder (mod length sb-vm:n-word-bits)))
+           (unless (zerop remainder)
+             (incf count (logcount (shift-towards-end (%vector-raw-bits sequence words)
+                                                      (- sb-vm:n-word-bits remainder))))))
+         ,(if (constant-lvar-p item)
+              (if (zerop (lvar-value item)) '(- length count) 'count)
+              '(if (zerop item) (- length count) count)))
+      `(let ((count 0))
+         (declare (index count))
+         (with-array-data ((raw-bv sequence) (real-start start) (real-end end) :check-fill-pointer t)
+           (multiple-value-bind (start-words start-remainder)
+               (floor real-start sb-vm:n-word-bits)
+             (multiple-value-bind (end-words end-remainder)
+                 (floor real-end sb-vm:n-word-bits)
+               (cond
+                 ((= start-words end-words)
+                  ;; Less than a word.  Careful that SHL/SHR are masked to 5 bits, so
+                  ;; (count 1 #*111 :start 0 :end 0) would generate a shift of 64 here,
+                  ;; which is a NOP, so catch that first and avoid it!
+                  (unless (= start-remainder end-remainder)
+                    (incf count
+                          (logcount
+                           (shift-towards-end
+                            (shift-towards-start (%vector-raw-bits raw-bv start-words)
+                                                 start-remainder)
+                            (+ start-remainder (- sb-vm:n-word-bits end-remainder)))))))
+                 (t
+                  (unless (zerop start-remainder)
+                    (incf count (logcount (shift-towards-start
+                                           (%vector-raw-bits raw-bv start-words)
+                                           start-remainder)))
+                    (incf start-words))
+                  (loop for word-offset of-type index from start-words below end-words
+                        do (incf count (logcount (%vector-raw-bits raw-bv word-offset))))
+                  (unless (zerop end-remainder)
+                    (let ((num-1s (logcount (shift-towards-end
+                                             (%vector-raw-bits raw-bv end-words)
+                                             (- sb-vm:n-word-bits end-remainder)))))
+                      (incf count num-1s)))))
+               ,(if (constant-lvar-p item)
+                    (if (zerop (lvar-value item)) '(- real-end real-start count) 'count)
+                    '(if (zerop item) (- real-end real-start count) count))))))))
+
+(deftransform count ((item sequence &key test key) (t (not bit-vector) &rest t) *
+                     :important nil)
+  (when (not (types-equal-or-intersect (lvar-type item) (sequence-element-type sequence key)))
+    ;; When array cannot store the thing we are searching for, punt, user gets an
+    ;; Item of type X can't be found in a sequence of type Y message in later count transforms
+    (give-up-ir1-transform))
+  (when (and key
+             (lvar-type= key null))
+    (setf key nil))
+  `(let ((count 0)
+         ,@(and key
+                `((key (if key
+                           (%coerce-callable-to-fun key)
+                           #'identity)))))
+     (declare (index count))
+     (map nil
+          (lambda (x)
+            (when (funcall ,(if test 'test ''eql)
+                           item
+                           ,(if key
+                                `(funcall key x)
+                                `x))
+              (incf count)))
+          sequence)
+     count))
 
 (defoptimizer (sb-impl::length-remove-duplicates derive-type) ((sequence &key &allow-other-keys))
   (multiple-value-bind (max min) (sequence-lvar-dimensions sequence)
@@ -2776,6 +3133,7 @@
                            * :node node)
   (let* ((type (ir1-transform-specifier-type (lvar-value result-type)))
          (vector-widetag (vector-specifier-widetag type)))
+    (check-sequence-result-type type node)
     (flet ((coerce-constants (vars type)
              ;; Lists are faster to iterate over than vectors of
              ;; unknown type.
@@ -2815,46 +3173,46 @@
 
 ;;;; CONS accessor DERIVE-TYPE optimizers
 
-;;; Find a possible CAR type a variable bound to a constant list with
-;;; all sets in the form of (setf x (cdr x))
-
+;;; Find a possible CAR type a variable bound to a constant list.
 (defun cons-var-type (lvar)
-  (let ((ref (principal-lvar-use lvar))
-        constant-lvar
-        value)
-    (when (and (ref-p ref)
-               (let ((leaf (ref-leaf ref)))
-                 (and
-                  (lambda-var-p leaf)
-                  (let ((lvar (lambda-var-ref-lvar ref t)))
-                    (flet ((good-lvar-p (lvar)
-                             (and lvar
-                                  (setf value (lvar-constant (setf constant-lvar lvar)))
-                                  (proper-or-dotted-list-p (setf value (constant-value value))))))
-                      (cond ((and (lambda-var-sets leaf)
-                                  (good-lvar-p lvar)))
-                            ;; (pop x) goes through a variable
-                            ((let* ((next-ref (principal-lvar-ref lvar))
-                                    (next-leaf (and (ref-p next-ref)
-                                                    (ref-leaf next-ref))))
-                               (when (and (lambda-var-p next-leaf)
-                                          (lambda-var-sets next-leaf))
-                                 (let ((lvar (lambda-var-ref-lvar next-ref t)))
-                                   (when (good-lvar-p lvar)
-                                     (setf leaf next-leaf)))))))))
-                  (loop for set in (lambda-var-sets leaf)
-                        for combination = (principal-lvar-ref-use (set-value set) t)
-                        always (and (combination-is combination '(cdr))
-                                    (let ((ref (principal-lvar-ref (car (combination-args combination)) t)))
-                                      (when ref
-                                        (eq (ref-leaf ref) leaf))))))))
-      (values constant-lvar value))))
+  (let* ((ref (principal-lvar-use lvar))
+         (var (and (ref-p ref) (ref-leaf ref))))
+    (when (and (lambda-var-p var)
+               (lambda-var-values-known-p var))
+      (let ((seen (list var))
+            (lvars '())
+            (walked nil)
+            constant-lvar
+            value)
+        (map-lambda-var-values
+         (lambda (lvar)
+           (setf seen (map-lambda-var-values* (lambda (lvar) (push lvar lvars))
+                                              lvar seen)))
+         var)
+        (dolist (lvar lvars)
+          (let ((constant (and lvar (lvar-constant lvar))))
+            (cond ((and constant
+                        (proper-or-dotted-list-p (constant-value constant))
+                        (or (null constant-lvar)
+                            (eq (constant-value constant) value)))
+                   (setf constant-lvar lvar
+                         value (constant-value constant)))
+                  ((let ((combination (and lvar (principal-lvar-ref-use lvar t))))
+                     (and (combination-is combination '(cdr))
+                          (let ((ref (principal-lvar-ref (car (combination-args combination)) t)))
+                            (and ref
+                                 (memq (ref-leaf ref) seen)))))
+                   (setf walked t))
+                  (t
+                   (return-from cons-var-type nil)))))
+        (when (and constant-lvar walked)
+          (values constant-lvar value))))))
 
 (defun cons-var-car-type (lvar)
   (multiple-value-bind (constant-lvar value) (cons-var-type lvar)
     (when constant-lvar
       (if value
-          (let ((type (sequence-elements-type constant-lvar)))
+          (let ((type (sequence-elements-type constant-lvar nil)))
             (if (or (cdr (last value))
                     (csubtypep (lvar-type lvar) (specifier-type 'cons)))
                 type
@@ -2916,7 +3274,7 @@
     (map-all-uses (lambda (node)
                     (when use
                       (return-from fold-list-accessors))
-                    (setf use node)) cons nil)
+                    (setf use node)) cons :cast nil)
     (when (setf name (combination-is use '(list list*)))
       (map-refs (lambda (ref lvar)
                   (declare (ignore lvar))
@@ -2965,38 +3323,29 @@
                             (flush-combination cdr))))))))
     nil))
 
-(deftransform car ((cons))
-  (or (combination-case cons
-        ((list list*) *
-         (when (> (length args)
-                  (if (eq name 'list*)
-                      1
-                      0))
-           (splice-fun-args cons :any #'first)
-           'cons)))
-      (fold-list-accessors cons)
-      (give-up-ir1-transform)))
+(deftransform car ((cons) * * :node node)
+  (cmatch (node)
+    ((car (list arg &rest args))
+     'arg)
+    ((car (list* arg &rest args))
+     (when args
+       'arg))
+    (t
+     (fold-list-accessors cons)
+     (give-up-ir1-transform))))
 
-(deftransform cdr ((cons))
-  (block nil
-   (or (combination-case cons
-         ((list) *
-          (cond ((cdr args)
-                 (setf (combination-args combination) (cdr args))
-                 (flush-dest (car args))
-                 'cons)
-                (t
-                 (return nil))))
-         ((list*) *
-          (cond ((cddr args)
-                 (setf (combination-args combination) (cdr args))
-                 (flush-dest (car args))
-                 'cons)
-                ((cdr args)
-                 (splice-fun-args cons :any #'second)
-                 'cons))))
-       (fold-list-accessors cons)
-       (give-up-ir1-transform))))
+(deftransform cdr ((cons) * * :node node)
+  (cmatch (node)
+    ((cdr (list arg &rest args))
+     `(list ,@args))
+    ((cdr (list* arg &rest args))
+     (cond ((cdr args)
+            `(list* ,@args))
+           (args
+            (car args))))
+    (t
+     (fold-list-accessors cons)
+     (give-up-ir1-transform))))
 
 
 ;;;; FIND, POSITION, and their -IF and -IF-NOT variants
@@ -3113,17 +3462,19 @@
 (defun sequence-element-type (sequence key)
   (let ((key-return-type *universal-type*))
     (when key
-      (multiple-value-bind (type name) (lvar-fun-type key)
-        (cond ((eq name 'identity)
-               (setf key nil))
-              (t
-               (setf key-return-type (if (fun-type-p type)
-                                         (single-value-type (fun-type-returns type))
-                                         *universal-type*))
-               (if (constant-fold-arg-p name)
-                   (setf key name)
-                   (return-from sequence-element-type key-return-type))))))
-    (let ((type (sequence-elements-type sequence key)))
+      (if (symbolp key)
+          key
+          (multiple-value-bind (type name) (lvar-fun-type key)
+            (cond ((eq name 'identity)
+                   (setf key nil))
+                  (t
+                   (setf key-return-type (if (fun-type-p type)
+                                             (single-value-type (fun-type-returns type))
+                                             *universal-type*))
+                   (if (constant-fold-arg-p name)
+                       (setf key name)
+                       (return-from sequence-element-type key-return-type)))))))
+    (let ((type (sequence-elements-type sequence nil key)))
       (if (or (eq type *universal-type*)
               (eq type *wild-type*))
           key-return-type
@@ -3626,7 +3977,7 @@
                  ;; trying to simplify the calculation at the expense of a few extra cells.
                  ;; Minimal will always be right.
                (minimal t)
-               (lambda (or (make-perfect-hash-lambda hashes items minimal)
+               (lambda (or (make-perfect-hash-lambda hashes minimal)
                            (return-from try-perfect-find/position-map
                              ;; TRANSFORM-LIST-ITEM-SEEK is prepared to see :FAIL.
                              ;; FIND/POSITION transforms don't understand that
@@ -3940,17 +4291,39 @@
          (declare (ignore ,@ignored))
          (append ,@arguments)))))
 
-(deftransform reverse ((sequence) (vector) * :important nil)
-  `(sb-impl::vector-reverse sequence))
 
-(deftransform reverse ((sequence) (list) * :important nil)
-  `(sb-impl::list-reverse sequence))
+(defoptimizer (reverse rewrite-full-call) ((list) node)
+  (cond ((lvar-subtypep list list)
+         'sb-impl::list-reverse)
+        ((lvar-subtypep list vector)
+         'sb-impl::vector-reverse)))
 
-(deftransform nreverse ((sequence) (vector) * :important nil)
-  `(sb-impl::vector-nreverse sequence))
+(defoptimizer (nreverse rewrite-full-call) ((list) node)
+  (cond ((lvar-subtypep list list)
+         'sb-impl::list-nreverse)
+        ((lvar-subtypep list vector)
+         'sb-impl::vector-nreverse)))
 
-(deftransform nreverse ((sequence) (list) * :important nil)
-  `(sb-impl::list-nreverse sequence))
+(deftransforms (reverse nreverse) ((sequence) ((or vector list)) * :node node :important nil)
+  (cmatch (node)
+    (((:or reverse nreverse) (list &rest args))
+     (remove-lvar-dx sequence)
+     `(list ,@(reverse args)))
+    (((:or reverse nreverse :name name) (list* (:+ args) last))
+     (cond ((lvar-subtypep last null)
+            (remove-lvar-dx sequence)
+            `(list ,@(reverse args)))
+           (t
+            (remove-lvar-dx sequence)
+            `(,(case name
+                 (reverse 'revappend)
+                 (nreverse 'nreconc))
+              last
+              (list ,@(reverse args))))))
+    (((:or reverse nreverse)
+      (initialize-vector a &rest args))
+     (remove-lvar-dx sequence)
+     `(initialize-vector a ,@(reverse args)))))
 
 (deftransforms (intersection nintersection)
     ((list1 list2 &key key test test-not))
@@ -3995,10 +4368,17 @@
 
 (deftransform union ((list1 list2 &key key test test-not))
   (let ((null-type (specifier-type 'null)))
-    (flet ((to-adjoin (a b)
+    (flet ((to-adjoin (a b &optional swap)
              (when (constant-lvar-p a)
                (let ((value (lvar-value a)))
-                 (when (typep value '(cons * null))
+                 (when (and (typep value '(cons * null))
+                            (or (not swap)
+                                ;; test is (test elements-of-list1 elements-of-list2)
+                                (let ((test (or test test-not)))
+                                  (or (not test)
+                                      (lvar-fun-is test '(eq eql equal equalp = /=
+                                                          string= string-equal string/= string-not-equal
+                                                          char= char/= char-equal char-not-equal))))))
                    `(adjoin ',(car value) ,b
                             ,@(and test '(:test test))
                             ,@(and test-not '(:test-not test-not))))))))
@@ -4014,7 +4394,7 @@
              'list1)
             ((and (not key)
                   (or (to-adjoin list1 'list2)
-                      (to-adjoin list2 'list1))))
+                      (to-adjoin list2 'list1 t))))
             (t
              (give-up-ir1-transform))))))
 
@@ -4072,7 +4452,7 @@
                 (not key)
                 (or (not test)
                     (lvar-fun-is test '(eq eql equal equalp))))
-           'list1)
+           nil)
           (t
            (give-up-ir1-transform)))))
 
@@ -4182,10 +4562,20 @@
                   (some #'try '(double-float single-float float unsigned-byte integer rational real))))
                (logior
                 (when (csubtypep element-type (specifier-type 'integer))
-                  (if initial-value
-                      (when (csubtypep initial-value-type (specifier-type 'integer))
-                        (%two-arg-derive-type element-type initial-value-type #'logior-derive-type-aux))
-                      element-type))))))
+                  (let ((type
+                          (if initial-value
+                              (when (csubtypep initial-value-type (specifier-type 'integer))
+                                (%two-arg-derive-type element-type initial-value-type #'logior-derive-type-aux))
+                              element-type)))
+                    (cond ((not type)
+                           nil)
+                          (identity-p
+                           (type-union type (specifier-type '(eql 0))))
+                          ((and initial-value
+                                (not non-empty))
+                           (type-union type initial-value-type))
+                          (t
+                           type))))))))
          (let ((fun-result (single-value-type (fun-type-returns fun-type))))
            (cond (initial-value-type
                   (type-union initial-value-type fun-result))
@@ -4228,16 +4618,38 @@
       (index-into-sequence-derive-type sequence start end)
     (make-numeric-type 'integer min max)))
 
-(defoptimizers constants
-    (hairy-data-vector-ref hairy-data-vector-ref/check-bounds
-     data-vector-ref data-vector-ref-with-offset)
-    ((array index &optional offset))
-  array)
+(defoptimizers derive-type (sb-impl::%read-from-string sb-impl::%read-from-string/safe)
+    ((string eof-error-p eof-value start end preserve-whitespace))
+  (multiple-value-bind (min max)
+      (index-into-sequence-derive-type string start end)
+    (make-values-type (list *universal-type* (make-numeric-type 'integer min max)))))
 
-(defoptimizers constants (nth nthcdr) ((index list))
-  list)
-(defoptimizers constants (car cdr) ((cons))
-  cons)
+(defoptimizers constants
+    (nth nthcdr
+     %adjoin %adjoin-eq %adjoin-key %adjoin-test %adjoin-key-eq %adjoin-key-test %adjoin-key-test-not
+     %assoc %assoc-eq %assoc-key %assoc-test %assoc-key-eq %assoc-key-test %assoc-key-test-not
+     %rassoc %rassoc-eq %rassoc-key %rassoc-test %rassoc-key-eq %rassoc-key-test %rassoc-key-test-not
+     %member %member-eq %member-key %member-test %member-key-eq %member-key-test %member-key-test-not
+     %find-position %find-position-if %find-position-if-not
+     remove remove-if remove-if-not)
+    ((a b &rest args))
+  b)
+
+(defoptimizers constants
+    (car cdr last elt-list
+     hairy-data-vector-ref hairy-data-vector-ref/check-bounds
+     data-vector-ref data-vector-ref-with-offset)
+    ((a &rest args))
+  a)
+
+(defoptimizers constants
+    (sb-impl::append2 nreconc revappend
+     %adjoin %adjoin-eq %adjoin-key %adjoin-test %adjoin-key-eq %adjoin-key-test %adjoin-key-test-not)
+    ((a b &rest args))
+  (values b t)) ;; partial result
+
+(defoptimizers constants (append nconc list*) ((&rest args))
+  (values (car (last args)) t))
 
 (defoptimizer (vector-to-list derive-type) ((vector))
   (when (typep (nth-value 1 (sequence-lvar-dimensions vector)) '(integer 1))
@@ -4280,9 +4692,20 @@
       (change-keyword-value (find-global-fun new-test t) :test test node))
     nil))
 
+(defun lower-two-sequences-test (node test sequence1 sequence2 key)
+  (let ((new-test (change-test-based-on-two-sequences-types test sequence1 sequence2 key)))
+    (when new-test
+      (change-keyword-value (find-global-fun new-test t) :test test node))
+    nil))
+
+(defun lower-one-sequence-test (node test sequence key)
+  (let ((new-test (change-test-based-on-sequence-type test sequence key)))
+    (when new-test
+      (change-keyword-value (find-global-fun new-test t) :test test node))
+    nil))
+
 (defoptimizers optimizer
-    (remove delete count find position
-     sublis nsublis copy-remove)
+    (remove delete count find position copy-remove)
     ((item sequence &rest args &key
            ((test test-keyword))
            ((test-not test-not-keyword))
@@ -4294,17 +4717,42 @@
         (lower-item-test node test item sequence key))))
 
 (defoptimizers optimizer
+    (search mismatch)
+    ((sequence1 sequence2 &rest args &key
+                ((test test-keyword))
+                ((test-not test-not-keyword))
+                key
+                &allow-other-keys) node)
+  (or (test-not-complementer test test-keyword test-not test-not-keyword
+                             args)
+      (unless test-not
+        (lower-two-sequences-test node test sequence1 sequence2 key))))
+
+(defoptimizers optimizer
+    (sublis nsublis)
+    ((item sequence &rest args &key
+           ((test test-keyword))
+           ((test-not test-not-keyword))
+           &allow-other-keys) node)
+  (test-not-complementer test test-keyword test-not test-not-keyword
+                         args))
+
+(defoptimizers optimizer
     (remove-duplicates delete-duplicates
      sb-impl::length-remove-duplicates sb-impl::length-delete-duplicates)
     ((sequence &rest args &key
                ((test test-keyword))
                ((test-not test-not-keyword))
-               &allow-other-keys))
+               key
+               &allow-other-keys)
+     node)
   (test-not-complementer test test-keyword test-not test-not-keyword
-                         args))
+                         args)
+  (unless test-not
+    (lower-one-sequence-test node test sequence key)))
 
 (defoptimizers optimizer
-    (substitute nsubstitute subst nsubst)
+    (substitute nsubstitute)
     ((new old sequence &rest args &key
           ((test test-keyword))
           ((test-not test-not-keyword))
@@ -4315,6 +4763,22 @@
                          args)
   (unless test-not
     (lower-item-test node test old sequence key)))
+
+(defoptimizers optimizer
+    (subst nsubst)
+    ((new old sequence &rest args &key
+          ((test test-keyword))
+          ((test-not test-not-keyword))
+          key
+          &allow-other-keys)
+     node)
+  (test-not-complementer test test-keyword test-not test-not-keyword
+                         args)
+  (unless test-not
+    (let ((new-test (change-test-lvar-based-on-item test old)))
+      (when new-test
+        (change-keyword-value (find-global-fun new-test t) :test test node))
+      nil)))
 
 (defoptimizers optimizer
     (mismatch search tree-equal

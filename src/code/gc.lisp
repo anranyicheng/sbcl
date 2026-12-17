@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -15,7 +15,7 @@
 
 (declaim (inline dynamic-usage))
 (defun dynamic-usage ()
-  (extern-alien "bytes_allocated" os-vm-size-t))
+  (extern-alien "bytes_allocated" size-t))
 
 (defun static-space-usage ()
   (- (sap-int sb-vm:*static-space-free-pointer*) sb-vm:static-space-start))
@@ -57,11 +57,11 @@
 (declaim (ftype (sfunction () unsigned-byte) get-bytes-consed))
 (defun get-bytes-consed ()
   "Return the number of bytes consed since the program began. Typically
-this result will be a consed bignum, so if you have an application (e.g.
-profiling) which can't tolerate the overhead of consing bignums, you'll
-probably want either to hack in at a lower level (as the code in the
-SB-PROFILE package does), or to design a more microefficient interface
-and submit it as a patch."
+this result will be a consed bignum, so if you have an
+application (e.g. profiling) which can't tolerate the overhead of
+consing bignums, you'll probably want either to hack in at a lower
+level (as the code in the `SB-PROFILE` package does), or to design a
+more microefficient interface and submit it as a patch."
   (+ (dynamic-usage)
      *n-bytes-freed-or-purified*))
 
@@ -96,7 +96,7 @@ run in any thread.")
 (declaim (inline dynamic-space-size))
 (defun dynamic-space-size ()
   "Size of the dynamic space in bytes."
-  (extern-alien "dynamic_space_size" os-vm-size-t))
+  (extern-alien "dynamic_space_size" size-t))
 
 ;;;; SUB-GC
 
@@ -114,14 +114,6 @@ run in any thread.")
 ;;; WITHOUT-GCING is over
 
 ;;; For GENCGC all generations < GEN will be GC'ed.
-
-(defmacro try-acquire-gc-lock (&rest forms)
-  #-sb-thread `(progn ,@forms t)
-  #+sb-thread
-  `(when (eql (alien-funcall (extern-alien "try_acquire_gc_lock" (function int))) 1)
-     ,@forms
-     (alien-funcall (extern-alien "release_gc_lock" (function void)))
-     t))
 
 (defmacro get-gc-real-time ()
   ;; 64-bit is just a call to clock-gettime and some math that won't ever cons
@@ -221,7 +213,7 @@ run in any thread.")
                   ;; Return a 0 for easy ternary logic in the C
                   ;; runtime.
                   (when (and (eql gen 0)
-                             (neq epoch *gc-pending*))
+                             (neq epoch *gc-epoch*))
                     (return 0)))))))))
 
 #+sb-thread
@@ -299,7 +291,6 @@ used to specify the oldest generation guaranteed to be collected."
 
 (define-alien-routine scrub-control-stack void)
 
-(define-load-time-global sb-unicode::*name->char-buffers* nil)
 (defun unsafe-clear-roots (gen)
   (declare (ignorable gen))
   ;; KLUDGE: Do things in an attempt to get rid of extra roots. Unsafe
@@ -309,9 +300,8 @@ used to specify the oldest generation guaranteed to be collected."
   ;; Power cache of the bignum printer: drops overly large bignums and
   ;; removes duplicate entries.
   (scrub-power-cache)
-  (setf sb-unicode::*name->char-buffers* nil)
   (setf sb-c::*phash-lambda-cache* nil)
-  (setf sb-impl::*available-ub8-buffers* nil sb-impl::*available-char-buffers* nil)
+  (setf sb-impl::*available-char-buffers* nil)
   (setf sb-impl::*read-line-buffers* nil)
   ;; Clear caches depending on the generation being collected.
   (cond ((eql 0 gen)
@@ -328,21 +318,21 @@ used to specify the oldest generation guaranteed to be collected."
 
 (defun bytes-consed-between-gcs ()
   "The amount of memory that will be allocated before the next garbage
-collection is initiated. This can be set with SETF.
+collection is initiated. SETFable.
 
 On GENCGC platforms this is the nursery size, and defaults to 5% of dynamic
 space size.
 
-Note: currently changes to this value are lost when saving core."
-  (extern-alien "bytes_consed_between_gcs" os-vm-size-t))
+Note that currently, changes to this value are lost when saving core."
+  (extern-alien "bytes_consed_between_gcs" size-t))
 
 (defun (setf bytes-consed-between-gcs) (val)
   (declare (type (and fixnum unsigned-byte) val))
   #+(or gencgc mark-region-gc)
-  (let ((current (extern-alien "bytes_consed_between_gcs" os-vm-size-t)))
+  (let ((current (extern-alien "bytes_consed_between_gcs" size-t)))
     (when (< val current)
-      (decf (extern-alien "auto_gc_trigger" os-vm-size-t) (- current val))))
-  (setf (extern-alien "bytes_consed_between_gcs" os-vm-size-t) val))
+      (decf (extern-alien "auto_gc_trigger" size-t) (- current val))))
+  (setf (extern-alien "bytes_consed_between_gcs" size-t) val))
 
 ;;;; GENCGC specifics
 ;;;;
@@ -355,11 +345,10 @@ Note: currently changes to this value are lost when saving core."
                                    :as-file t))))
         (old %gc-logfile))
     (setf %gc-logfile new)
-    (when old
-      (free-alien old))
+    (free-alien old)
     pathname))
 (defun gc-logfile ()
-    "Return the pathname used to log garbage collections. Can be SETF.
+    "Return the pathname used to log garbage collections. SETFable.
 Default is NIL, meaning collections are not logged. If non-null, the
 designated file is opened before and after each collection, and generation
 statistics are appended to it."
@@ -375,18 +364,19 @@ statistics are appended to it."
 ;;; OAOOMiness -- this duplicates the struct definition in gencgc.c.
 (define-alien-type generation
     (struct generation
-            (bytes-allocated os-vm-size-t)
-            (gc-trigger os-vm-size-t)
-            (bytes-consed-between-gcs os-vm-size-t)
+            (bytes-allocated size-t)
+            (gc-trigger size-t)
+            (bytes-consed-between-gcs size-t)
             (number-of-gcs int)
             (number-of-gcs-before-promotion int)
-            (cum-sum-bytes-allocated os-vm-size-t)
+            (cum-sum-bytes-allocated size-t)
             (minimum-age-before-gc double)))
 
 (define-alien-variable generations
     (array generation #.(1+ sb-vm:+pseudo-static-generation+)))
 
 ;;; Why is PAGE-INDEX-T in SB-KERNEL but PAGE and the page table are in SB-VM?
+(define-alien-type generation-index-t (signed 8))
 (define-alien-type nil
     (struct sb-vm::page
             ;; To cut down the size of the page table, the scan_start_offset
@@ -397,8 +387,8 @@ statistics are appended to it."
             (sb-vm::start #+64-bit (unsigned 32) #-64-bit signed)
             ;; Caution: The low bit of WORDS-USED* is a flag bit
             (sb-vm::words-used* (unsigned 16)) ; (* in the name is a memory aid)
-            (sb-vm::flags (unsigned 8)) ; this named 'type' in C
-            (sb-vm::gen (signed 8))))
+            (sb-vm::flags (unsigned 8)) ; this is named 'type' in C
+            (sb-vm::gen generation-index-t)))
 (define-alien-variable ("page_table" sb-vm:page-table) (* (struct sb-vm::page)))
 
 (declaim (ftype (sfunction (t) (integer -1 #.(floor most-positive-word sb-vm:gencgc-page-bytes)))

@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -19,7 +19,6 @@
   (:args (object :scs (descriptor-reg)))
   (:results (value :scs (descriptor-reg any-reg)))
   (:variant-vars offset lowtag)
-  (:policy :fast-safe)
   (:generator 4
     (loadw value object offset lowtag)))
 ;;;
@@ -27,7 +26,6 @@
   (:args (object :scs (descriptor-reg))
          (value :scs (descriptor-reg any-reg)))
   (:variant-vars offset lowtag)
-  (:policy :fast-safe)
   (:generator 4
     (storew value object offset lowtag)))
 
@@ -45,7 +43,6 @@
          `((:results (value :scs (any-reg descriptor-reg)))
            (:result-types *)))
      (:variant-vars offset lowtag)
-     (:policy :fast-safe)
      (:generator 5
        (sc-case index
          ((immediate zero)
@@ -90,7 +87,6 @@
   (:results (result :scs (any-reg descriptor-reg) :from :load))
   (:result-types *)
   (:variant-vars offset lowtag)
-  (:policy :fast-safe)
   (:generator 5
     (sc-case index
       ((immediate zero)

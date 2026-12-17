@@ -11,14 +11,14 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
  * files for more information.
  */
 
-#include "genesis/sbcl.h"
+#include "genesis/platform.inc"
 
 #include <sys/types.h>
 #include <dirent.h>
@@ -44,11 +44,11 @@
 
 #if defined(LISP_FEATURE_WIN32)
 #define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <errno.h>
 #include <math.h>
 #endif
 
-#include "runtime.h"
 #include "wrap.h"
 
 /* Although it might seem as though this should be in some standard
@@ -391,7 +391,6 @@ uid_homedir(uid_t uid)
  */
 
 #ifdef LISP_FEATURE_WIN32
-#include <windows.h>
 #include <time.h>
 /*
  * faked-up implementation of select(). Right now just enough to get through
@@ -541,7 +540,6 @@ void sb_nanosleep_double(double seconds) {
 void sb_nanosleep_float(float seconds) {
     sb_nanosleep_double(seconds);
 }
-#endif
 
 /* 64-bit timeval */
 #if !defined(LISP_FEATURE_64_BIT) || defined (LISP_FEATURE_NETBSD)
@@ -582,14 +580,13 @@ int sb_clock_gettime(clockid_t id, struct timespec* tp)
 {
     return clock_gettime(id, tp);
 }
-#ifndef LISP_FEATURE_SB_THREAD
 #include <signal.h>
 int sb_sigprocmask(int how, const sigset_t *set, sigset_t *oldset)
 {
     return sigprocmask(how, set, oldset);
 }
 #endif
-#endif
+#endif /* LISP_FEATURE_UNIX */
 
 #ifdef LISP_FEATURE_WIN32
 

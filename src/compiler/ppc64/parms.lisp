@@ -5,7 +5,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -80,7 +80,9 @@
                               :dynamic-space-start #x1000000000)
 
 (defconstant alien-linkage-table-growth-direction :up)
-(defconstant alien-linkage-table-entry-size #+little-endian 28 #+big-endian 24)
+;; ELFv2 uses a 7-instruction inline jump (28 bytes); the ELFv1 ABI uses
+;; a 3-word function descriptor (24 bytes).
+(defconstant alien-linkage-table-entry-size #-ppc64-elfv1 28 #+ppc64-elfv1 24)
 
 
 (defenum (:start 8)
@@ -90,8 +92,6 @@
   breakpoint-trap
   fun-end-breakpoint-trap
   after-breakpoint-trap
-  single-step-around-trap
-  single-step-before-trap
   error-trap)
 
 ;;;; Static symbols.
@@ -114,7 +114,7 @@
   ;; with a slightly differenet way of looking up the fdefn; however ltn decides
   ;; whether to warn or not about "recursion in known fun" based on whether the
   ;; fdefn is static, which isn't expressing exactly the right notion.
-    `#(two-arg-<= two-arg->= two-arg-/= %negate ,@common-static-fdefns)
+    `#(two-arg-<= two-arg->= %negate ,@common-static-fdefns)
   #'equalp)
 
 #+sb-xc-host (defparameter lisp-linkage-space-addr #x1500000000) ; arbitrary

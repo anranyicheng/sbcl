@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -141,19 +141,20 @@ tree structure resulting from the evaluation of EXPRESSION."
                           thereis (csubtypep value (specifier-type 'double-float))))))
          (cdr (type-specifier type)))))
 
-(defun make-specialized-xep-stub (name specialized
-                                  &optional (xep-name
-                                             `(specialized-xep ,name ,@specialized)))
-  (let ((vars (loop for arg in (car specialized)
-                    for i from 0
-                    collect (make-symbol (format nil "A~a" i)))))
-    (values
-     `(named-lambda ,xep-name ,vars
+;;; Return a lambda expression which will be fbound to SPECIALIZED-NAME and which
+;;; trampolines to the global -unspecialized- function. Caller will compile it either
+;;; as part of the DEFUN expansion (when signatures don't match), or via COMPILE
+;;; upon installing an encapsulation so that we can intercept specialized call sites.
+(defun stub-lexpr-for-specialized-name (specialized-name)
+  (destructuring-bind (name . specialization) (cdr specialized-name)
+    (let ((vars (loop for arg in (car specialization)
+                      for i from 0
+                      collect (make-symbol (format nil "A~a" i)))))
+     `(named-lambda ,specialized-name ,vars
         (declare (notinline ,name)
                  (muffle-conditions warning)
                  (optimize inhibit-warnings))
-        (funcall ',name ,@vars))
-     xep-name)))
+        (funcall ',name ,@vars)))))
 
 (flet ((defun-expander (env name lambda-list body snippet &optional source-form always-store-source-form)
   (multiple-value-bind (forms decls doc) (parse-body body t)
@@ -181,10 +182,10 @@ tree structure resulting from the evaluation of EXPRESSION."
                            "lexical environment too hairy, can't inline DEFUN ~S"
                            name)
                           nil)))))
-           (specialized-xep (and (not (or inline-thing
-                                          (info :function :info name)
-                                          (eq (info :function :inlinep name) 'notinline)))
-                                 (specialized-xep-for-type-p lambda-list name))))
+           (specialization (and (not (or inline-thing
+                                         (info :function :info name)
+                                         (eq (info :function :inlinep name) 'notinline)))
+                                (specialized-xep-for-type-p lambda-list name))))
       (when (and (eq snippet :constructor)
                  (not (typep inline-thing '(cons (eql sb-c:lambda-with-lexenv)))))
         ;; constructor in null lexenv need not save the expansion
@@ -194,21 +195,22 @@ tree structure resulting from the evaluation of EXPRESSION."
       (when (and extra-info (not (keywordp extra-info)))
         (setq extra-info (list 'quote extra-info)))
       `(progn
-         ,@(let ((existing-specialized-xep (info :function :specialized-xep name)))
-             (if (and existing-specialized-xep
-                      (not (equal existing-specialized-xep specialized-xep)))
-                 (multiple-value-bind (xep xep-name)
-                     (make-specialized-xep-stub name existing-specialized-xep)
+         ,@(let ((existing-specialization (fname-has-specialized-xep-p name)))
+             (when (and existing-specialization
+                        (not (equal existing-specialization specialization)))
+               (let* ((existing-specialized-name
+                       `(specialized-xep ,name ,@existing-specialization))
+                      (stub (stub-lexpr-for-specialized-name existing-specialized-name)))
                    `((progn
                        (eval-when (:compile-toplevel)
-                         (clear-info :function :specialized-xep ',name))
-                       (when (fdefinition ',xep-name)
-                         (setf (fdefinition ',xep-name) ,xep)))))))
-         ,@(if specialized-xep
-               (let ((xep-name `(specialized-xep ,name ,@specialized-xep)))
+                         (set-fname-specialized-xep-name ',name nil)) ; clear it
+                       (when (fboundp ',existing-specialized-name)
+                         (setf (fdefinition ',existing-specialized-name) ,stub)))))))
+         ,@(if specialization
+               (let ((specialized-name `(specialized-xep ,name ,@specialization)))
                  `((eval-when (:compile-toplevel)
-                     (sb-c:%compiler-defun ',name t nil nil ',specialized-xep))
-                    (let ((xep (named-lambda ,xep-name ,(third named-lambda)
+                     (sb-c:%compiler-defun ',name t nil ,extra-info ',specialization))
+                    (let ((xep (named-lambda ,specialized-name ,(third named-lambda)
                                  (declare (sb-c::source-form ,source-form))
                                  ,@(cdddr named-lambda))))
                       (sb-impl::%defun-specialized-xep
@@ -222,7 +224,8 @@ tree structure resulting from the evaluation of EXPRESSION."
                            ;; Avoid tail calls for unboxed returns.
                            (values)))
                        xep
-                       ',specialized-xep))))
+                       ',specialization
+                       ,@(when extra-info `(,extra-info))))))
                (let ((definition
                        (if (block-compilation-non-entry-point name)
                            `(progn
@@ -405,13 +408,13 @@ tree structure resulting from the evaluation of EXPRESSION."
 ;;;; DEFGLOBAL and DEFINE-LOAD-TIME-GLOBAL
 
 (sb-xc:defmacro defglobal (name value &optional (doc nil docp))
-  "Defines NAME as a global variable that is always bound. VALUE is evaluated
-and assigned to NAME both at compile- and load-time, but only if NAME is not
-already bound.
+  "Define NAME as a global variable that is always bound. VALUE is
+evaluated and assigned to NAME both at compile- and load-time but only
+if NAME is not already bound.
 
-Global variables share their values between all threads, and cannot be
-locally bound, declared special, defined as constants, and neither bound
-nor defined as symbol macros.
+Global variables share their values between all threads. They cannot
+be locally bound, declared special, defined as constants, or defined
+as symbol macros.
 
 See also the declarations SB-EXT:GLOBAL and SB-EXT:ALWAYS-BOUND."
   (check-designator name 'defglobal)
@@ -427,8 +430,9 @@ See also the declarations SB-EXT:GLOBAL and SB-EXT:ALWAYS-BOUND."
                    ,@(and docp `(',doc))))))
 
 (sb-xc:defmacro define-load-time-global (name value &optional (doc nil docp))
-  "Defines NAME as a global variable that is always bound. VALUE is evaluated
-and assigned to NAME at load-time, but only if NAME is not already bound.
+  "Define NAME as a global variable that is always bound. VALUE is
+evaluated and assigned to NAME at load-time, but only if NAME is not
+already bound.
 
 Attempts to read NAME at compile-time will signal an UNBOUND-VARIABLE error
 unless it has otherwise been assigned a value.
@@ -549,27 +553,36 @@ evaluated as a PROGN."
            `(if ,(first forms)
                 ,(expand-forms t (rest forms) ignore-last))))))
 
-(sb-xc:defmacro or (&rest forms)
-  (named-let expand-forms ((nested nil) (forms forms))
-    (cond ((endp forms) nil)
-          ((endp (rest forms))
-           ;; Preserve non-toplevelness of the form!
-           (let ((car (car forms))) (if nested car `(the t ,car))))
-          (t
-           (let ((n-result (gensym)))
-             `(let ((,n-result ,(first forms)))
-                (if ,n-result
-                    ,n-result
-                    ,(expand-forms t (rest forms)))))))))
+(defun expand-or (forms &optional boolean)
+  (if boolean
+      (named-let expand-forms ((forms forms))
+        (cond ((endp forms) nil)
+              (t
+               `(if ,(first forms)
+                    t
+                    ,(expand-forms (rest forms))))))
+      (named-let expand-forms ((nested nil) (forms forms))
+        (cond ((endp forms) nil)
+              ((endp (rest forms))
+               ;; Preserve non-toplevelness of the form!
+               (let ((car (car forms))) (if nested car `(the t ,car))))
+              (t
+               (let ((n-result (gensym)))
+                 `(let ((,n-result ,(first forms)))
+                    (if ,n-result
+                        ,n-result
+                        ,(expand-forms t (rest forms))))))))))
+
+;;; It's a special form now
+(setf (info :function :macro-function 'or)
+      (lambda (whole env)
+        (declare (ignore env)
+                 (sb-c::lambda-list (&rest forms)))
+        (expand-or (cdr whole))))
 
 ;;; Just return T, simplifying compilation by not needing LETs
 (sb-xc:defmacro boolean-or (&rest forms)
-  (named-let expand-forms ((forms forms))
-    (cond ((endp forms) nil)
-          (t
-           `(if ,(first forms)
-                t
-                ,(expand-forms (rest forms)))))))
+  (expand-or forms t))
 
 
 ;;;; Multiple value macros:
@@ -650,7 +663,8 @@ evaluated as a PROGN."
 ;;; needed.
 (sb-xc:defmacro assert (test-form &optional places datum &rest arguments
                             &environment env)
-  "Signals an error if the value of TEST-FORM is NIL. Returns NIL.
+  "Signal an error if the value of TEST-FORM is NIL. If the condition is
+   not handled, return NIL.
 
    Optional DATUM and ARGUMENTS can be used to change the signaled
    error condition and are interpreted as in (APPLY #'ERROR DATUM
@@ -756,13 +770,23 @@ invoked. In that case it will store into PLACE and start over."
     (cond ((stringp type)
            `(the ,type ,place)) ;; bad type
           ((symbolp expanded)
-           `(let ((,value ,(wrap-if ctype `(the* (,type :use-annotations t)) place)))
-              (unless (typep ,value ',type)
-                (setf ,place
-                      ,(if type-string
-                           `(check-type-error-trap '(,place . ,type) ,value (the string ,type-string))
-                           `(check-type-error-trap ',place ,value ',type)))
-                nil)))
+           (let ((local-var-p (sb-c::lambda-var-p (and (sb-c::lexenv-p env)
+                                                       (sb-c:lexenv-find expanded vars :lexenv env)))))
+             ;; Use local vars directly, less work for constraint propagation
+             (if local-var-p
+                 `(unless (typep ,(wrap-if ctype `(the* (,type :use-annotations t)) expanded) ',type)
+                    (setf ,expanded
+                          ,(if type-string
+                               `(check-type-error-trap '(,place . ,type) ,expanded (the string ,type-string))
+                               `(check-type-error-trap ',place ,expanded ',type)))
+                    nil)
+                 `(let ((,value ,(wrap-if ctype `(the* (,type :use-annotations t)) place)))
+                    (unless (typep ,value ',type)
+                      (setf ,place
+                            ,(if type-string
+                                 `(check-type-error-trap '(,place . ,type) ,value (the string ,type-string))
+                                 `(check-type-error-trap ',place ,value ',type)))
+                      nil)))))
           (t
            `(do ((,value ,(wrap-if ctype `(the* (,type :use-annotations t)) place) ,place))
                 ((typep ,value ',type))
@@ -847,27 +871,18 @@ invoked. In that case it will store into PLACE and start over."
     (lambda (condition stream)
       (format stream
         "Duplicate key ~S in ~S form, ~
-         occurring in~{~#[~; and~]~{ clause ~a:~%~<  ~S~:>~}~^,~}."
+         occurring in ~{~{clause ~a:~%~<  ~S~:>~}~^~#[~;, and ~:;, ~]~}"
         (case-warning-key condition)
         (case-warning-case-kind condition)
-        (duplicate-case-key-warning-occurrences condition)))))
+        (remove-duplicates (duplicate-case-key-warning-occurrences condition)
+                           :test #'equal)))))
 
 ;;; Return three values:
 ;;; 1. an array of LAYOUT
 ;;; 2. an array of (unsigned-byte 16) for the clause index to select
 ;;; 3. an expression mapping each layout in LAYOUT-LISTS to an integer 0..N-1
 (defun build-sealed-struct-typecase-map (layout-lists hashes)
-  ;; The hash-generator emulator wants a cookie identifying the set of objects
-  ;; that were hashed.
-  (let ((lambda (sb-c:make-perfect-hash-lambda
-                 hashes
-                 #+sb-xc-host
-                 (map 'vector
-                      (lambda (list)
-                        (mapcar (lambda (layout)
-                                  (list :type (classoid-name (layout-classoid layout))))
-                                list))
-                      layout-lists))))
+  (let ((lambda (sb-c:make-perfect-hash-lambda hashes)))
     (unless lambda
       (return-from build-sealed-struct-typecase-map (values nil nil nil)))
     (let* ((phashfun (sb-c::compile-perfect-hash lambda hashes))
@@ -1099,13 +1114,13 @@ invoked. In that case it will store into PLACE and start over."
                           (cdr default)))))))))
 
 (defun should-attempt-hash-based-case-dispatch (keys)
-  ;; Guess a good minimum table size, with a slight bias against using the xperfecthash files.
+  ;; Guess a good minimum table size.
   ;; If there are a mixture of key types, penalize slightly be requiring a larger minimum
   ;; number of keys. If we don't do that, then the expression can have a ridiculous amount
   ;; of math in it that would surely outweigh any savings over an IF/ELSE chain.
   ;; Technically I should generate the perfect hash function and then decide how costly it is
   ;; using PHASH-CONVERT-TO-2-OPERAND-CODE as the cost model (number of instructions).
-  (let ((minimum #+sb-xc-host 5 #-sb-xc-host 4))
+  (let ((minimum 4))
     (when (and (some #'symbolp keys) (or (some #'integerp keys) (some #'characterp keys)))
       (incf minimum 2))
     (>= (length keys) minimum)))
@@ -1137,16 +1152,15 @@ invoked. In that case it will store into PLACE and start over."
           (case-position 1 (1+ case-position)))
          ((null cases) nil)
       (flet ((check-clause (case-keys)
-               (loop for k in case-keys
-                  for existing = (gethash k keys-seen)
-                  do (when existing
-                       (warn 'duplicate-case-key-warning
-                             :key k
-                             :case-kind name
-                             :occurrences `(,existing (,case-position (,clause))))))
                (let ((record (list case-position (list clause))))
-                 (dolist (k case-keys)
-                   (setf (gethash k keys-seen) record))))
+                 (loop for k in case-keys
+                       for existing = (gethash k keys-seen)
+                       do (when existing
+                            (warn 'duplicate-case-key-warning
+                                  :key k
+                                  :case-kind name
+                                  :occurrences `(,existing (,case-position (,clause)))))
+                          (setf (gethash k keys-seen) record))))
              (testify (k)
                (wrap-if
                 (and (eq test 'typep)
@@ -1705,9 +1719,13 @@ invoked. In that case it will store into PLACE and start over."
               `(sb-c::%funcall ,fn-sym . ,arg-forms)))))
 
 ;;; Ordinarily during self-build, nothing would need this macro except the
-;;; calls in src/code/list, and src/code/seq.
-;;; However, if cons profiling is enbled, then all calls to COPY-LIST
-;;; transform into the macro, so it must be available early.
+;;; fallback implementations in src/code/list and src/code/seq on architectures
+;;; without SB-VM::LIST-COPIER-HELPER.
+;;; However, when cons profiling is enabled (or for LIST-COPY-SEQ with a system
+;;; TLAB declaration), calls transform into this macro, so it must be available
+;;; early. Part of the contract of this macro is to count each individual cons
+;;; when compiling with allocation profiling, whereas list-copier-helper lacks
+;;; cons profiling instrumentation.
 (sb-xc:defmacro copy-list-macro (input &key check-proper-list)
   ;; Unless CHECK-PROPER-LIST is true, the list is copied correctly
   ;; even if the list is not terminated by NIL. The new list is built
@@ -1778,7 +1796,7 @@ invoked. In that case it will store into PLACE and start over."
              ((t) '%instance-cas)
              #+(or arm64 loongarch64 ppc ppc64 riscv x86 x86-64)
              ((word) '%raw-instance-cas/word)
-             #+(or arm64 loongarch64 riscv x86 x86-64)
+             #+(or arm64 loongarch64 ppc ppc64 riscv x86 x86-64)
              ((sb-vm:signed-word) '%raw-instance-cas/signed-word))))
     (unless casser
       (error "Cannot use COMPARE-AND-SWAP with structure accessor ~
@@ -1805,38 +1823,38 @@ invoked. In that case it will store into PLACE and start over."
 (defun get-cas-expansion (place &optional environment)
   "Analogous to GET-SETF-EXPANSION. Returns the following six values:
 
- * list of temporary variables
+* list of temporary variables
 
- * list of value-forms whose results those variable must be bound
+* list of value-forms whose results those variable must be bound
 
- * temporary variable for the old value of PLACE
+* temporary variable for the old value of PLACE
 
- * temporary variable for the new value of PLACE
+* temporary variable for the new value of PLACE
 
- * form using the aforementioned temporaries which performs the
-   compare-and-swap operation on PLACE
+* form using the aforementioned temporaries which performs the
+  compare-and-swap operation on PLACE
 
- * form using the aforementioned temporaries with which to perform a volatile
-   read of PLACE
+* form using the aforementioned temporaries with which to perform a volatile
+  read of PLACE
 
 Example:
 
-  (get-cas-expansion '(car x))
-  ; => (#:CONS871), (X), #:OLD872, #:NEW873,
-  ;    (SB-KERNEL:%COMPARE-AND-SWAP-CAR #:CONS871 #:OLD872 :NEW873).
-  ;    (CAR #:CONS871)
+    (get-cas-expansion '(car x))
+    ; => (#:CONS871), (X), #:OLD872, #:NEW873,
+    ;    (SB-KERNEL:%COMPARE-AND-SWAP-CAR #:CONS871 #:OLD872 :NEW873).
+    ;    (CAR #:CONS871)
 
-  (defmacro my-atomic-incf (place &optional (delta 1) &environment env)
-    (multiple-value-bind (vars vals old new cas-form read-form)
-        (get-cas-expansion place env)
-     (let ((delta-value (gensym \"DELTA\")))
-       `(let* (,@(mapcar 'list vars vals)
-               (,old ,read-form)
-               (,delta-value ,delta)
-               (,new (+ ,old ,delta-value)))
-          (loop until (eq ,old (setf ,old ,cas-form))
-                do (setf ,new (+ ,old ,delta-value)))
-          ,new))))
+    (defmacro my-atomic-incf (place &optional (delta 1) &environment env)
+      (multiple-value-bind (vars vals old new cas-form read-form)
+          (get-cas-expansion place env)
+       (let ((delta-value (gensym \"DELTA\")))
+         `(let* (,@(mapcar 'list vars vals)
+                 (,old ,read-form)
+                 (,delta-value ,delta)
+                 (,new (+ ,old ,delta-value)))
+            (loop until (eq ,old (setf ,old ,cas-form))
+                  do (setf ,new (+ ,old ,delta-value)))
+            ,new))))
 
 EXPERIMENTAL: Interface subject to change."
   ;; FIXME: this seems wrong on two points:
@@ -1895,10 +1913,10 @@ EXPERIMENTAL: Interface subject to change."
 Additionally DEFUN, DEFGENERIC, DEFMETHOD, FLET, and LABELS can be also used to
 define CAS-functions analogously to SETF-functions:
 
-  (defvar *foo* nil)
+    (defvar *foo* nil)
 
-  (defun (cas foo) (old new)
-    (cas (symbol-value '*foo*) old new))
+    (defun (cas foo) (old new)
+      (cas (symbol-value '*foo*) old new))
 
 First argument of a CAS function is the expected old value, and the second
 argument of is the new value. Note that the system provides no automatic
@@ -1945,8 +1963,7 @@ SB-MOP:SLOT-VALUE-USING-CLASS, (SETF SB-MOP:SLOT-VALUE-USING-CLASS), or
 SB-MOP:SLOT-BOUNDP-USING-CLASS.
 
 Additionally, the PLACE can be a anything for which a CAS-function has
-been defined. (See SB-EXT:CAS for more information.)
-"
+been defined."
   `(cas ,place ,old ,new))
 
 
@@ -2049,20 +2066,25 @@ been defined. (See SB-EXT:CAS for more information.)
 the increment.
 
 PLACE must access one of the following:
- - a DEFSTRUCT slot with declared type (UNSIGNED-BYTE ~D~:*)
-   or AREF of a (SIMPLE-ARRAY (UNSIGNED-BYTE ~D~:*) (*))
-   The type SB-EXT:WORD can be used for these purposes.
- - CAR or CDR (respectively FIRST or REST) of a CONS.
- - a variable defined using DEFGLOBAL with a proclaimed type of FIXNUM.
-Macroexpansion is performed on PLACE before expanding ATOMIC-INCF.
 
-Incrementing is done using modular arithmetic,
-which is well-defined over two different domains:
+- a DEFSTRUCT slot with declared type (UNSIGNED-BYTE ~D~:*)
+  or AREF of a (SIMPLE-ARRAY (UNSIGNED-BYTE ~D~:*) (*))
+  The type SB-EXT:WORD can be used for these purposes.
+
+- CAR or CDR (respectively FIRST or REST) of a CONS.
+
+- a variable defined using DEFGLOBAL with a proclaimed type of FIXNUM.
+  Macroexpansion is performed on PLACE before expanding ATOMIC-INCF.
+
+Incrementing is done using modular arithmetic, which is well-defined
+over two different domains:
+
  - For structures and arrays, the operation accepts and produces
    an (UNSIGNED-BYTE ~D~:*), and DIFF must be of type (SIGNED-BYTE ~D).
-   ATOMIC-INCF of #x~x by one results in #x0 being stored in PLACE.
+   ATOMIC-INCF of `#x~x` by one results in #x0 being stored in PLACE.
+
  - For other places, the domain is FIXNUM, and DIFF must be a FIXNUM.
-   ATOMIC-INCF of #x~x by one results in #x~x
+   ATOMIC-INCF of `#x~x` by one results in `#x~x`
    being stored in PLACE.
 
 DIFF defaults to 1.
@@ -2078,21 +2100,28 @@ EXPERIMENTAL: Interface subject to change."
 the decrement.
 
 PLACE must access one of the following:
- - a DEFSTRUCT slot with declared type (UNSIGNED-BYTE ~D~:*)
-   or AREF of a (SIMPLE-ARRAY (UNSIGNED-BYTE ~D~:*) (*))
-   The type SB-EXT:WORD can be used for these purposes.
- - CAR or CDR (respectively FIRST or REST) of a CONS.
- - a variable defined using DEFGLOBAL with a proclaimed type of FIXNUM.
+
+- a DEFSTRUCT slot with declared type `(UNSIGNED-BYTE ~D~:*)` or AREF
+  of a `(SIMPLE-ARRAY (UNSIGNED-BYTE ~D~:*) (*))` (the type
+  SB-EXT:WORD can be used for these purposes)
+
+- CAR or CDR (respectively FIRST or REST) of a CONS,
+
+- a variable defined using DEFGLOBAL with a proclaimed type of FIXNUM.
+
 Macroexpansion is performed on PLACE before expanding ATOMIC-DECF.
 
 Decrementing is done using modular arithmetic,
 which is well-defined over two different domains:
+
  - For structures and arrays, the operation accepts and produces
-   an (UNSIGNED-BYTE ~D~:*), and DIFF must be of type (SIGNED-BYTE ~D).
-   ATOMIC-DECF of #x0 by one results in #x~x being stored in PLACE.
+   an (UNSIGNED-BYTE ~D~:*), and DIFF must be of type `(SIGNED-BYTE
+   ~D)`. ATOMIC-DECF of `#x0` by one results in `#x~x` being stored in
+   PLACE.
+
  - For other places, the domain is FIXNUM, and DIFF must be a FIXNUM.
-   ATOMIC-DECF of #x~x by one results in #x~x
-   being stored in PLACE.
+   ATOMIC-DECF of `#x~x` by one results in `#x~x` being stored in
+   PLACE.
 
 DIFF defaults to 1.
 
@@ -2102,7 +2131,7 @@ EXPERIMENTAL: Interface subject to change."
   (expand-atomic-frob 'atomic-decf place diff env))
 
 (sb-xc:defmacro atomic-update (place update-fn &rest arguments &environment env)
-  "Updates PLACE atomically to the value returned by calling function
+  "Update PLACE atomically to the value returned by calling function
 designated by UPDATE-FN with ARGUMENTS and the previous value of PLACE.
 
 PLACE may be read and UPDATE-FN evaluated and called multiple times before the
@@ -2114,24 +2143,23 @@ PLACE can be any place supported by SB-EXT:COMPARE-AND-SWAP.
 
 Examples:
 
-  ;;; Conses T to the head of FOO-LIST.
-  (defstruct foo list)
-  (defvar *foo* (make-foo))
-  (atomic-update (foo-list *foo*) #'cons t)
+    ;;; Conses T to the head of FOO-LIST.
+    (defstruct foo list)
+    (defvar *foo* (make-foo))
+    (atomic-update (foo-list *foo*) #'cons t)
 
-  (let ((x (cons :count 0)))
-     (mapc #'sb-thread:join-thread
-           (loop repeat 1000
-                 collect (sb-thread:make-thread
-                          (lambda ()
-                            (loop repeat 1000
-                                  do (atomic-update (cdr x) #'1+)
-                                     (sleep 0.00001))))))
-     ;; Guaranteed to be (:COUNT . 1000000) -- if you replace
-     ;; atomic update with (INCF (CDR X)) above, the result becomes
-     ;; unpredictable.
-     x)
-"
+    (let ((x (cons :count 0)))
+       (mapc #'sb-thread:join-thread
+             (loop repeat 1000
+                   collect (sb-thread:make-thread
+                            (lambda ()
+                              (loop repeat 1000
+                                    do (atomic-update (cdr x) #'1+)
+                                       (sleep 0.00001))))))
+       ;; Guaranteed to be (:COUNT . 1000000) -- if you replace
+       ;; atomic update with (INCF (CDR X)) above, the result becomes
+       ;; unpredictable.
+       x)"
   (multiple-value-bind (vars vals old new cas-form read-form)
       (get-cas-expansion place env)
     `(let* (,@(mapcar 'list vars vals)

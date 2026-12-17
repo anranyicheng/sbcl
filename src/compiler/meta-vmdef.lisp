@@ -4,13 +4,13 @@
 ;;;; separated out from vmdef.lisp so that they can be compiled and
 ;;;; loaded without trashing the running compiler.
 ;;;;
-;;;; FIXME: The "trashing the running [CMU CL] compiler" motivation no
+;;;; FIXME: The "trashing the running [CMUCL] compiler" motivation no
 ;;;; longer makes sense in SBCL, since we can cross-compile cleanly.
 
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -50,11 +50,11 @@
 
       (push (if (eq kind :non-packed)
                 `(make-storage-base :name ',name :kind ,kind)
-                `(make-finite-sb-template
-                                 :index ,(incf index) :name ',name
-                                 :kind ,kind :size ,size
-                                 :size-increment ,size-increment
-                                 :size-alignment ,size-alignment))
+                `(make-storage-base
+                  :index ,(incf index) :name ',name
+                  :kind ,kind :size ,size
+                  :size-increment ,size-increment
+                  :size-alignment ,size-alignment))
             forms)))
   ;; Do not clobber the global var while running the cross-compiler.
   `(eval-when (#-sb-xc :compile-toplevel :load-toplevel :execute)
@@ -128,29 +128,37 @@
        "It's meaningless to specify alternate or constant SCs in a ~S SB."
        (sb-kind sb))))
 
-  (let ((nstack-p
-         (if (or (eq sb-name 'non-descriptor-stack)
-                 (find 'non-descriptor-stack
-                       (mapcar #'sc-or-lose alternate-scs)
-                       :key (lambda (x)
-                              (sb-name (sc-sb x)))))
-             t nil)))
+  (let (#-c-stack-is-control-stack
+        (nstack-p
+          (if (or (eq sb-name 'non-descriptor-stack)
+                  (find 'non-descriptor-stack
+                        (mapcar #'sc-or-lose alternate-scs)
+                        :key (lambda (x)
+                               (sb-name (sc-sb x)))))
+              t nil)))
     `(progn
        (eval-when (#-sb-xc :compile-toplevel :load-toplevel :execute)
-         (let ((res (make-storage-class
-                             :name ',name :number ',number
-                             :sb (sb-or-lose ',sb-name)
-                             :element-size ,element-size
-                             :operand-size ,operand-size
-                             :alignment ,alignment
-                             :locations (make-sc-locations ',locations)
-                             :reserve-locations (make-sc-locations ',reserve-locations)
-                             :save-p ',save-p
-                             :number-stack-p ,nstack-p
-                             :alternate-scs (mapcar #'sc-or-lose
-                                                    ',alternate-scs)
-                             :constant-scs (mapcar #'sc-or-lose
-                                                   ',constant-scs))))
+         (let* ((alt (mapcar #'sc-or-lose ',alternate-scs))
+                (const (mapcar #'sc-or-lose ',constant-scs))
+                (res (make-storage-class
+                      :name ',name :number ',number
+                      :sb (sb-or-lose ',sb-name)
+                      :element-size ,element-size
+                      :operand-size ,operand-size
+                      :alignment ,alignment
+                      :locations (make-sc-locations ',locations)
+                      :reserve-locations (make-sc-locations ',reserve-locations)
+                      :save-p ',save-p
+                      #-c-stack-is-control-stack
+                      :number-stack-p #-c-stack-is-control-stack ,nstack-p
+                      :alternate-scs alt
+                      :constant-scs const
+                      :unbounded-alternate-sc
+                      (let ((unbounded (find-if (lambda (sc) (eq (sb-kind (sc-sb sc)) :unbounded))
+                                                alt)))
+                        (when unbounded
+                          (aver (not (sc-save-p unbounded))))
+                        unbounded))))
            (setf (gethash ',name *backend-sc-names*) res)
            (setf (svref (sc-load-costs res) ',number) 0)))
 
@@ -161,7 +169,6 @@
 
        (setf (svref *backend-sc-numbers* ',number) (sc-or-lose ',name))
        (setf (gethash ',name *backend-sc-names*) (sc-or-lose ',name))
-       (setf (sc-sb (sc-or-lose ',name)) (sb-or-lose ',sb-name))
        ',name)))
 
 ;;;; move/coerce definition
@@ -209,12 +216,21 @@
 ;;; type descriptor for the Lisp type that is equivalent to this type.
 (defmacro !def-primitive-type (name scs &key (type name))
   (declare (type symbol name) (type list scs))
-  (let ((scns (mapcar #'sc-number-or-lose scs)))
+  (let ((scns (mapcar #'sc-number-or-lose scs))
+        (allowed-scs 0))
+    (loop for scn in scns
+          for sc = (aref *backend-sc-numbers* scn)
+          do (setf (ldb (byte 1 scn) allowed-scs) 1)
+             (flet ((add (sc)
+                      (setf (ldb (byte 1 (sc-number sc)) allowed-scs) 1)))
+               (mapc #'add (sc-alternate-scs sc))
+               (mapc #'add (sc-constant-scs sc))))
     `(progn
        (/show "doing !DEF-PRIMITIVE-TYPE" ,(string name))
        (assert (not (gethash ',name *backend-primitive-type-names*)))
        (setf (gethash ',name *backend-primitive-type-names*)
-             (make-primitive-type ',name ',scns ',type))
+             (make-primitive-type ',name ',scns ',type (logior ,@(mapcar (lambda (x) (ash 1 x)) scns))
+                                  ,allowed-scs))
        (/show0 "done with !DEF-PRIMITIVE-TYPE")
        ',name)))
 
@@ -245,7 +261,7 @@
              (:copier nil)
              #-sb-xc-host (:pure t))
   ;; name of the operand (which we bind to the TN)
-  (name nil :type symbol :read-only t)
+  (name nil :type (or symbol list) :read-only t)
   ;; the way this operand is used:
   (kind (missing-arg) :read-only t
         :type (member :argument :result :temporary
@@ -271,7 +287,8 @@
   (scs nil :type (or symbol list) :read-only t)
   ;; If non-null, we are a temp wired to this offset in SC.
   (offset nil :type (or unsigned-byte null) :read-only t)
-  (unused-if nil))
+  (unused-if nil)
+  (custom-sc-costs nil))
 (declaim (freeze-type operand-parse))
 
 (defun operand-parse-sc (parse) ; Enforce a single symbol
@@ -328,18 +345,20 @@
   ;; an efficiency note associated with this VOP
   (note nil :type (or string null))
   ;; a list of the names of functions this VOP is a translation of and
-  ;; the policy that allows this translation to be done. :FAST is a
-  ;; safe default, since it isn't a safe policy.
+  ;; the policy that allows this translation to be done.
   (translate () :type list)
-  (ltn-policy :fast :type ltn-policy)
+  (ltn-policy :fast-safe :type ltn-policy)
   ;; stuff used by life analysis
-  (save-p nil :type (member t nil :compute-only :force-to-stack))
+  (save-p nil :type (member t nil :compute-only :force-to-stack #+sb-simd-pack-512 :avx512))
   ;; info about how to emit MOVE-ARG VOPs for the &MORE operand in
   ;; call/return VOPs
   (move-args nil :type (member nil :local-call :full-call :known-return :fixed))
   (before-load :unspecified :type (or (member :unspecified) list))
   (gc-barrier nil)
-  (check-type nil))
+  (check-type nil)
+  (boxing-variant nil)
+  (related-args nil)
+  (tag nil))
 (declaim (freeze-type vop-parse))
 (defprinter (vop-parse)
   name
@@ -367,9 +386,10 @@
 ;;; The list of slots in the structure, not including the OPERANDS slot.
 ;;; Order here is insignificant; it happens to be alphabetical.
 (defglobal vop-parse-slot-names
-    '(arg-types args before-load body check-type conditional-p cost gc-barrier guard ignores info-args
+    '(arg-types args before-load body boxing-variant check-type conditional-p cost gc-barrier guard ignores info-args
       inherits ltn-policy more-args more-results move-args name node-var note optional-results
-      result-types results save-p source-location temps translate variant variant-vars vop-var))
+      result-types results save-p source-location temps translate variant variant-vars vop-var
+      related-args tag))
 ;; A sanity-check. Of course if this fails, the likelihood is that you can't even
 ;; get this far in cross-compilaion. So it's probably not worth much.
 (eval-when (#+sb-xc :compile-toplevel)
@@ -410,6 +430,11 @@
 
        (let ((vop (template-or-lose ',name)))
          (setf (vop-info-move-vop-p vop) ,kind)
+         (when (vop-info-temps vop)
+           (loop for temp across (vop-info-temps vop)
+                 for sc = (svref *backend-sc-numbers* (vop-temp-sc temp))
+                 when (and (eq (sb-kind (sc-sb sc)) :unbounded))
+                 do (error "Can't use stack temporaries in move VOPs ~a" ',name)))
          (do-sc-pairs (from-sc to-sc ',scs)
            (dolist (dest-sc (cons to-sc (sc-alternate-scs to-sc)))
              (let ((vec (,accessor dest-sc)))
@@ -431,9 +456,17 @@
 (defun find-operand (name parse &optional
                           (kinds '(:argument :result :temporary))
                           (error-p t))
-  (declare (symbol name) (type vop-parse parse) (list kinds))
-  (let ((found (find name (vop-parse-operands parse)
-                     :key #'operand-parse-name)))
+  (declare ((or list symbol) name) (type vop-parse parse) (list kinds))
+  (let ((found (if (listp name)
+                   (find name (vop-parse-operands parse)
+                         :key #'operand-parse-name
+                         :test #'equal)
+                   (find-if (lambda (n)
+                              (if (listp n)
+                                  (member name n)
+                                  (eql name n)))
+                            (vop-parse-operands parse)
+                            :key #'operand-parse-name))))
     (if found
         (unless (member (operand-parse-kind found) kinds)
           (error "Operand ~S isn't one of these kinds: ~S." name kinds))
@@ -509,6 +542,12 @@
          sub-phase))))
 
 ;;;; generation of emit functions
+
+(defun vop-temp-sc (bits)
+  (declare (fixnum bits))
+  (if (logbitp 0 bits)
+      (ldb (byte sb-vm:sc-number-bits 1) bits)
+      (ash bits -1)))
 
 (defun compute-temporaries-description (parse)
   #+sb-show (declare (optimize (debug 1))) ; workaround for something, I don't know what
@@ -699,27 +738,32 @@
         (temp (operand-parse-temp op))
         (loads (and (eq (operand-parse-kind op) :argument)
                     (call-move-fun parse op t))))
-    (if (eq load t)
-        `(cond (,load-tn
-                ,loads
-                ,load-tn)
-               (t
-                (tn-ref-tn ,temp)))
-        (collect ((binds)
-                  (ignores))
-          (dolist (x (vop-parse-operands parse))
-            (when (member (operand-parse-kind x) '(:argument :result))
-              (let ((name (operand-parse-name x)))
-                (binds `(,name (tn-ref-tn ,(operand-parse-temp x))))
-                (ignores name))))
-          `(cond ((and ,load-tn
-                       (let ,(binds)
-                         (declare (ignorable ,@(ignores)))
-                         ,load))
-                  ,loads
-                  ,load-tn)
-                 (t
-                  (tn-ref-tn ,temp)))))))
+    (wrap-if (listp (operand-parse-name op))
+             `(sb-vm::128-reg-parts)
+             (if (eq load t)
+                 `(cond (,load-tn
+                         ,loads
+                         ,load-tn)
+                        (t
+                         (tn-ref-tn ,temp)))
+                 (collect ((binds)
+                           (ignores))
+                   (dolist (x (vop-parse-operands parse))
+                     (when (member (operand-parse-kind x) '(:argument :result))
+                       (let* ((name (operand-parse-name x))
+                              (name (if (listp name)
+                                        (car name)
+                                        name)))
+                         (binds `(,name (tn-ref-tn ,(operand-parse-temp x))))
+                         (ignores name))))
+                   `(cond ((and ,load-tn
+                                (let ,(binds)
+                                  (declare (ignorable ,@ (ignores)))
+                                  ,load))
+                           ,loads
+                           ,load-tn)
+                          (t
+                           (tn-ref-tn ,temp))))))))
 
 ;;; A vop inherits from a vop with :arg-ref, but it puts its argument
 ;;; into an :info constant, bind the extra arg-refs to NIL.
@@ -738,7 +782,7 @@
                     unless (string= name
                                     #1="OPERAND-PARSE-TEMP"
                                     :end1 (min (length name) (length #1#)))
-                    collect `(,temp)))))))))
+                    collect `(,temp nil)))))))))
 
 ;;; Make a lambda that parses the VOP TN-REFS, does automatic operand
 ;;; loading, and runs the appropriate code generator.
@@ -770,29 +814,29 @@
           ((:more-argument :more-result))))
       `(named-lambda (vop ,(vop-parse-name parse)) (,n-vop)
          (declare (ignorable ,n-vop))
-         (let* (,@(access-operands (vop-parse-args parse)
-                                   (vop-parse-more-args parse)
-                                   `(vop-args ,n-vop))
-                ,@(access-operands (vop-parse-results parse)
-                                   (vop-parse-more-results parse)
-                                   `(vop-results ,n-vop))
-                ,@(access-operands (vop-parse-temps parse) nil
-                                   `(vop-temps ,n-vop))
-                ,@(when (vop-parse-info-args parse)
-                    `((,n-info (vop-codegen-info ,n-vop))
-                      ,@(mapcar (lambda (x) `(,x (pop ,n-info)))
-                                (vop-parse-info-args parse))))
-                ,@(when (vop-parse-variant-vars parse)
-                    `((,n-variant (vop-info-variant (vop-info ,n-vop)))
-                      ,@(mapcar (lambda (x) `(,x (pop ,n-variant)))
-                                (vop-parse-variant-vars parse))))
-                ,@(when (vop-parse-node-var parse)
-                    `((,(vop-parse-node-var parse) (vop-node ,n-vop))))
-                ,@(and (neq (vop-parse-before-load parse) :unspecified)
-                       `((,dummy (progn
-                                   ,@(vop-parse-before-load parse)))))
-                ,@(binds)
-                ,@(extra-arg-refs parse))
+         (binding* (,@(access-operands (vop-parse-args parse)
+                                       (vop-parse-more-args parse)
+                                       `(vop-args ,n-vop))
+                    ,@(access-operands (vop-parse-results parse)
+                                       (vop-parse-more-results parse)
+                                       `(vop-results ,n-vop))
+                    ,@(access-operands (vop-parse-temps parse) nil
+                                       `(vop-temps ,n-vop))
+                    ,@(when (vop-parse-info-args parse)
+                        `((,n-info (vop-codegen-info ,n-vop))
+                          ,@(mapcar (lambda (x) `(,x (pop ,n-info)))
+                                    (vop-parse-info-args parse))))
+                    ,@(when (vop-parse-variant-vars parse)
+                        `((,n-variant (vop-info-variant (vop-info ,n-vop)))
+                          ,@(mapcar (lambda (x) `(,x (pop ,n-variant)))
+                                    (vop-parse-variant-vars parse))))
+                    ,@(when (vop-parse-node-var parse)
+                        `((,(vop-parse-node-var parse) (vop-node ,n-vop))))
+                    ,@(and (neq (vop-parse-before-load parse) :unspecified)
+                           `((,dummy (progn
+                                       ,@(vop-parse-before-load parse)))))
+                    ,@(binds)
+                    ,@(extra-arg-refs parse))
            (declare (ignore ,@(vop-parse-ignores parse)
                             ,@(and (neq (vop-parse-before-load parse) :unspecified)
                                    `(,dummy))))
@@ -833,8 +877,9 @@
                          when
                          (ecase (operand-parse-kind op)
                            ((:argument :result)
-                            `(,(operand-parse-name op)
-                              (tn-ref-tn ,(operand-parse-temp op))))
+                            (unless (listp (operand-parse-name op)) ;; Ignore 128-bit registers, for now
+                              `(,(operand-parse-name op)
+                                (tn-ref-tn ,(operand-parse-temp op)))))
                            (:temporary
                             (and (operand-parse-unused-if op)
                                  `(,(operand-parse-name op)
@@ -868,7 +913,9 @@
         (more nil))
     (collect ((operands))
       (dolist (spec specs)
-        (unless (and (consp spec) (symbolp (first spec)) (oddp (length spec)))
+        (unless (and (consp spec)
+                     (or (typep (first spec) '(or list symbol)))
+                     (oddp (length spec)))
           (error "malformed operand specifier: ~S" spec))
         (when more
           (error "The MORE operand isn't the last operand: ~S" specs))
@@ -931,6 +978,8 @@
                  (unless (eq kind :argument)
                    (error "can only specify :TO in an argument: ~S" spec))
                  (setq key :dies value (parse-time-spec value)))
+                (:sc-costs
+                 (setf key :custom-sc-costs))
                 (t
                  (error "unknown keyword in operand specifier: ~S" spec)))
               (setf (getf res key) value)))
@@ -950,16 +999,23 @@
 (defun parse-temporary (spec parse)
   (declare (list spec)
            (type vop-parse parse))
-  (let ((len (length spec)))
+  (let ((len (length spec))
+        (names (cddr spec)))
     (unless (>= len 2)
       (error "malformed temporary spec: ~S" spec))
     (unless (listp (second spec))
       (error "malformed options list: ~S" (second spec)))
     (unless (evenp (length (second spec)))
       (error "odd number of arguments in keyword options: ~S" spec))
-    (unless (consp (cddr spec))
-      (warn "temporary spec allocates no temps:~%  ~S" spec))
-    (dolist (name (cddr spec))
+    (unless (consp names)
+      (if (getf (second spec) :offset)
+          (let ((name (list (gensym))))
+            (setf (vop-parse-ignores parse)
+                  (append (vop-parse-ignores parse)
+                          name))
+           (setf names name))
+          (warn "temporary spec allocates no temps:~%  ~S" spec)))
+    (dolist (name names)
       (unless (symbolp name)
         (error "bad temporary name: ~S" name))
       (incf *parse-vop-operand-count*)
@@ -1030,7 +1086,8 @@
         arg-refs
         arg-refs-p
         result-refs
-        result-refs-p)
+        result-refs-p
+        (inherited-ignore (vop-parse-ignores parse)))
     (dolist (spec specs)
       (unless (consp spec)
         (error "malformed option specification: ~S" spec))
@@ -1108,7 +1165,7 @@
         (:save-p
          (setf (vop-parse-save-p parse)
                (vop-spec-arg spec
-                             '(member t nil :compute-only :force-to-stack))))
+                             '(member t nil :compute-only :force-to-stack #+sb-simd-pack-512 :avx512))))
         (:optional-results
          (setf (vop-parse-optional-results parse)
                (append (vop-parse-optional-results parse)
@@ -1117,6 +1174,15 @@
          (setf (vop-parse-gc-barrier parse) (rest spec)))
         (:check-type
          (setf (vop-parse-check-type parse) (rest spec)))
+        (:boxing-variant
+         (setf (vop-parse-boxing-variant parse) (second spec)))
+        (:related-args
+         (setf (vop-parse-related-args parse) (rest spec)))
+        (:tag
+         (setf (vop-parse-tag parse)
+               (if (consp (second spec))
+                   (cdr spec)
+                   (second spec))))
         (t
          (error "unknown option specifier: ~S" (first spec)))))
     (cond (arg-refs-p
@@ -1137,9 +1203,9 @@
     (cond (result-refs-p
            (loop with refs = result-refs
                  for result in (if results-p
-                                (vop-parse-results parse)
-                                (setf (vop-parse-results parse)
-                                      (mapcar #'copy-structure (vop-parse-results parse))))
+                                   (vop-parse-results parse)
+                                   (setf (vop-parse-results parse)
+                                         (mapcar #'copy-structure (vop-parse-results parse))))
                  for ref = (pop refs)
                  when ref
                  do (setf (operand-parse-temp result) ref)))
@@ -1149,6 +1215,17 @@
                  for result in (vop-parse-results parse)
                  do (setf (operand-parse-temp result)
                           (operand-parse-temp inherited-result)))))
+    (set-vop-parse-operands parse)
+    (setf (vop-parse-ignores parse)
+          ;; remove inherited ignores for not inherited operands
+          (remove-if
+           (lambda (ignore)
+             (and (member ignore inherited-ignore)
+                  (not (or
+                        (member ignore (vop-parse-info-args parse))
+                        (member ignore (vop-parse-operands parse) :key #'operand-parse-name)
+                        (member ignore (vop-parse-variant-vars parse))))))
+           (vop-parse-ignores parse)))
     (values)))
 
 ;;;; making costs and restrictions
@@ -1170,8 +1247,10 @@
     (dolist (sc-name (reverse scs))
       (let ((load-sc (gethash sc-name *backend-sc-names*)))
         (cond (load-sc
-               (let* ((load-scn (sc-number load-sc)))
-                 (setf (svref costs load-scn) 0)
+               (let* ((load-scn (sc-number load-sc))
+                      (custom-cost (getf (operand-parse-custom-sc-costs op) sc-name 0)))
+                 (setf (svref costs load-scn)
+                       custom-cost)
                  (setf (svref load-scs load-scn) t)
                  (dolist (op-sc (append (when load-p
                                           (sc-constant-scs load-sc))
@@ -1187,7 +1266,9 @@
 
                      (let ((op-cost (svref costs op-scn)))
                        (when (or (not op-cost) (< load op-cost))
-                         (setf (svref costs op-scn) load)))
+                         (setf (svref costs op-scn) (if (eql load 0)
+                                                        custom-cost
+                                                        load))))
 
                      (let ((op-load (svref load-scs op-scn)))
                        (unless (eq op-load t)
@@ -1201,7 +1282,10 @@
                                          (svref (sc-move-costs load-sc) i)
                                          (svref (sc-move-costs op-sc) load-scn))))
                            (when cost
-                             (setf (svref costs i) cost)))))))))
+                             (setf (svref costs i)
+                                   (if (eql cost 0)
+                                       custom-cost
+                                       cost))))))))))
               ((let ((cond-sc (getf *backend-cond-scs* sc-name)))
                  (when cond-sc
                    (push cond-sc cond-scs))))
@@ -1517,15 +1601,30 @@
                      (template-or-lose ',(vop-parse-name ,parse))))
        (list ,slot ,form)))
 
+(defun arg-name-bitmask (args parse)
+  (let ((mask 0)
+        (operands (if (and (vop-parse-info-args parse)
+                           (listp (vop-parse-arg-types parse)))
+                      (loop with names = (vop-parse-args parse)
+                            for type in (vop-parse-arg-types parse)
+                            collect (if (typep type '(cons (eql :constant)))
+                                        nil
+                                        (operand-parse-name (pop names))))
+                      (mapcar #'operand-parse-name (vop-parse-args parse)))))
+    (loop for arg in args
+          do (setf (ldb (byte 1 (position arg operands)) mask)
+                   1))
+    mask))
+
 ;;; Return a form that creates a VOP-INFO structure which describes VOP.
 (defun set-up-vop-info (iparse parse)
   (declare (type vop-parse parse) (type (or vop-parse null) iparse))
   (let ((same-operands
-         (and iparse
-              (equal (vop-parse-operands parse)
-                     (vop-parse-operands iparse))
-              (equal (vop-parse-info-args iparse)
-                     (vop-parse-info-args parse))))
+          (and iparse
+               (equal (vop-parse-operands parse)
+                      (vop-parse-operands iparse))
+               (equal (vop-parse-info-args iparse)
+                      (vop-parse-info-args parse))))
         (variant (vop-parse-variant parse)))
 
     (let ((nvars (length (vop-parse-variant-vars parse))))
@@ -1551,34 +1650,33 @@
       ,@(make-costs-and-restrictions parse)
       ,@(make-emit-function-and-friends parse)
       ,@(inherit-vop-info :generator-function iparse
-          (and same-operands
-               (equal (vop-parse-body parse) (vop-parse-body iparse)))
-          (unless (eq (vop-parse-body parse) :unspecified)
-            (make-generator-function parse)))
+                          (and same-operands
+                               (equal (vop-parse-body parse) (vop-parse-body iparse)))
+                          (unless (eq (vop-parse-body parse) :unspecified)
+                            (make-generator-function parse)))
       :variant (list ,@variant)
       :after-sc-selection
       ;; TODO: inherit it?
       ,(make-after-sc-function parse)
       :gc-barrier ',(vop-parse-gc-barrier parse)
-      :check-type ,(let ((mask 0)
-                         (spec (vop-parse-check-type parse)))
-                     (unless (equal spec '(t))
-                       (loop for arg in spec
-                             do (setf (ldb (byte 1 (position arg (vop-parse-operands parse) :key #'operand-parse-name))
-                                           mask)
-                                      1)))
-                     mask)
+      :check-type ,(let ((spec (vop-parse-check-type parse)))
+                     (if (equal spec '(t))
+                         0
+                         (arg-name-bitmask spec parse)))
+      ,@(when (vop-parse-boxing-variant parse)
+          `(:boxing-variant (template-or-lose ',(vop-parse-boxing-variant parse))))
+      :related-args ,(let ((spec (vop-parse-related-args parse)))
+                       (if spec
+                           (arg-name-bitmask spec parse)
+                           -1))
+
       #+(and (not sb-xc-host) sb-devel)
       :optimizer
       #+(and (not sb-xc-host) sb-devel)
       ,(let ((old (gethash (vop-parse-name parse) *backend-template-names*)))
          (when (and old
                     (vop-info-optimizer old))
-           (let ((optimizer (vop-info-optimizer old)))
-             (if (consp optimizer)
-                 `(cons (function ,(nth-value 2 (function-lambda-expression (car optimizer))))
-                        ',(cdr optimizer))
-                 `(function ,(nth-value 2 (function-lambda-expression optimizer))))))))))
+           `(vop-info-optimizer (gethash ',(vop-parse-name parse) *backend-template-names*)))))))
 
 ;;; Define the symbol NAME to be a Virtual OPeration in the compiler.
 ;;; If specified, INHERITS is the name of a VOP that we default
@@ -1733,7 +1831,7 @@
 ;;;     In the generator, bind the specified variable to the VOP or
 ;;;     the Node that generated this VOP.
 ;;;
-;;; :SAVE-P {NIL | T | :COMPUTE-ONLY | :FORCE-TO-STACK}
+;;; :SAVE-P {NIL | T | :COMPUTE-ONLY | :FORCE-TO-STACK | :AVX-512 }
 ;;;     Indicates how a VOP wants live registers saved.
 ;;;
 ;;; :MOVE-ARGS {NIL | :FULL-CALL | :LOCAL-CALL | :KNOWN-RETURN}
@@ -1767,7 +1865,6 @@
     (setf (vop-parse-inherits parse) inherits)
 
     (parse-define-vop parse specs inherited-parse)
-    (set-vop-parse-operands parse)
     (check-operand-types parse
                          (vop-parse-args parse)
                          (vop-parse-more-args parse)
@@ -1809,6 +1906,7 @@
                   (quotify-slots))))
            ,@(unless (eq (vop-parse-body parse) :unspecified)
                `((let ((,n-res ,(set-up-vop-info inherited-parse parse)))
+                   (fill-template-tagging ,n-res ',(vop-parse-tag parse))
                    (store-vop-info ,n-res)
                    ,@(set-up-fun-translation parse n-res))))
            ,@(when (equal (vop-parse-check-type parse) '(t))
@@ -1835,7 +1933,8 @@
             (infos)
             (temps)
             (results)
-            (result-types))
+            (result-types)
+            (label-tags))
     (flet ((sc-to-primtype (sc)
              (case sc
                (sb-vm::any-reg
@@ -1883,11 +1982,20 @@
             do (cond ((eq name :info)
                       (infos this-sc)
                       (input arg))
+                     ((eq name :label)
+                      (label-tags this-sc)
+                      (infos this-sc)
+                      (input `(jump-target ',this-sc)))
                      (arg
-                      (args (list* name :scs (list sc) rest))
+                      (args (list* name :scs (ensure-list  sc) rest))
                       (let ((type (or type (sc-to-primtype sc))))
-                        (arg-types type)
-                        (input `(the ,(primtype-to-type type) ,arg))))
+
+                        (cond ((listp type)
+                               (arg-types `(:or ,@type))
+                               (input `(the (or ,@(mapcar #'primtype-to-type type)) ,arg)))
+                              (t
+                               (arg-types type)
+                               (input `(the ,(primtype-to-type type) ,arg))))))
                      (t
                       (temps `(:temporary (:sc ,sc ,@rest)
                                           ,name)))))
@@ -1899,27 +2007,37 @@
             for prev = (if this-sc
                            result
                            prev)
-            do (results (list* name :scs (list sc) rest))
+            do (results (list* name :scs (ensure-list sc) rest))
                (result-types (or type (sc-to-primtype sc))))
-      `(truly-the
-        (values ,@(mapcar #'primtype-to-type (result-types)) &optional)
-        (inline-%primitive
-         ,(eval (%define-vop nil nil
-                             (delete nil
-                                     (list* (and (args)
-                                                 (list* :args (args)))
-                                            (and (arg-types)
-                                                 (list* :arg-types (arg-types)))
-                                            (and (results)
-                                                 (list* :results (results)))
-                                            (and (result-types)
-                                                 (list* :result-types (result-types)))
-                                            (and (infos)
-                                                 (list* :info (infos)))
-                                            (list* :generator 0 body)
-                                            (temps)))
-                             nil))
-         ,@(input))))))
+      (let ((form
+              `(truly-the
+                (values ,@(mapcar #'primtype-to-type (result-types)) &optional)
+                (inline-%primitive
+                 ,(eval (%define-vop nil nil
+                                     (delete nil
+                                             (list* (and (args)
+                                                         (list* :args (args)))
+                                                    (and (arg-types)
+                                                         (list* :arg-types (arg-types)))
+                                                    (and (results)
+                                                         (list* :results (results)))
+                                                    (and (result-types)
+                                                         (list* :result-types (result-types)))
+                                                    (and (infos)
+                                                         (list* :info (infos)))
+                                                    (list* :generator 0
+                                                           (if (label-tags)
+                                                               `((let ,(loop for tag in (label-tags)
+                                                                             collect `(,tag (block-label ,tag)))
+                                                                   ,@body))
+                                                               body))
+                                                    (temps)))
+                                     nil))
+                 ,@(input)))))
+        (if (label-tags)
+            `(multiple-value-prog1 ,form
+               (vop-jumper ,@(label-tags)))
+            form)))))
 
 (macrolet
     ((def ()
@@ -2018,9 +2136,13 @@
   ;; redefinition is allowed, but a dup in the cross-compiler is a mistake
   #+sb-xc-host
   (when (gethash (vop-info-name vop-info) *backend-template-names*)
-    (error "Duplicate vop name: ~s" vop-info))
+    (cerror "Continue" "Duplicate vop name: ~s" vop-info))
   (setf (gethash (vop-info-name vop-info) *backend-template-names*)
         vop-info))
+
+(defun fill-template-tagging (vop-info specified)
+  (setf (vop-info-tag vop-info)
+        (template-tagging vop-info specified)))
 
 (defun undefine-vop (name)
   (let ((parse (gethash name *backend-parsed-vops*)))

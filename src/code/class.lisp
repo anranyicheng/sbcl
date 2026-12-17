@@ -5,7 +5,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -44,10 +44,7 @@
                   *the-class-global-makunbound-method*
                   *the-class-standard-generic-function*
                   *the-class-standard-direct-slot-definition*
-                  *the-class-standard-effective-slot-definition*
-
-                  *the-eslotd-standard-class-slots*
-                  *the-eslotd-funcallable-standard-class-slots*))
+                  *the-class-standard-effective-slot-definition*))
 
 (in-package "SB-KERNEL")
 
@@ -140,7 +137,7 @@
   (print-unreadable-object (layout stream :type t :identity t)
     (format stream
             "~@[(ID=~d) ~]for ~S~@[, INVALID=~S~]"
-            (layout-id layout #-sb-xc-host nil)
+            (layout-id layout)
             (layout-proper-name layout)
             (layout-invalid layout))))
 
@@ -379,7 +376,7 @@ between the ~A definition and the ~A definition"
       ;; should know, I did it.) -- WHN 19990927
       (aver (not (undefined-classoid-p classoid)))
 
-      ;; This assertion dates from classic CMU CL. The rationale is
+      ;; This assertion dates from classic CMUCL. The rationale is
       ;; probably that calling REGISTER-LAYOUT more than once for the
       ;; same LAYOUT is almost certainly a programmer error.
       (aver (not (eq classoid-layout layout)))
@@ -501,7 +498,7 @@ between the ~A definition and the ~A definition"
           (unless (eql depth -1)
             (let ((old-layout (svref inherits depth)))
               (unless (or (eql old-layout 0) (eq old-layout layout))
-                (error "layout depth conflict: ~S~%" layouts)))
+                (error "layout depth conflict: ~S" layouts)))
             (setf (svref inherits depth) layout))))
       (do ((i 0 (1+ i))
            (j 0))
@@ -951,7 +948,8 @@ between the ~A definition and the ~A definition"
 ;;; hierarchy).  See NAMED :COMPLEX-SUBTYPEP-ARG2
 (declaim (type cons **non-instance-classoid-types**))
 (defglobal **non-instance-classoid-types**
-  '(symbol system-area-pointer weak-pointer code-component fdefn random-class))
+  '(symbol system-area-pointer weak-pointer code-component fdefn random-class
+    #+sb-simd-pack-512 simd-pack-512-mask))
 
 (defun classoid-non-instance-p (classoid)
   (declare (type classoid classoid))
@@ -1101,6 +1099,19 @@ between the ~A definition and the ~A definition"
       ;; KLUDGE: doesn't work without AVX2 support from the CPU
       ;; (%make-simd-pack-256-ub64 42 42 42 42)
       sb-pcl:+slot-unbound+)
+     #+sb-simd-pack-512
+     (simd-pack-512
+      :translation simd-pack-512
+      :codes (,sb-vm:simd-pack-512-widetag)
+      :prototype-form
+      ;; KLUDGE: doesn't work without AVX512 support from the CPU
+      ;; (%make-simd-pack-512-ub64 42 42 42 42 42 42 42 42)
+      sb-pcl:+slot-unbound+)
+     #+sb-simd-pack-512
+     (simd-pack-512-mask
+      :codes (,#.sb-vm:simd-pack-512-mask-widetag)
+      :predicate simd-pack-512-mask-p
+      :prototype-form sb-pcl:+slot-unbound+)
      (real :translation real :inherits (number) :prototype-form 0)
      (float :translation float :inherits (real number) :prototype-form 0f0)
      (single-float

@@ -480,7 +480,7 @@
 
 (defconstant core-align #+x86-64 4096 #+arm64 65536)
 
-(defun write-preamble (output linkage-bss-size)
+(defun write-preamble (output &optional linkage-bss-size)
   (declare (ignorable linkage-bss-size))
   #+linkage-space (format output
                           " .globl lisp_fun_linkage_space
@@ -740,13 +740,7 @@ lisp_fun_linkage_space: .zero ~:*~D
           (floor (- aligned-end end-loc) n-word-bytes)
         (aver (>= nwords 2))
         (aver (zerop remainder))
-        (decf nwords 2)
-        (format output " .quad 0x~x, ~d # (simple-array fixnum (~d))~%"
-                simple-array-fixnum-widetag
-                (ash nwords n-fixnum-tag-bits)
-                nwords)
-        (when (plusp nwords)
-          (format output " .fill ~d~%" (* nwords n-word-bytes))))))
+        (format output " .fill ~d~%" (* nwords n-word-bytes)))))
   ;; Extend with 1 MB of filler
   (format output " .fill ~D~%~alisp_code_end:
  .size lisp_jit_code, .-lisp_jit_code~%"
@@ -1570,7 +1564,18 @@ lisp_fun_linkage_space: .zero ~:*~D
   (multiple-value-bind (hi lo) (floor index smallvec-elts)
     (let ((inner (translate (svref *name-map* hi) spacemap)))
       (translate (weak-vector-ref inner lo) spacemap))))
+
 #+x86-64
+(progn
+(defglobal *always-indirect-calls*
+    (loop for symbol across sb-vm:cpu-variant-routines
+          append (loop for (symbol function) on (symbol-value symbol) by #'cddr
+                       collect symbol)))
+;; Assert that the package constraint in the logic below stays correct.
+(let ((pkgs (mapcar 'find-package '("SB-IMPL" "SB-VM" "SB-BIGNUM"))))
+  (dolist (symbol *always-indirect-calls*)
+    (unless (member (symbol-package symbol) pkgs)
+      (error "Strange cpu-specific symbol: ~S~%" symbol))))
 (defun use-indirection-p (index spacemap)
   (let ((name (linkage-index-to-name index spacemap)))
     (if (symbolp name)
@@ -1580,20 +1585,10 @@ lisp_fun_linkage_space: .zero ~:*~D
              ;; Users like to encapsulate this apparently
              (string= str "FIND-PACKAGE"))
             ;; Functions below sometimes get redefined on startup
-            (#.(sb-impl::package-id (find-package "SB-BIGNUM"))
-             (string= str "MULTIPLY-BIGNUM-AND-FIXNUM"))
-            (#.(sb-impl::package-id (find-package "SB-VM"))
-             (member str '(sb-vm::simd-reverse32 sb-vm::simd-reverse8
-                           sb-vm::simd-nreverse32 sb-vm::simd-nreverse8
-                           #+sb-unicode
-                           sb-vm::simd-copy-utf8-crlf-to-character-string
-                           #+sb-unicode
-                           sb-vm::simd-copy-utf8-crlf-to-base-string
-                           sb-vm::simd-copy-character-string-to-utf8
-                           sb-vm::simd-position32 sb-vm::simd-position32-from-end
-                           sb-vm::simd-position8 sb-vm::simd-position8-from-end)
-                     :test 'string=)))))))
-#+x86-64
+            ((#.(sb-impl::package-id (find-package "SB-VM"))
+              #.(sb-impl::package-id (find-package "SB-IMPL"))
+              #.(sb-impl::package-id (find-package "SB-BIGNUM")))
+             (find str *always-indirect-calls* :test 'string=)))))))
 (defun bypass-indirection-cells
     (code vaddr core has-immobile-space
      &optional print
@@ -1678,8 +1673,6 @@ lisp_fun_linkage_space: .zero ~:*~D
                       (setf (sap-ref-8 sap 0) #xe9 ; JMP rel32
                             (signed-sap-ref-32 sap 1) (+ disp 3)))))))))))))
 
-
-#+x86-64
 (defun redirect-text-space-calls (pathname)
   (with-open-file (stream pathname :element-type '(unsigned-byte 8)
                          :direction :io :if-exists :overwrite)
@@ -1718,6 +1711,7 @@ lisp_fun_linkage_space: .zero ~:*~D
                                  (bypass-indirection-cells obj vaddr core t))
                                immobile-text-core-space-id spacemap))))
           (persist-to-file spacemap core-offset stream))))))
+)
 
 (defun split-core (input-pathname asm-pathname &rest args)
   (let ((tmp (flet ((try-directory (dir)

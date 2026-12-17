@@ -6,7 +6,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -23,7 +23,6 @@
 #include "runtime.h"
 #include "os.h"
 #include "globals.h"
-#include "validate.h"
 #include "interrupt.h"
 #include "purify.h"
 #include "interr.h"
@@ -669,9 +668,8 @@ purify(lispobj static_roots, lispobj read_only_roots)
     fflush(stdout);
 #endif
 
-    pscav( (lispobj *)all_threads->binding_stack_start,
-           (lispobj *)get_binding_stack_pointer(all_threads) -
-           all_threads->binding_stack_start,
+    pscav(all_threads->binding_stack_start,
+          get_binding_stack_pointer(all_threads) - all_threads->binding_stack_start,
           0);
 
 #ifdef PRINTNOISE

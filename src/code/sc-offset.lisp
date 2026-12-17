@@ -1,7 +1,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -41,11 +41,6 @@
 (assert (and (= (length +sc+offset-offset-bytes+) 1)
              (= (length +sc+offset-scn-bytes+) 2)
              (= (byte-position (car +sc+offset-scn-bytes+)) 0)))
-(defun make-sc+offset (sc-number offset)
-  (dpb (ash sc-number (- (byte-size (car +sc+offset-scn-bytes+))))
-       (cadr +sc+offset-scn-bytes+)
-       (logior (ash offset (byte-position (car +sc+offset-offset-bytes+)))
-               (logand sc-number (ldb (car +sc+offset-scn-bytes+) -1)))))
 
 (declaim (ftype (sfunction (sc+offset) sc-number)
                 sc+offset-scn)

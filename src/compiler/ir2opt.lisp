@@ -1,11 +1,11 @@
-;;;; This file implements some optimisations at the IR2 level.
+;;; This file implements some optimisations at the IR2 level.
 ;;;; Currently, the pass converts branches to conditional moves,
 ;;;; deletes subsequently dead blocks and then reoptimizes jumps.
 
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -82,7 +82,9 @@
                                         sb-vm::character-move
                                         sb-vm::move-from-character
                                         sb-vm::move-to-character
-                                        sb-vm::sap-move))
+                                        sb-vm::sap-move
+                                        #+64-bit
+                                        sb-vm::move-to-single-reg))
                (or (not second)
                    (eq (vop-name second) 'branch)))
       (values (tn-ref-tn (vop-args first))
@@ -141,13 +143,6 @@
                 (values (block-label a)
                         target target value nil move))))))))
 
-#-x86-64
-(progn
-  (declaim (inline sb-vm::computable-from-flags-p))
-  (defun sb-vm::computable-from-flags-p (res x y flags)
-    (declare (ignorable res x y flags))
-    nil))
-
 ;; To convert a branch to a conditional move:
 ;; 1. Convert both possible values to the chosen common representation
 ;; 2. Execute the conditional VOP
@@ -166,10 +161,11 @@
                (eq (vop-name last) 'branch))
       (delete-vop last)))
   (cond
-    ((and (constant-tn-p value-if)
-          (constant-tn-p value-else)
-          (sb-vm::computable-from-flags-p
-           res (tn-value value-if) (tn-value value-else) flags))
+    ((when-vop-existsp (:named sb-vm::compute-from-flags)
+       (and (constant-tn-p value-if)
+            (constant-tn-p value-else)
+            (sb-vm::computable-from-flags-p
+             res (tn-value value-if) (tn-value value-else) flags)))
      (emit-template node 2block (template-or-lose 'sb-vm::compute-from-flags)
                     (reference-tn-list (list value-if value-else) nil)
                     (reference-tn res t)
@@ -184,15 +180,22 @@
               (x-tn (tn-ref-tn args))
               (test (tn-ref-tn (tn-ref-across args))))
          (when (and (constant-tn-p test)
-                    (equal (tn-value value-if)
-                           (tn-value test))
-                    (eq (tn-primitive-type x-tn)
-                        (tn-primitive-type res)))
+                    (equal (tn-value value-if) (tn-value test))
+                    (eq (tn-primitive-type x-tn) (tn-primitive-type res))
+                    (eq (tn-sc x-tn) (tn-sc res)))
            (setf value-if x-tn))))
      (flet ((coerce-tn (tn move)
               (if (or (eq tn res)
                       (eq (vop-name move) 'move)
-                      (sc-is tn sb-vm::immediate)
+                      (sc-case tn
+                        (sb-vm::immediate
+                         (and #+arm64
+                              (not (sc-is res sb-vm::single-reg)))) ;; immediate 0.0
+                        #+arm64
+                        (sb-vm::fp-immediate
+                         t)
+                        (t nil))
+
                       (compatible-move-p res tn))
                   tn
                   (let ((intermediate-tn (make-representation-tn (tn-primitive-type res)
@@ -202,7 +205,8 @@
                         (cond #+arm64
                               ((member (vop-name move) '(sb-vm::move-to-word/fixnum
                                                          sb-vm::move-from-character
-                                                         sb-vm::move-to-character))
+                                                         sb-vm::move-to-character
+                                                         sb-vm::move-to-single-reg))
                                ;; Doesn't affect the flags, can be
                                ;; issued after the test, potentially
                                ;; reusing a register.
@@ -233,23 +237,24 @@
          (succ (block-succ (node-block node)))
          (a    (first succ))
          (b    (second succ)))
-    (destructuring-bind (jump-target not-p flags) (vop-codegen-info vop)
-      (multiple-value-bind (label target value-a value-b move-a move-b)
-          (cmovp jump-target a b)
-        (unless label
-          (return-from maybe-convert-one-cmov))
-        (multiple-value-bind (cmove-vop) (convert-conditional-move-p target)
-          (when cmove-vop
-            (when not-p
-              (rotatef value-a value-b)
-              (rotatef move-a move-b))
-            (convert-one-cmov cmove-vop
-                              value-a value-b
-                              move-a move-b
-                              target
-                              flags
-                              label vop node (vop-block vop))
-            t))))))
+    (when b
+      (destructuring-bind (jump-target not-p flags) (vop-codegen-info vop)
+        (multiple-value-bind (label target value-a value-b move-a move-b)
+            (cmovp jump-target a b)
+          (unless label
+            (return-from maybe-convert-one-cmov))
+          (multiple-value-bind (cmove-vop) (convert-conditional-move-p target)
+            (when cmove-vop
+              (when not-p
+                (rotatef value-a value-b)
+                (rotatef move-a move-b))
+              (convert-one-cmov cmove-vop
+                                value-a value-b
+                                move-a move-b
+                                target
+                                flags
+                                label vop node (vop-block vop))
+              t)))))))
 
 (defun delete-unused-ir2-blocks (component)
   (declare (type component component))
@@ -265,7 +270,6 @@
                  (return-from mark-2block))
                (setf (gethash 2block live-2blocks) t)
                (map nil #'mark-2block (cdr (gethash 2block *2block-info*)))))
-      (declare (dynamic-extent #'mark-2block))
       (mark-2block (block-info (component-head component))))
 
     (flet ((delete-2block (2block)
@@ -337,6 +341,12 @@
               (let ((transferred (eq (tn-sc x) (tn-sc y))))
                 (when transferred
                   (loop with ref = (tn-writes x)
+                        while ref
+                        do
+                        (let ((next (tn-ref-next ref)))
+                          (change-tn-ref-tn ref y)
+                          (setf ref next)))
+                  (loop with ref = (tn-reads x)
                         while ref
                         do
                         (let ((next (tn-ref-next ref)))
@@ -649,9 +659,9 @@
           (when (and
                  (not (member (sb-name (sc-sb (tn-sc x)))
                               #+(or x86 x86-64)
-                              '(sb-vm::stack)
+                              '(sb-vm::stack constant)
                               #-(or x86 x86-64)
-                              '(sb-vm::control-stack sb-vm::non-descriptor-stack)))
+                              '(sb-vm::control-stack sb-vm::non-descriptor-stack constant)))
                  (constant-p y))
             (let ((move (branch-destination branch-if)))
               (when (and move
@@ -732,11 +742,11 @@
          plusp)
     (when (and branch
                (or
-                (eq (vop-name next) #+x86-64 'sb-vm::fast-if-eq-fixnum/c
-                                    #+arm64 'sb-vm::fast-if-eq-integer/c)
+                (eq (vop-name next) #+x86-64 'sb-vm::if-eq-fixnum/c
+                                    #+arm64 'sb-vm::if-eq-integer/c)
                 (and (eq (vop-name next)
-                         #-arm64 'sb-vm::fast-if->-c/fixnum
-                         #+arm64 'sb-vm::fast-if->-integer/c)
+                         #-arm64 'sb-vm::if->-c/fixnum
+                         #+arm64 'sb-vm::if->-integer/c)
                      (eql (car (vop-codegen-info next)) 0)
                      (setf plusp t)))
                (eq (vop-name branch)
@@ -1030,6 +1040,7 @@
         (when (> (length vops) 1)
           (let ((layout (make-representation-tn *backend-t-primitive-type*
                                                 sb-vm:descriptor-reg-sc-number))
+                (test-layouts (mapcar (lambda (v) (third (vop-codegen-info v))) vops))
                 (block (vop-block vop)))
             (setf (tn-type value)
                   (tn-ref-type (vop-args vop)))
@@ -1043,14 +1054,32 @@
             (update-block-succ block
                                (cons stop
                                      (ir2block-successors block)))
-            (let ((test-vop (template-or-lose 'sb-vm::structure-typep*)))
+            (let ((test-vop (template-or-lose 'sb-vm::structure-typep*))
+                  (test-arg layout)
+                  ;; not to be confused with "load-layout-id" in some */insts.lisp files
+                  (depthoid (and (vop-existsp :named sb-vm::get-layout-id)
+                                 (notany 'sb-vm::struct-typep-bit-test-p test-layouts)
+                                 (layout-depthoid (car test-layouts)))))
+              (when (and depthoid
+                         (<= 2 depthoid sb-kernel::layout-id-vector-fixed-capacity)
+                         (every (lambda (l) (eql (layout-depthoid l) depthoid)) test-layouts))
+                (let ((id-tn (make-representation-tn
+                              (primitive-type-or-lose 'sb-vm::signed-byte-64)
+                              sb-vm:signed-reg-sc-number))
+                      (offset (+ (sb-vm::id-bits-offset) (ash (- depthoid 2) 2))))
+                  (emit-and-insert-vop (vop-node vop) block
+                                       (template-or-lose 'sb-vm::get-layout-id)
+                                       (reference-tn layout nil) (reference-tn id-tn t)
+                                       vop (list offset))
+                  (setq test-vop (template-or-lose 'sb-vm::test-layout-id)
+                        test-arg id-tn)))
               (loop for vop in vops
                     for info = (vop-codegen-info vop)
                     do
                     (emit-and-insert-vop (vop-node vop)
                                          (vop-block vop)
                                          test-vop
-                                         (reference-tn layout nil)
+                                         (reference-tn test-arg nil)
                                          nil
                                          vop
                                          info)
@@ -1076,6 +1105,23 @@
            ,@(gen 'vop-results results))
       ,@(bind-info body))))
 
+(defmacro vop-bind-tn-refs (args results vop &body body)
+  (flet ((gen (accessor operands)
+           (loop for op in operands
+                 and tn-ref = `(,accessor ,vop) then `(tn-ref-across ,op)
+                 until (eq op :info)
+                 collect `(,op ,tn-ref)))
+         (bind-info (body)
+           (let ((info (cdr (member :info args))))
+             (if info
+                 `((loop named #:vop-bind
+                         with ,info = (vop-codegen-info ,vop)
+                         return (progn ,@body)))
+                 body))))
+    `(let* (,@(gen 'vop-args args)
+            ,@(gen 'vop-results results))
+       ,@(bind-info body))))
+
 (defun tn-reader (tn &key single-writer
                           single-reader)
   (let ((reads (tn-reads tn))
@@ -1095,8 +1141,6 @@
          (not (tn-ref-next writes))
          (neq (tn-vertex tn) :alias))))
 
-;;; Broken by mask-signed-field using move-from-word/fixnum to sign-extend words
-#+()
 (defoptimizer (vop-optimize sb-vm::move-from-word/fixnum)
     (vop)
   (vop-bind (in) (out) vop
@@ -1182,7 +1226,14 @@
 (labels ((make-mov-vop (tn vop)
            ;; Ensure that the result won't go to a stack tn
            (let ((new-tn (make-restricted-tn (tn-primitive-type tn)
-                                             (sc-number (tn-sc tn)) (tn-type tn))))
+                                             (sc-case tn
+                                               ((sb-vm::any-reg sb-vm::signed-reg sb-vm::unsigned-reg)
+                                                (sc-number (tn-sc tn)))
+                                               (sb-vm::signed-stack
+                                                #.(sc-number (sc-or-lose 'sb-vm::signed-reg)))
+                                               (sb-vm::unsigned-stack
+                                                #.(sc-number (sc-or-lose 'sb-vm::unsigned-reg))))
+                                             (tn-type tn))))
              (emit-and-insert-vop (vop-node vop) (vop-block vop)
                                   (template-or-lose 'sb-vm::word-move)
                                   (reference-tn new-tn nil)
@@ -1294,6 +1345,34 @@
                                       vop
                                       (list symbols))
             (mapc #'delete-vop binds)))))))
+
+#+arm64
+(defoptimizers vop-optimize (sb-vm::dpb-c/fixnum sb-vm::dpb-c/signed-unsigned) (vop)
+  ;; bfm usually has fewer execution units and might have higher
+  ;; latency, and might require a move or untagging, prefer ORR when
+  ;; possible
+  (vop-bind-tn-refs (new integer :info size posn) (res) vop
+    (let* ((new-type (tn-ref-type new))
+           (integer-type (tn-ref-type integer))
+           (new-width (unsigned-type-width new-type))
+           (integer-width (unsigned-type-width integer-type)))
+      (when (and size posn
+                 new-width integer-width
+                 (<= new-width size)
+                 (<= integer-width posn))
+        (emit-and-insert-vop (vop-node vop)
+                             (vop-block vop)
+                             (template-or-lose
+                              (if (and (csubtypep integer-type (specifier-type 'fixnum))
+                                       (csubtypep (tn-ref-type res) (specifier-type 'fixnum)))
+                                  'sb-vm::dpb-c/orr/any-reg
+                                  'sb-vm::dpb-c/orr/signed-reg))
+                             (reference-tn-refs new nil)
+                             (reference-tn-refs res t)
+                             vop
+                             (list posn))
+        (delete-vop vop)))
+    nil))
 
 (defun very-temporary-p (tn)
   (let ((writes (tn-writes tn))
@@ -1481,15 +1560,15 @@
 ;;; Also track stack alignment by consecutive stack-allocating VOPs.
 (defun optimize-constant-loads (component)
   (let* ((register-sb (sb-or-lose 'sb-vm::registers))
-         (loaded-constants
-           (make-array (sb-size register-sb)
-                       :initial-element nil))
+         (loaded-constants (make-array (sb-size register-sb)))
+         (2block-gc-barriers 0)
          (aligned-stack))
+    (declare (type (unsigned-byte #.(sb-size (sb-or-lose 'sb-vm::registers))) 2block-gc-barriers))
     (do-ir2-blocks (block component)
       (fill loaded-constants nil)
+      (setf 2block-gc-barriers 0)
       (setf aligned-stack nil)
-      (do ((2block-gc-barriers)
-           (vop (ir2-block-start-vop block) (vop-next vop)))
+      (do ((vop (ir2-block-start-vop block) (vop-next vop)))
           ((null vop))
         (let ((info (vop-info vop)))
           (labels ((register-p (tn)
@@ -1503,15 +1582,21 @@
                               (eql (tn-offset a) (tn-offset b)))))
                    (remove-constant (tn)
                      (when (register-p tn)
-                       (setf (svref loaded-constants (tn-offset tn)) nil)))
+                       (setf (svref loaded-constants (tn-offset tn)) nil)
+                       (ecase (sc-element-size (tn-sc tn))
+                         (1)
+                         (2
+                          (setf (svref loaded-constants (1+ (tn-offset tn))) nil)))))
                    (remove-gc-barrier (tn)
                      (when (register-p tn)
-                       (setf 2block-gc-barriers
-                             (delete (tn-offset tn) 2block-gc-barriers))))
+                       (ecase (sc-element-size (tn-sc tn))
+                         (1
+                          (setf (ldb (byte 1 (tn-offset tn)) 2block-gc-barriers) 0))
+                         (2
+                          (setf (ldb (byte 2 (tn-offset tn)) 2block-gc-barriers) 0)))))
                    (remove-written-tns ()
-                     (cond ((memq (vop-info-save-p info)
-                                  '(t :force-to-stack))
-                            (setf 2block-gc-barriers nil)
+                     (cond ((memq (vop-info-save-p info) '(t :force-to-stack))
+                            (setf 2block-gc-barriers 0)
                             (fill loaded-constants nil))
                            (t
                             (do ((ref (vop-results vop) (tn-ref-across ref)))
@@ -1545,16 +1630,16 @@
                            (register (register-p tn)))
                       (if (and
                            (not (and register
-                                     (memq (tn-offset tn) 2block-gc-barriers)))
+                                     (logbitp (tn-offset tn) 2block-gc-barriers)))
                            (sb-vm::require-gengc-barrier-p tn
                                                            (sb-vm::vop-nth-arg value vop)
                                                            (and allocator
                                                                 (nth allocator (vop-codegen-info vop)))))
                           (when register
-                            (push (tn-offset tn) 2block-gc-barriers))
+                            (setf (ldb (byte 1 (tn-offset tn)) 2block-gc-barriers) 1))
                           (nsubst nil barrier (vop-codegen-info vop)))))
                   ;; FIXME: can't straddle an allocation sequences
-                  (setf 2block-gc-barriers nil)))
+                  (setf 2block-gc-barriers 0)))
             (case (vop-name vop)
               ((move sb-vm::move-arg)
                (let* ((args (vop-args vop))

@@ -5,7 +5,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -158,20 +158,21 @@
   (define fround cl:round)
   (define ftruncate cl:truncate))
 
-(defun xfloat-expt (base power)
-  (when (sb-kernel::integer-float-p power)
-    (setf power (truncate power)))
-  (cond ((not (integerp power))
-         (error "Unimplemented: EXPT with non-integer power ~a" power))
-        (t
-         (with-memoized-math-op (expt (list base power))
-           (if (zerop power)
-               (if (integerp base)
-                   1
-                   (coerce 1 (type-of base)))
-               (flonum-from-rational
-                (cl:expt (rational base) power)
-                (pick-result-format base power)))))))
+(defun xfloat-expt (base power*)
+  (let ((power (if (sb-kernel::integer-float-p power*)
+                   (truncate power*)
+                   power*)))
+   (cond ((not (integerp power))
+          (error "Unimplemented: EXPT with non-integer power ~a" power))
+         (t
+          (with-memoized-math-op (expt (list base power*))
+            (if (zerop power)
+                (if (integerp base)
+                    1
+                    (coerce 1 (type-of base)))
+                (flonum-from-rational
+                 (cl:expt (rational base) power)
+                 (pick-result-format base power*))))))))
 
 ;;; Four possible return values.  NIL if the numbers (rationals or
 ;;; flonums) are incomparable (either is a NaN).  Otherwise: -1, 0, 1
@@ -388,12 +389,18 @@
   (def cis (number))
   (def conjugate (number))
   (def cos (number))
-  (def exp (number))
   (def phase (number))
   (def sin (number))
   (def sinh (number))
   (def tan (number))
   (def tanh (number)))
+
+#-c-headers-only
+(defun exp (number)
+  (case number
+    (-0d0 1d0)
+    (t
+     (error "Unimplemented."))))
 
 #-c-headers-only
 (defun asin (number)

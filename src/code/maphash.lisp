@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -96,7 +96,7 @@ Consequences are undefined if HASH-TABLE is mutated during the call to
 MAPHASH, except for changing or removing elements corresponding to the
 current key. The applies to all threads, not just the current one --
 even for synchronized hash-tables. If the table may be mutated by
-another thread during iteration, use eg. SB-EXT:WITH-LOCKED-HASH-TABLE
+another thread during iteration, use e.g. SB-EXT:WITH-LOCKED-HASH-TABLE
 to protect the MAPHASH call."
   (declare (dynamic-extent function-designator))
   (maphash function-designator hash-table)) ; via compiler-macro
@@ -114,7 +114,7 @@ Consequences are undefined if HASH-TABLE is mutated during execution of BODY,
 except for changing or removing elements corresponding to the current key. The
 applies to all threads, not just the current one -- even for synchronized
 hash-tables. If the table may be mutated by another thread during iteration,
-use eg. SB-EXT:WITH-LOCKED-HASH-TABLE to protect the WITH-HASH-TABLE-ITERATOR
+use e.g. SB-EXT:WITH-LOCKED-HASH-TABLE to protect the WITH-HASH-TABLE-ITERATOR
 for."
   ;; If within the BODY code the stepping function is used exactly once, then
   ;; it gets let-converted and so it should make no difference whether it returns

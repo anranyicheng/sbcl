@@ -23,28 +23,11 @@
 (defconstant pollerr 8) ; #x8
 (define-alien-type nfds-t (unsigned 32))
 ;;; types, types, types
-(define-alien-type clock-t (unsigned 64))
-(define-alien-type dev-t (signed 32))
-(define-alien-type gid-t (unsigned 32))
-(define-alien-type ino-t (unsigned 64))
 (define-alien-type mode-t (unsigned 16))
-(define-alien-type nlink-t (unsigned 16))
 (define-alien-type off-t (signed 64))
 (define-alien-type size-t (unsigned 64))
 (define-alien-type ssize-t (signed 64))
 (define-alien-type time-t (signed 64))
-(define-alien-type suseconds-t (signed 32))
-(define-alien-type uid-t (unsigned 32))
-;; Types in src/runtime/wrap.h. See that file for explantion.
-;; Don't use these types for anything other than the stat wrapper.
-(define-alien-type wst-ino-t (unsigned 64))
-(define-alien-type wst-dev-t (signed 32))
-(define-alien-type wst-off-t (signed 64))
-(define-alien-type wst-blksize-t (signed 32))
-(define-alien-type wst-blkcnt-t (signed 64))
-(define-alien-type wst-nlink-t (unsigned 16))
-(define-alien-type wst-uid-t (unsigned 32))
-(define-alien-type wst-gid-t (unsigned 32))
 
 ;;; fcntl.h (or unistd.h on OpenBSD and NetBSD)
 (defconstant r_ok 4) ; #x4
@@ -56,7 +39,6 @@
 (defconstant o_rdonly 0) ; #x0
 (defconstant o_wronly 1) ; #x1
 (defconstant o_rdwr 2) ; #x2
-(defconstant o_accmode 3) ; #x3
 (defconstant o_creat 512) ; #x200
 (defconstant o_excl 2048) ; #x800
 (defconstant o_noctty 131072) ; #x20000
@@ -89,9 +71,6 @@
 (defconstant wcontinued 16) ; #x10
 (defconstant wnohang 1) ; #x1
 (defconstant wuntraced 2) ; #x2
-
-;;; various ioctl(2) flags
-(defconstant tiocgpgrp 1074033783) ; #x40047477
 
 ;;; signals
 (defconstant sizeof-sigset_t 4) ; #x4
@@ -163,14 +142,4 @@
 (defconstant kern-ostype 1) ; #x1
 (defconstant kern-osrelease 2) ; #x2
 (defconstant hw-model 2) ; #x2
-(defconstant hw-pagesize 7) ; #x7
 (defconstant path-max 1024) ; #x400
-
-(in-package "SB-KERNEL")
-
-;;; GENCGC related
-(define-alien-type page-index-t (signed 64))
-(define-alien-type generation-index-t (signed 8))
-
-;;; Our runtime types
-(define-alien-type os-vm-size-t (unsigned 64))

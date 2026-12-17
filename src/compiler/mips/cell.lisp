@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -45,7 +45,6 @@
 (define-vop (checked-cell-ref)
   (:args (object :scs (descriptor-reg) :target obj-temp))
   (:results (value :scs (descriptor-reg any-reg)))
-  (:policy :fast-safe)
   (:vop-var vop)
   (:save-p :compute-only)
   (:temporary (:scs (non-descriptor-reg)) temp)
@@ -68,7 +67,6 @@
   (:args (object :scs (descriptor-reg)))
   (:conditional)
   (:info target not-p)
-  (:policy :fast-safe)
   (:temporary (:scs (non-descriptor-reg)) temp)
   (:translate boundp)
   (:generator 9
@@ -93,7 +91,6 @@
   (:translate symbol-global-value))
 
 (define-vop (symbol-hash)
-  (:policy :fast-safe)
   (:translate symbol-hash)
   (:args (symbol :scs (descriptor-reg)))
   (:results (res :scs (unsigned-reg)))
@@ -116,7 +113,6 @@
 
 (define-vop (safe-fdefn-fun)
   (:translate safe-fdefn-fun)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg) :target obj-temp))
   (:results (value :scs (descriptor-reg any-reg)))
   (:vop-var vop)
@@ -130,7 +126,6 @@
     (inst nop)))
 
 (define-vop (set-fdefn-fun)
-  (:policy :fast-safe)
   (:args (function :scs (descriptor-reg))
          (fdefn :scs (descriptor-reg)))
   (:temporary (:scs (non-descriptor-reg)) lip type)
@@ -158,7 +153,6 @@
       (storew function fdefn fdefn-fun-slot other-pointer-lowtag)))
 
 (define-vop (fdefn-makunbound)
-  (:policy :fast-safe)
   (:translate fdefn-makunbound)
   (:args (fdefn :scs (descriptor-reg)))
   (:temporary (:scs (non-descriptor-reg)) temp)
@@ -203,34 +197,34 @@
     (inst addu bsp-tn bsp-tn (* -2 n-word-bytes))))
 
 
+(defun unbind-to-here (where symbol value temp)
+  (assemble ()
+    (inst beq where bsp-tn done)
+    (inst nop)
+
+    LOOP
+    (loadw symbol bsp-tn (- binding-symbol-slot binding-size))
+    (inst beq symbol skip)
+    (loadw value bsp-tn (- binding-value-slot binding-size))
+    (without-scheduling ()
+      (emit-gengc-barrier symbol nil temp)
+      (storew value symbol symbol-value-slot other-pointer-lowtag))
+    (storew zero-tn bsp-tn (- binding-symbol-slot binding-size))
+
+    SKIP
+    (storew zero-tn bsp-tn (- binding-value-slot binding-size))
+    (inst addu bsp-tn bsp-tn (* -2 n-word-bytes))
+    (inst bne where bsp-tn loop)
+    (inst nop)
+
+    DONE))
+
 (define-vop (unbind-to-here)
-  (:args (arg :scs (descriptor-reg any-reg) :target where))
-  (:temporary (:scs (any-reg) :from (:argument 0)) where)
+  (:args (where :scs (descriptor-reg any-reg)))
   (:temporary (:scs (descriptor-reg)) symbol value)
   (:temporary (:scs (non-descriptor-reg)) temp)
   (:generator 0
-      (move where arg)
-      (inst beq where bsp-tn done)
-      (inst nop)
-
-      LOOP
-      (loadw symbol bsp-tn (- binding-symbol-slot binding-size))
-      (inst beq symbol skip)
-      (loadw value bsp-tn (- binding-value-slot binding-size))
-      (without-scheduling ()
-        (emit-gengc-barrier symbol nil temp)
-        (storew value symbol symbol-value-slot other-pointer-lowtag))
-      (storew zero-tn bsp-tn (- binding-symbol-slot binding-size))
-
-      SKIP
-      (storew zero-tn bsp-tn (- binding-value-slot binding-size))
-      (inst addu bsp-tn bsp-tn (* -2 n-word-bytes))
-      (inst bne where bsp-tn loop)
-      (inst nop)
-
-      DONE))
-
-
+    (unbind-to-here where symbol value temp)))
 
 ;;;; Closure indexing.
 
@@ -280,7 +274,6 @@
 ;;;; Instance hackery:
 
 (define-vop ()
-  (:policy :fast-safe)
   (:translate %instance-length)
   (:args (struct :scs (descriptor-reg)))
   (:results (res :scs (unsigned-reg)))
@@ -304,7 +297,6 @@
 
 (define-vop (code-header-set)
   (:translate code-header-set)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg))
          (value :scs (any-reg descriptor-reg)))
@@ -343,7 +335,6 @@
              `(progn
                 (define-vop ()
                   (:translate ,(symbolicate "%RAW-INSTANCE-REF/" suffix))
-                  (:policy :fast-safe)
                   (:args (object :scs (descriptor-reg))
                          (index :scs (any-reg)))
                   (:arg-types * positive-fixnum)
@@ -356,7 +347,6 @@
 
                 (define-vop ()
                   (:translate ,(symbolicate "%RAW-INSTANCE-SET/" suffix))
-                  (:policy :fast-safe)
                   (:args (object :scs (descriptor-reg))
                          (index :scs (any-reg))
                          (value :scs (,sc)))
@@ -370,7 +360,6 @@
 
 (define-vop ()
   (:translate %raw-instance-ref/single)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg)))
   (:arg-types * positive-fixnum)
@@ -384,7 +373,6 @@
 
 (define-vop ()
   (:translate %raw-instance-set/single)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg))
          (value :scs (single-reg)))
@@ -397,7 +385,6 @@
 
 (define-vop ()
   (:translate %raw-instance-ref/double)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg)))
   (:arg-types * positive-fixnum)
@@ -419,7 +406,6 @@
 
 (define-vop ()
   (:translate %raw-instance-set/double)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg))
          (value :scs (double-reg)))
@@ -440,7 +426,6 @@
 
 (define-vop ()
   (:translate %raw-instance-ref/complex-single)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg)))
   (:arg-types * positive-fixnum)
@@ -462,7 +447,6 @@
 
 (define-vop ()
   (:translate %raw-instance-set/complex-single)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg))
          (value :scs (complex-single-reg)))
@@ -480,7 +464,6 @@
 
 (define-vop (raw-instance-ref/complex-double)
   (:translate %raw-instance-ref/complex-double)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg)))
   (:arg-types * positive-fixnum)
@@ -536,7 +519,6 @@
 
 (define-vop ()
   (:translate %raw-instance-set/complex-double)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg))
          (value :scs (complex-double-reg)))

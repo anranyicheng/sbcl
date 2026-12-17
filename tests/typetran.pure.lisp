@@ -62,3 +62,71 @@
     ;; were delayed until the EQ as the vop would do, it would incorrectly get T as the answer.
     (assert (not (way4 x y)))
     (assert (eq (sb-kernel:layout-of x) (sb-kernel:layout-of y)))))
+
+(with-test (:name :or-complex-members)
+  (checked-compile-and-assert
+      ()
+      `(lambda (x)
+         (typep x '(and number (not (eql #C(1 2d0))))))
+    ((1) t)
+    ((#C(1 2d0)) nil)
+    ((#C(1 3d0)) t))
+  (checked-compile-and-assert
+      ()
+      `(lambda (x)
+         (typep x '(or real (complex single-float) (complex rational) (eql #C(1 2d0)))))
+    ((1) t)
+    ((#C(1 2)) t)
+    ((#C(1 3d0)) nil)
+    ((#C(1 2d0)) t)))
+
+(with-test (:name :source-transform-union-typep)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (x)
+        (typep x '(or (and real (not fixnum)) (satisfies oddp))))
+    ((3) t)
+    ((2) nil)))
+
+(defstruct sealed-struct a)
+(declaim (freeze-type sealed-struct))
+
+(with-test (:name :source-transform-intersection-typep)
+  (let ((a (make-sealed-struct :a 1))
+         (b (make-sealed-struct :a 2)))
+    (checked-compile-and-assert
+        (:optimize :default)
+        `(lambda (x)
+           (typep x '(and sealed-struct (not (eql ,a)))))
+      ((a) nil)
+      ((b) t)
+      ((3) nil))))
+
+(with-test (:name :grouped-array-types)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (x)
+         (typep x '(and (or (array t) (array fixnum)) (not simple-array))))
+    (((make-array 1)) nil)
+    (((make-array 1 :element-type 'fixnum)) nil)
+    (((make-array 1 :adjustable t)) t)
+    (((make-array 1 :element-type 'fixnum :adjustable t)) t)))
+
+(with-test (:name :test-array-dimensions)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (x)
+         (declare ((or fixnum (simple-array t (* *))) x))
+         (typep x '(simple-array t (1 2))))
+    ((0) nil)
+    ((#2A((0 0))) t)
+    ((#2A((0))) nil)))
+
+(with-test (:name :%other-pointer-subtype-p)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (x)
+         (declare ((array * (* *)) x))
+         (typep x 'simple-array))
+    (((make-array '(1 1))) t)
+    (((make-array '(1 1) :adjustable t)) nil)))

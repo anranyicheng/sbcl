@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -77,15 +77,16 @@
       (setf (info :function :kind ',name) :special-form)
       ',name)))
 
-;;; (This is similar to DEF-IR1-TRANSLATOR, except that we pass if the
+;;; (This is similar to DEF-IR1-TRANSLATOR, except that we give up if the
 ;;; syntax is invalid.)
 ;;;
 ;;; Define a macro-like source-to-source transformation for the
-;;; function NAME. A source transform may "pass" by returning a
-;;; non-nil second value. If the transform passes, then the form is
-;;; converted as a normal function call. If the supplied arguments are
-;;; not compatible with the specified LAMBDA-LIST, then the transform
-;;; automatically passes.
+;;; function NAME. A source transform may "give up" by returning a
+;;; non-nil second value, or by returning the original form unchanged
+;;; (via &WHOLE, as in a compiler-macro). If the transform gives up, then
+;;; the form is converted as a normal function call. If the supplied
+;;; arguments are not compatible with the specified LAMBDA-LIST, then the
+;;; transform automatically gives up.
 ;;;
 ;;; Source transforms may only be defined for functions. Source
 ;;; transformation is not attempted if the function is declared
@@ -97,7 +98,7 @@
 ;;;
 ;;; If the desirability of the transformation depends on the current
 ;;; OPTIMIZE parameters, then the POLICY macro should be used to
-;;; determine when to pass.
+;;; determine when to give up.
 ;;;
 ;;; Note that while a compiler-macro must deal with being invoked when its
 ;;; whole form matches (FUNCALL <f> ...) so that it must skip over <f> to find
@@ -147,11 +148,11 @@
                  ;; The body can return 1 or 2 values, but consistently
                  ;; returning 2 values from the XEP is stylistically
                  ;; preferable, and produces shorter assembly code too.
-                 (multiple-value-bind (call pass)
+                 (multiple-value-bind (call give-up)
                      (binding* ,(expand-ds-bind new-ll args nil 'truly-the)
                        ,@inner-decls
                        (block ,(fun-name-block-name fun-name) ,@forms))
-                   (values call pass)))))))
+                   (values call give-up)))))))
 (defun %define-source-transform (fun-name lambda)
   (when (info :function :source-transform fun-name)
     (warn "Redefining source-transform for ~S" fun-name))
@@ -300,6 +301,13 @@
 ;;;             if the function returns T.
 ;;;   :BEFORE-VOP
 ;;;           - an ordinary transform placed before VOP transforms.
+(locally
+;; suppress the "optional & key" warning in our lambda lists
+#+(and sb-xc-host host-quirks-sbcl) (declare (host-sb-ext:muffle-conditions style-warning))
+;; This ought to be (MUFFLE-CONDITIONS SB-KERNEL:&OPTIONAL-AND-&KEY-IN-LAMBDA-LIST)
+;; for more finesse, however, the host lisp sees this condition class name, and honestly
+;; I can't explain that. We have to just say STYLE-WARNING. So it goes.
+#-sb-xc-host (declare (muffle-conditions style-warning))
 (defmacro deftransform (name (lambda-list &optional (arg-types '*)
                                                     (result-type '*)
                               &key result policy node defun-only
@@ -338,12 +346,7 @@
                                         :failure)))
                          `(multiple-value-bind (,n-lambda ,n-decls)
                               (progn ,@body)
-                            (if (and (consp ,n-lambda) (eq (car ,n-lambda) 'lambda))
-                                ,n-lambda
-                                `(lambda ,',lambda-list
-                                   (declare (ignorable ,@',vars))
-                                   ,@,n-decls
-                                   ,,n-lambda))))))))
+                            (values ,n-lambda ,n-decls ',lambda-list ',vars)))))))
           (cond
             ((not defun-only)
              `(let ((fun (named-lambda (deftransform ,name) ,@stuff)))
@@ -384,6 +387,7 @@
                      `(%deftransform ',name ,(if policy '#'policy-test) ',type
                                      #',transform-name ,important))
                    names)))))
+) ; end LOCALLY
 
 
 (defun make-optimizer-name (name)
@@ -483,16 +487,24 @@
                                      &optional (node (gensym))
                                      &rest vars)
                          &body body)
-  (let* ((name (list (car names) kind))
+  (let* ((name (if (eq kind 'vop-optimize)
+                   (list kind (car names))
+                   (list (car names) kind)))
          (optimizer-name (make-optimizer-name name)))
     `(progn
        (defoptimizer ,name
            (,lambda-list ,node ,@vars)
          ,@body)
-       ,@(loop for name in (cdr names)
-               collect `(setf (,(package-symbolicate #.(find-package "SB-C") "FUN-INFO-" kind)
-                               (fun-info-or-lose ',name))
-                              #',optimizer-name)))))
+       ,@(if (eq kind 'vop-optimize)
+             (loop for name in (cdr names)
+                   collect
+                   `(set-vop-optimizer (template-or-lose ',name)
+                                       #',optimizer-name))
+             (loop for name in (cdr names)
+                   collect
+                   `(setf (,(package-symbolicate #.(find-package "SB-C") "FUN-INFO-" kind)
+                           (fun-info-or-lose ',name))
+                          #',optimizer-name))))))
 
 ;;;; IR groveling macros
 
@@ -581,7 +593,10 @@
                               (cond
                                 ((not next)
                                  (return))
-                                ((eq (ctran-block next) ,n-block)
+                                ((and (eq (ctran-block next) ,n-block)
+                                      ;; unlink-node only resets node-prev, not node-next
+                                      ;; don't follow node-next if it's been just deleted.
+                                      (node-prev ,node-var))
                                  (ctran-next next))
                                 (t
                                  (let ((start (block-start ,n-block)))
@@ -593,10 +608,10 @@
                                     (ctran-next it))
                                    (t (return)))))
            ,@(when lvar-var
-                   `((,lvar-var (when (valued-node-p ,node-var)
-                                  (node-lvar ,node-var))
-                                (when (valued-node-p ,node-var)
-                                  (node-lvar ,node-var))))))
+               `((,lvar-var (when (valued-node-p ,node-var)
+                              (node-lvar ,node-var))
+                            (when (valued-node-p ,node-var)
+                              (node-lvar ,node-var))))))
           (nil)
        ,@body
        ,@(when restart-p
@@ -953,6 +968,7 @@
   (do ((current list (funcall next current))
        (i 0 (1+ i)))
       ((null current) nil)
+    (declare (fixnum i))
     (when (funcall test (funcall key current) element)
       (return i))))
 
@@ -1002,18 +1018,18 @@
 ;;; We use WITH-SANE-IO-SYNTAX to provide safe defaults, and provide
 ;;; *COMPILER-PRINT-VARIABLE-ALIST* for user customization.
 (defvar *compiler-print-variable-alist* nil
-  "an association list describing new bindings for special variables
-to be used by the compiler for error-reporting, etc. Eg.
-
- ((*PRINT-LENGTH* . 10) (*PRINT-LEVEL* . 6) (*PRINT-PRETTY* . NIL))
+  "An association list describing new bindings for special variables
+to be used by the compiler for error-reporting, etc.
+E.g. ((*PRINT-LENGTH* . 10) (*PRINT-LEVEL* . 6) (*PRINT-PRETTY* .
+NIL)).
 
 The variables in the CAR positions are bound to the values in the CDR
 during the execution of some debug commands. When evaluating arbitrary
 expressions in the debugger, the normal values of the printer control
 variables are in effect.
 
-Initially empty, *COMPILER-PRINT-VARIABLE-ALIST* is Typically used to
-specify bindings for printer control variables.")
+Initially empty, `*COMPILER-PRINT-VARIABLE-ALIST*` is typically used
+to specify bindings for printer control variables.")
 
 (defmacro with-compiler-io-syntax (&body forms)
   `(with-sane-io-syntax

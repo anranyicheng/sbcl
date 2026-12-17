@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -217,10 +217,17 @@
                            (functional-type entry-fun))
                           ((and (intersection-type-p lvar-type)
                                 (find-if #'fun-type-p (intersection-type-types lvar-type))))
-                          ((and (not (fun-type-p lvar-type))
-                                (lambda-p entry-fun)
-                                (functional-kind-eq entry-fun nil)
-                                (lambda-tail-set entry-fun))
+                          ((and (or (not (fun-type-p lvar-type))
+                                    (and asserted-type
+                                         (not (constant-p leaf))))
+                                (or (lambda-p entry-fun)
+                                    (and (optional-dispatch-p entry-fun)
+                                         (setf entry-fun (optional-dispatch-main-entry entry-fun))))
+                                (functional-kind-eq entry-fun nil optional)
+                                (and (lambda-tail-set entry-fun)
+                                     ;; delete-return sets tail-set-type to nil
+                                     (find-if #'lambda-return
+                                              (tail-set-funs (lambda-tail-set entry-fun)))))
                            (make-fun-type :wild-args t
                                           :returns
                                           (tail-set-type (lambda-tail-set entry-fun))))
@@ -376,17 +383,7 @@
   (labels ((arg-type (arg)
              (if (lvar-p arg)
                  (lvar-type arg)
-                 (leaf-type arg)))
-           (sequence-element-type (type)
-             (cond ((array-type-p type)
-                    (let ((elt-type (array-type-element-type type)))
-                      (if (eq elt-type *wild-type*)
-                          *universal-type*
-                          elt-type)))
-                   ((csubtypep type (specifier-type 'string))
-                    (specifier-type 'character))
-                   (t
-                    *universal-type*))))
+                 (leaf-type arg))))
     (let ((deps (lvar-function-designator-annotation-deps annotation))
           (arg-specs (lvar-function-designator-annotation-arg-specs annotation))
           (result-specs (lvar-function-designator-annotation-result-specs annotation)))
@@ -414,11 +411,20 @@
                                                          (single-value-type (fun-type-returns type)))
                                                         (t
                                                          *universal-type*)))))
-                          (type (cond (key-return-type)
-                                      ((getf options :sequence)
-                                       (sequence-element-type (arg-type arg)))
-                                      ((getf options :sequence-type)
-                                       (or (let* ((value (cond ((constant-p arg)
+                          (type (or (cond (key-return-type)
+                                          ((getf options :sequence)
+                                           (let ((key (case (lvar-function-designator-annotation-caller annotation)
+                                                        (rassoc 'cdr)
+                                                        (assoc 'car))))
+                                             (cond ((constant-p arg)
+                                                    (or (constant-array-element-type arg key nil)
+                                                        (unwild (type-array-element-type (leaf-type arg)))))
+                                                   ((lvar-p arg)
+                                                    (sequence-element-type arg key))
+                                                   (t
+                                                    (unwild (type-array-element-type (arg-type arg)))))))
+                                          ((getf options :sequence-type)
+                                           (let* ((value (cond ((constant-p arg)
                                                                 (constant-value arg))
                                                                ((and (lvar-p arg)
                                                                      (constant-lvar-p arg))
@@ -426,10 +432,10 @@
                                                   (type (and value
                                                              (careful-specifier-type value))))
                                              (and type
-                                                  (sequence-element-type type)))
-                                           *universal-type*))
-                                      (t
-                                       (arg-type arg)))))
+                                                  (unwild (type-array-element-type type)))))
+                                          (t
+                                           (arg-type arg)))
+                                    *universal-type*)))
                      (cond (value-nth
                             (if (consp value-nth)
                                 (let* ((option (nth (second value-nth) deps))

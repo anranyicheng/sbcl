@@ -6,7 +6,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -156,6 +156,9 @@
                ((not (zerop res)) (return-from handle-listen (plusp avail)))
                ((= code error-broken-pipe) (return-from handle-listen t)))))
          (let ((res (socket-input-available handle time utime)))
+           (when (and (= res 3)
+                      *thruption-pending*)
+             (sb-unix::receive-pending-interrupt))
            (unless (zerop res)
              (return-from handle-listen (= res 1))))
          t)))
@@ -464,8 +467,8 @@ UNIX epoch: January 1st 1970."
             (ctime filetime-member)
             (atime filetime-member)
             (mtime filetime-member)
-            (size-low dword)
             (size-high dword)
+            (size-low dword)
             (reserved0 dword)
             (reserved1 dword)
             (long-name (array tchar #.max_path))
@@ -477,8 +480,8 @@ UNIX epoch: January 1st 1970."
             (ctime filetime-member)
             (atime filetime-member)
             (mtime filetime-member)
-            (size-low dword)
-            (size-high dword)))
+            (size-high dword)
+            (size-low dword)))
 
 (define-alien-routine ("FindClose" find-close) lispbool
   (handle handle))
@@ -668,7 +671,7 @@ absense."
   (desired-access dword)
   (offset-high dword)
   (offset-low dword)
-  (size dword))
+  (size size-t))
 
 (define-alien-routine ("UnmapViewOfFile" unmap-view-of-file) bool
   (address (* t)))
@@ -852,9 +855,10 @@ absense."
 ;;; but it also have some problems...
 
 (defun unixlike-close (fd)
-  (if (or (zerop (close-socket fd))
-          (close-handle fd))
-      t (values nil ebadf)))
+  (if (or (= (close-socket fd) 0)
+          (/= (close-handle fd) 0))
+      (values t 0)
+      (values nil ebadf)))
 
 (defconstant +std-input-handle+ -10)
 (defconstant +std-output-handle+ -11)

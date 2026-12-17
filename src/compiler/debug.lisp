@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -26,6 +26,11 @@
 ;;; shouldn't it be *SEEN-LAMBDAS*?
 (defvar *seen-blocks*)
 (defvar *seen-funs*)
+
+(defvar *debug-print-types* nil)
+(defvar *debug-print-vop-temps* nil)
+#+sb-devel
+(defvar *debug-print-lvar-annotations* nil)
 
 ;;; Barf if NODE is in a block which wasn't reached during the graph
 ;;; walk.
@@ -69,7 +74,6 @@
                  (unless (or (eq block tail)
                              (eq (block-component block) c))
                    (barf "~S is not in ~S." block c)))
-               #+(or)
                (let ((component-outer-loop (component-outer-loop c)))
                  (when (or (loop-blocks component-outer-loop)
                            (loop-inferiors component-outer-loop))
@@ -399,6 +403,15 @@
       (exit
        (unless (proper-list-of-length-p succ 0 1)
          (barf "EXIT node with strange number of successors: ~S" last)))
+      (jump-table
+       (let ((targets (jump-table-targets last)))
+         (unless (and (every (lambda (target) (memq (cdr target) succ)) targets)
+                      (every (lambda (b) (find b targets :key #'cdr)) succ))
+           (barf "The targets of ~S don't match SUCC for ~S." last block))))
+      (vop-jumper
+       (let ((default (vop-jumper-default last)))
+         (when (and default (not (memq default succ)))
+           (barf "The default of ~S isn't in SUCC for ~S." last block))))
       (t
        (unless (or (= (length succ) 1) (node-tail-p last)
                    (and (block-delete-p block) (null succ)))
@@ -428,7 +441,8 @@
      (let ((leaf (ref-leaf node)))
        (when (functional-p leaf)
          (if (functional-kind-eq leaf toplevel-xep)
-             (unless (component-toplevelish-p (block-component (node-block node)))
+             (unless (eq (component-kind (block-component (node-block node)))
+                         :toplevel)
                (barf ":TOPLEVEL-XEP ref in non-top-level component: ~S"
                      node))
              (check-fun-reached leaf node)))))
@@ -483,6 +497,9 @@
      (check-dest (jump-table-index node) node)
      (unless (eq (block-last (node-block node)) node)
        (barf "JUMP-TABLE not at block end: ~S" node)))
+    (vop-jumper
+     (unless (eq (block-last (node-block node)) node)
+       (barf "VOP-JUMPER not at block end: ~S" node)))
     (cset
      (check-dest (set-value node) node))
     (cast
@@ -839,7 +856,15 @@
                                          (sc-number
                                           (tn-sc
                                            (or load-tn tn))))
-                                  '(or (eql t) function)))
+                                  '(or (eql t) function))
+                           ;; CHOOSE-ZERO-TN reads 0 from the zero
+                           ;; register where ZERO-SC is allowed.
+                           #+arm64
+                           (and (not load-tn)
+                                (eql (sc-number (tn-sc tn)) sb-vm:any-reg-sc-number)
+                                (eql (tn-offset tn) sb-vm::zr-offset)
+                                (typep (svref (car scs) sb-vm:zero-sc-number)
+                                       '(or (eql t) function))))
                  (barf "operand restriction not satisfied: ~S" op))))))
     (do-ir2-blocks (block component)
       (do ((vop (ir2-block-last-vop block) (vop-prev vop)))
@@ -979,6 +1004,10 @@
                :unknown))
       (format t "uv~D " (cont-num cont))
       (format t "v~D " (cont-num cont)))
+  #+sb-devel
+  (when (and *debug-print-lvar-annotations*
+             (lvar-annotations cont))
+    (format t "~a " (lvar-annotations cont)))
   (values))
 
 (defun print-lvar-stack (stack &optional (stream *standard-output*))
@@ -987,9 +1016,6 @@
                    (eq (ir2-lvar-kind (lvar-info lvar)) :stack)
                    (cont-num lvar)
                    rest)))
-
-(defvar *debug-print-types* nil)
-(defvar *debug-print-vop-temps* nil)
 
 ;;; Print out the nodes in BLOCK in a format oriented toward
 ;;; representing what the code does.
@@ -1020,7 +1046,18 @@
                 (when (and (valued-node-p node) (node-lvar node))
                   (cont-num (node-lvar node))))
         (etypecase node
-          (ref (print-leaf (ref-leaf node)))
+          (ref
+           (print-leaf (ref-leaf node))
+           #+nil
+           (let ((leaf (ref-leaf node)))
+             (when (and (lambda-var-p leaf)
+                        (lambda-var-compute-same-refs leaf))
+               (let ((same (loop for other-ref in (leaf-refs leaf)
+                                 unless (or (eq other-ref node)
+                                            (not (refs-unchanged-p node other-ref)))
+                                 collect (cont-num (node-lvar other-ref)))))
+                 (when same
+                   (format t " same: ~{~a~^ ~}" same))))))
           (basic-combination
            (let ((kind (basic-combination-kind node)))
              (format t "~(~A~A ~A~) "
@@ -1051,6 +1088,8 @@
            (loop for (index . target) in (jump-table-targets node)
                  do (format t "~a>" index)
                     (print-ctran (block-start target))))
+          (vop-jumper
+           (write-string "vop-jumper "))
           (bind
            (write-string "bind ")
            (print-leaf (bind-lambda node))
@@ -1186,6 +1225,15 @@
   (pprint-logical-block (*standard-output* nil)
     (princ (vop-name vop))
     (princ #\space)
+    (let ((node (vop-node vop)))
+      (cond ((bind-p node)
+             (princ (functional-debug-name (bind-lambda node)))
+             (princ #\Space))
+            ((combination-p node)
+             (when (and (member (combination-info node) '(:local :full))
+                        (vop-info-save-p (vop-info vop)))
+               (princ (combination-fun-debug-name node))
+               (pprint-newline :linear)))))
     (pprint-indent :current 0)
     (print-operands (vop-args vop))
     (when *debug-print-vop-temps*
@@ -1205,7 +1253,7 @@
                ;; hairy internal objects such as ENVIRONMENT can be printed.
                ;; See also the comment above FUNCALL-WITH-DEBUG-IO-SYNTAX.
                (let (#-sb-xc-host (*current-level-in-print* 0)
-                     (*print-level* 2)
+                     (*print-level* 3)
                      (*print-length* 15))
                  (format stream "{~{~S~^ ~}} " (vop-codegen-info vop)))))
       (pprint-newline :linear))
@@ -1380,12 +1428,14 @@
   (or (and (listp showp) (member fun-name showp :test 'equal))
       (eq showp t)))
 
-(defun show-transform (kind name new-form &optional combination)
+(defvar *debug-print-transform* nil)
+
+(defun show-transform (kind name new-form &optional combination transform)
   (let ((*print-length* 100)
         (*print-level* 50)
         (*print-right-margin* 128)
         (*print-readably* nil))
-    (format *trace-output* "~&xform (~a) ~S~@[ -> ~S~]~% => ~S~%"
+    (format *trace-output* "~&xform (~a) ~S~@[ -> ~S~]~@[  ~s~]~% => ~S~%"
             kind
             (if combination
                 (cons name
@@ -1396,6 +1446,8 @@
                 name)
             (and combination
                  (type-specifier (node-derived-type combination)))
+            (when *debug-print-transform*
+              transform)
             new-form)))
 
 (defun show-type-derivation (combination type)
@@ -1414,9 +1466,9 @@
 
 ;;;; producing a graphviz file
 
+;;; Return a new string in which all the occurrences of PART are
+;;; replaced with REPLACEMENT.
 (defun replace-all (string part replacement &key (test #'char=))
-  "Returns a new string in which all the occurences of the part
-is replaced with replacement."
   (with-output-to-string (out)
     (loop with part-length = (length part)
           for old-pos = 0 then (+ pos part-length)
@@ -1429,7 +1481,7 @@ is replaced with replacement."
           when pos do (write-string replacement out)
             while pos)))
 
-(defun ir1-to-dot (component output-file)
+(defun ir1-to-dot (component output-file &key show-constraints)
   (with-open-file (stream output-file :if-exists :supersede
                                       :if-does-not-exist :create
                                       :direction :output)
@@ -1458,7 +1510,9 @@ is replaced with replacement."
                          (block-label block)
                          (replace-all
                           (replace-all (with-output-to-string (*standard-output*)
-                                         (print-nodes block))
+                                         (if show-constraints
+                                             (print-constraints block)
+                                             (print-nodes block)))
                                        (string #\Newline)
                                        "\\l")
                           "\""
@@ -1503,31 +1557,53 @@ is replaced with replacement."
                 (f (constraint-y constraint)))))))
 
 (defun print-conset (conset &optional kind)
-  (do-conset-elements (con conset)
-    (print-constraint con kind)))
+  (cond ((eq conset :pending-call)
+         (format t " PENDING-CALL"))
+        (conset
+         (do-conset-elements (con conset)
+           (print-constraint con kind)))
+        (t
+         (format t " EMPTY"))))
 
 (defun print-conset-difference (set1 set2)
-  (let ((diff1 (conset-difference (copy-conset set1) set2))
-        (diff2 (conset-difference (copy-conset set2) set1)))
-    (format t "Not in set1~%")
-    (print-conset diff1)
-    (format t "Not in set2~%")
-    (print-conset diff2)))
+  (when (and (conset-p set1)
+             (conset-p set2))
+    (let ((diff1 (conset-difference (copy-conset set1) set2))
+          (diff2 (conset-difference (copy-conset set2) set1)))
+      (format t "Not in set1~%")
+      (print-conset diff1)
+      (format t "Not in set2~%")
+      (print-conset diff2))))
 
-(defun print-constraints (component &optional kind)
-  (do-blocks (block component)
-    (handler-case (progn
-                    (terpri)
-                    (terpri)
-                    ;(print-conset (block-in block) kind)
+(defun print-constraints (block &optional kind)
+  (handler-case (progn
+                  (terpri)
+                  (terpri)
+                  (let ((last (block-last block))
+                        (start (block-start-node block)))
+
+                    (format t "IN~%")
+                    (print-conset (block-in block) kind)
+                    (when (and (bind-p start)
+                               (functional-kind-eq (bind-lambda start) nil optional cleanup))
+                      (format t "~%Preceding calls:")
+                      (dolist (ref (lambda-refs (bind-lambda start)))
+                        (let ((call (node-dest ref)))
+                          (when (combination-p call)
+                            (format t " c~a" (cont-num (block-start (node-block call)))))))
+                      (fresh-line))
                     (print-nodes block)
-                    (let ((last (block-last block)))
-                      (cond ((if-p last)
-                             (format t "  CONSEQ~%")
-                             (print-conset (if-consequent-constraints last) kind)
-                             (format t "  ALT~%")
-                             (print-conset (if-alternative-constraints last) kind))
-                            (t
-                             (print-conset (block-out block) kind)))))
-      (error (condition)
-        (format t "~&~A...~%" condition)))))
+
+                    (cond ((if-p last)
+                           (format t "  CONSEQ~%")
+                           (print-conset (if-consequent-constraints last) kind)
+                           (format t "  ALT~%")
+                           (print-conset (if-alternative-constraints last) kind))
+                          (t
+                           (print-conset (block-out block) kind)))))
+    (error (condition)
+      (format t "~&~A...~%" condition))))
+
+(defun print-all-constraints (&optional (component *component-being-compiled*))
+  (do-blocks (block component)
+    (print-constraints block)))

@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -145,14 +145,13 @@ Code header representation:
   +---------------------------------+
   max total payload size in words = #x3fffff
 
-  |            total words          | gc_gen | 0 | 0 | widetag |
-  |            (4 bytes)            |        |   |   |         |
+  |         total words          | gc_gen | 0 | TLSF | widetag |
+  |         (4 bytes)            |        |   | bits |         |
   +------------------------------------------------------------+  [64-bit words]
-  |                                 |   N boxed header bytes   |
-  |                                 |        (4 bytes)         |
+  |                              |      N boxed header bytes   |
+  |                              |           (4 bytes)         |
   +------------------------------------------------------------+
 
-  the two zero bytes are reserved for future use
   max total payload size in words = uint_max
     (should probably made the same as for 32-bit word size for consistency)
 
@@ -254,10 +253,6 @@ during backtrace.
 (defconstant simple-fun-source-slot  2) ; form and/or docstring
 (defconstant simple-fun-info-slot    3) ; type and possibly xref
 
-#-(or x86 x86-64 arm64 riscv loongarch64)
-(define-primitive-object (return-pc :lowtag other-pointer-lowtag :widetag t)
-  (return-point :c-type "unsigned char" :rest-p t))
-
 (define-primitive-object (closure :lowtag fun-pointer-lowtag
                                   :widetag closure-widetag
                                   ;; This allocator is used when renaming or cloning
@@ -327,8 +322,8 @@ during backtrace.
   #-(or x86 x86-64 arm64 arm) code
   entry-pc
   #+(and win32 x86) #(next-seh-frame seh-frame-handler)
-  #+(and unbind-in-unwind (not c-stack-is-control-stack)) #(nfp nsp)
-  #+unbind-in-unwind #(bsp current-catch))
+  #+(not c-stack-is-control-stack) #(nfp nsp)
+  #(bsp current-catch))
 
 (define-primitive-object (catch-block)
   (uwp :c-type "struct unwind_block *")
@@ -336,8 +331,8 @@ during backtrace.
   #-(or x86 x86-64 arm64 arm) code
   entry-pc
   #+(and win32 x86) #(next-seh-frame seh-frame-handler)
-  #+(and unbind-in-unwind (not c-stack-is-control-stack)) #(nfp nsp)
-  #+unbind-in-unwind bsp
+  #+(not c-stack-is-control-stack) #(nfp nsp)
+  bsp
   (previous-catch :c-type "struct catch_block *")
   tag)
 
@@ -372,7 +367,7 @@ during backtrace.
                            :cas-trans cas-symbol-fdefn)
   ;; The private accessor for INFO reads the slot verbatim.
   ;; In contrast, the SYMBOL-INFO function always returns a PACKED-INFO
-  ;; instance (see info-vector.lisp) or NIL. The slot itself may hold a cons
+  ;; instance (see packed-info.lisp) or NIL. The slot itself may hold a cons
   ;; of the user's PLIST and a PACKED-INFO or just a PACKED-INFO.
   ;; It can't hold a PLIST alone without wrapping in an extra cons cell.
     (info :ref-trans symbol-%info :ref-known (flushable)
@@ -452,6 +447,29 @@ during backtrace.
   (p2 :c-type "long" :type (unsigned-byte 64))
   (p3 :c-type "long" :type (unsigned-byte 64)))
 
+#+sb-simd-pack-512
+(define-primitive-object (simd-pack-512
+                          :lowtag other-pointer-lowtag
+                          :widetag simd-pack-512-widetag)
+  (tag :ref-trans %simd-pack-512-tag
+       :attributes (movable flushable)
+       :type (unsigned-byte 4))
+  (p0 :c-type "long" :type (unsigned-byte 64))
+  (p1 :c-type "long" :type (unsigned-byte 64))
+  (p2 :c-type "long" :type (unsigned-byte 64))
+  (p3 :c-type "long" :type (unsigned-byte 64))
+  (p4 :c-type "long" :type (unsigned-byte 64))
+  (p5 :c-type "long" :type (unsigned-byte 64))
+  (p6 :c-type "long" :type (unsigned-byte 64))
+  (p7 :c-type "long" :type (unsigned-byte 64)))
+
+#+sb-simd-pack-512
+(define-primitive-object (simd-pack-512-mask
+                          :lowtag other-pointer-lowtag
+                          :size simd-pack-512-mask-size
+                          :widetag simd-pack-512-mask-widetag)
+    (value :c-type "long" :type (unsigned-byte 64)))
+
 ;;; Define some slots that precede 'struct thread' so that each may be read
 ;;; using a small negative 1-byte displacement.
 (defconstant-eqx +thread-header-slot-names+ #()
@@ -476,7 +494,9 @@ during backtrace.
   ;; of a symbol is initialized to zero
   (no-tls-value-marker)
 
-  (stepping)
+  ;; Unused padding, kept to preserve the parity of the following
+  ;; slots; the stepping state it used to hold is gone.
+  (padding)
 
   ;; Keep this first bunch of slots from binding-stack-pointer through alloc-region
   ;; near the beginning of the structure so that x86[-64] assembly code
@@ -505,7 +525,7 @@ during backtrace.
   (mixed-tlab :c-type "struct alloc_region" :length 3)
   ;; END of slots to keep near the beginning.
 
-  #+x86-64 (msan-param-tls) ; = &__msan_param_tls, unconditional wrt #+-msan
+  #+(or arm64 x86-64) (msan-param-tls) ; = &__msan_param_tls, unconditional wrt #+-msan
 
   ;; This is the original address at which the memory was allocated,
   ;; which may have different alignment then what we prefer to use.
@@ -579,6 +599,12 @@ during backtrace.
   (slow-path-allocs)
   (et-find-freeish-page)
   (et-bzeroing)
+  #+tls-based-mv-return ; An array of lispobj for multiple values
+  ;; HACK - SB-VM::REGISTER-ARG-COUNT is not defined yet (it's in the "vm" file
+  ;; but it could maybe be moved to the "parms" file). So our choices are to
+  ;; hardcode a 3 here or oversize the array and let confusion reign.
+  ;; Also remember, limit is an exclusive upper bound so "size" is 1 less.
+  (mv-return-values :length #.(- (1- sb-xc:multiple-values-limit) 3))
   ;; The *current-thread* MUST be the last slot in the C thread structure.
   ;; It it the only slot that needs to be noticed by the garbage collector.
   (lisp-thread :pointer t :special sb-thread:*current-thread*))

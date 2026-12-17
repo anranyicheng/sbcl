@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -344,7 +344,7 @@
   '(("SB-INT" uncross hash-cons swapped-args-fun char-case-info packed-info-field
      type-bound-number
      prepare-for-fast-read-char fast-read-char done-with-fast-read-char
-     fast-read-var-u-integer fast-read-u-integer fast-read-s-integer
+     fast-read-u-integer fast-read-s-integer
      clear-flag)))
 
 (defun %defconstant-eqx-value (symbol expr eqx)

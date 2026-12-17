@@ -9,8 +9,8 @@
            #:filename-designator
            #:filename
 
-           ;; grovel structure accessors
-           #:dirent-name #-win32 #:dirent-ino
+           ;; grovel structures and accessors
+           #:dirent #:dirent-name #-win32 #:dirent-ino
 
            ;; wrapper class accessors
            #:passwd-name #:passwd-passwd #:passwd-uid #:passwd-gid
@@ -21,8 +21,6 @@
            #:stat-rdev
            #:termios-iflag #:termios-oflag #:termios-cflag
            #:termios-lflag #:termios-cc
-           #-sunos #:termios-ispeed
-           #-sunos #:termios-ospeed
            #:timeval-sec #:timeval-usec
            #:flock-type #:flock-whence #:flock-start #:flock-len
            #:flock-pid

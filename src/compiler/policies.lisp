@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -21,8 +21,7 @@ modification. Defaults to SAFETY.")
     ;; FIXME: grepping the tree for "policy.*safety" yields some
     ;; places which might want to use this instead -- or
     ;; some other derived policy.
-    (cond ((= safety 0) 0)
-          (t 3))
+    (if (zerop safety) 0 3)
   ("no" "maybe" "weak" "full")
   "Control the way to perform runtime type checking:
 0: declared types are simply trusted; no runtime checks are performed;
@@ -89,8 +88,8 @@ and will refer to the new function, bound to FOO.")
         debug
         0)
   ("no" "no" "no" "yes")
-  "Control instrumentation of code, enabling single-stepping through
-it in the debugger.
+  "Record stepping information for code, enabling single-stepping
+through it in the debugger.
 
 This option has no effect without COMPUTE-DEBUG-FUN.")
 
@@ -162,3 +161,8 @@ compiled with this declaration in effect.")
 (define-optimization-quality jump-table
   1
   ("no" "auto" "yes" "without-hashing"))
+
+#+debug-stack-stores
+(define-optimization-quality debug-stack-stores
+  0
+  ("no" "no" "no" "yes"))

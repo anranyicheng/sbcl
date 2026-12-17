@@ -14,7 +14,7 @@
 #include "code.h"
 #include "genesis/symbol.h"
 #include "runtime.h"
-#include "validate.h"
+#include "thread.h"
 #include "gc-assert.h"
 #include "core.h"
 #include "interr.h"
@@ -288,14 +288,11 @@ page_index_t try_allocate_large(uword_t nbytes,
   uword_t largest_hole_seen = 0;
   while (1) {
     page_index_t chunk_start = find_free_page(where, end);
-    if (chunk_start == -1) return -1;
-    /* TODO: this is suboptimal - the full extent of the free space is irrelevant
-     * as long as it's at _least_ pages_needed. So find_used_page is a poor choice
-     * of algorithm for this. It's not wrong, though I've seen it say (via added
-     * printing) that it needed 2 pages but found 40000 pages. So it scanned
-     * the entire page table before deciding yup, we have enough to work with..
-     */
-    page_index_t chunk_end = find_used_page(chunk_start, end);
+    if (chunk_start == -1) break;
+    /* Check if we have a run of pages_needed free pages. */
+    page_index_t search_end = chunk_start + pages_needed;
+    if (search_end > end) search_end = end;
+    page_index_t chunk_end = find_used_page(chunk_start, search_end);
     uword_t hole_size = chunk_end - chunk_start;
     if (hole_size >= pages_needed) {
       page_index_t last_page = chunk_start + pages_needed - 1;
@@ -317,13 +314,10 @@ page_index_t try_allocate_large(uword_t nbytes,
       return chunk_start;
     }
     if (hole_size > largest_hole_seen) largest_hole_seen = hole_size;
-    if (chunk_end == end) {
-      *largest_hole = largest_hole_seen * GENCGC_PAGE_BYTES;
-      return -1;
-    }
     where = chunk_end;
   }
-  /* Shouldn't end up here, really. */
+  /* We didn't find a hole, bail out */
+  if (largest_hole) *largest_hole = largest_hole_seen * GENCGC_PAGE_BYTES;
   return -1;
 }
 
@@ -571,7 +565,7 @@ static bool work_to_do(struct Qblock **where) {
 
 static _Atomic(uword_t) traced;          /* Number of objects traced. */
 static bool threads_did_any_work;
-static void trace_step() {
+static void trace_step(void) {
   uword_t local_traced = 0, start_time = get_time(), running_time = 0;
   bool did_anything = 0;
   uword_t backoff = 1;
@@ -846,7 +840,7 @@ static _Atomic(page_index_t) last_page_processed;
   while ((claim = atomic_fetch_add(&last_page_processed, PAGES_CLAIMED_PER_THREAD)) < page_table_pages && \
          (limit = claim + PAGES_CLAIMED_PER_THREAD, limit = (limit >= page_table_pages) ? page_table_pages - 1 : limit, 1))
 
-static void sweep_lines() {
+static void sweep_lines(void) {
   /* Free this gen, and work out how much space is used on each small
    * page. */
   os_vm_size_t total_decrement = 0;
@@ -988,8 +982,7 @@ static void trace_static_roots() {
   // TODO: use an explicit remembered set of modified objects in this range
   if (TEXT_SPACE_START) mr_trace_bump_range((lispobj*)TEXT_SPACE_START, text_space_highwatermark);
 #ifdef LISP_FEATURE_SYSTEM_TLABS
-  extern void gc_scavenge_arenas();
-  gc_scavenge_arenas();
+  gc_scavenge_arenas(mr_trace_bump_range);
 #endif
 #define MARK(x) mark(x, &x, SOURCE_NORMAL)
   MARK(lisp_package_vector);
@@ -1199,10 +1192,16 @@ static void CPU_SPLIT scavenge_root_gens_worker(void) {
   atomic_fetch_add(&dirty_root_objects, local_dirty_root_objects);
 }
 
+/* Indirect calls to a target_clones IFUNC go through an .iplt stub that lacks
+ * a KCFI type-hash preamble; dispatch through a plain thunk instead. */
+static void scavenge_root_gens_worker_thunk(void) {
+  scavenge_root_gens_worker();
+}
+
 static void __attribute__((noinline)) mr_scavenge_root_gens() {
   root_objects_checked = 0; dirty_root_objects = 0;
   last_page_processed = 0;
-  run_on_thread_pool(scavenge_root_gens_worker);
+  run_on_thread_pool(scavenge_root_gens_worker_thunk);
 }
 
 static void CPU_SPLIT raise_survivors(void) {

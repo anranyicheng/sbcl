@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -16,7 +16,6 @@
 
 (define-vop (make-array-header)
   (:translate make-array-header)
-  (:policy :fast-safe)
   (:args (type :scs (any-reg))
          (rank :scs (any-reg)))
   (:arg-types tagged-num tagged-num)
@@ -40,7 +39,7 @@
       (inst orr ndescr type (lsl ndescr array-rank-position))
       (inst lsr ndescr ndescr n-fixnum-tag-bits)
       ;; And store the header value.
-      (storew ndescr header 0 other-pointer-lowtag))
+      (storew ndescr tmp-tn))
     (move result header)))
 
 ;;;; Additional accessors and setters for the array header.
@@ -54,7 +53,6 @@
 
 (define-vop ()
   (:translate array-rank)
-  (:policy :fast-safe)
   (:args (x :scs (descriptor-reg)))
   (:results (res :scs (unsigned-reg)))
   (:result-types positive-fixnum)
@@ -65,7 +63,6 @@
 
 (define-vop ()
   (:translate array-rank=)
-  (:policy :fast-safe)
   (:args (array :scs (descriptor-reg)))
   (:temporary (:scs (unsigned-reg)) x)
   (:info rank)
@@ -117,19 +114,9 @@
 ;;;; Bounds checking routine.
 (define-vop (check-bound)
   (:translate %check-bound)
-  (:policy :fast-safe)
   (:args (array :scs (descriptor-reg constant))
-         (bound :scs (any-reg descriptor-reg)
-                :load-if (not (and (sc-is bound immediate)
-                                   (not (sc-is index immediate))
-                                   (typep (tn-value bound)
-                                          '(and sc-offset
-                                            (satisfies fixnum-add-sub-immediate-p))))))
-         (index :scs (any-reg descriptor-reg)
-                :load-if (not (and (sc-is index immediate)
-                                   (typep (tn-value index)
-                                          '(and sc-offset
-                                            (satisfies fixnum-add-sub-immediate-p)))))))
+         (bound :scs (any-reg descriptor-reg (immediate (typep (tn-value tn) 'sc-offset))))
+         (index :scs (any-reg descriptor-reg (immediate (typep (tn-value tn) 'sc-offset)))))
   (:variant-vars %test-fixnum)
   (:variant t)
   (:vop-var vop)
@@ -140,47 +127,56 @@
                      (generate-error-code vop 'sb-kernel::invalid-vector-index-error
                                           array index)
                      (generate-error-code vop 'invalid-array-index-error
-                                          array bound index)))
-          (bound (if (sc-is bound immediate)
-                     (let ((value (tn-value bound)))
-                       (cond ((and %test-fixnum
-                                   (power-of-two-limit-p (1- value)))
-                              (lognot (fixnumize (1- value))))
-                             ((sc-is index any-reg descriptor-reg)
-                              (fixnumize value))
-                             (t
-                              value)))
-                     bound))
-          (index (if (sc-is index immediate)
-                     (let ((value (tn-value index)))
-                       (if (sc-is bound any-reg descriptor-reg)
-                           (fixnumize value)
-                           value))
-                     index)))
-      (cond ((eql bound -1)
-             (inst cbnz index error))
-            ((typep bound '(integer * -1))
-             ;; Power of two bound, can be checked for fixnumness at
-             ;; the same time as it always occupies a consecutive bit
-             ;; range, everything else, including the tag, has to be
-             ;; zero.
-             (inst tst index bound)
-             (inst b :ne error))
-            (t
-             (when (and %test-fixnum (not (integerp index)))
-               (%test-fixnum index nil error t))
-             (cond ((integerp bound)
-                    (inst cmp index bound)
-                    (inst b :hs error))
-                   ((eql index 0)
-                    (inst cbz bound error))
-                   ((and (tn-p index)
-                         (sc-is index unsigned-reg signed-reg))
-                    (inst cmp index (lsr bound 1))
-                    (inst b :hs error))
-                   (t
-                    (inst cmp bound index)
-                    (inst b :ls error))))))))
+                                          array bound index))))
+      (when (sc-is index signed-128-reg)
+        (with-128-parts (lo hi index)
+          (inst cbnz hi error)
+          (setf index lo)))
+      (if (and (sc-is bound immediate)
+               (sc-is index immediate))
+          (when (>= (tn-value index)
+                    (tn-value bound))
+            (inst b error))
+          (let ((bound (if (sc-is bound immediate)
+                           (let ((value (tn-value bound)))
+                             (cond ((and %test-fixnum
+                                         (power-of-two-limit-p (1- value)))
+                                    (lognot (fixnumize (1- value))))
+                                   ((sc-is index any-reg descriptor-reg)
+                                    (fixnumize value))
+                                   (t
+                                    value)))
+                           bound))
+                (index (if (sc-is index immediate)
+                           (let ((value (tn-value index)))
+                             (if (sc-is bound any-reg descriptor-reg)
+                                 (fixnumize value)
+                                 value))
+                           index)))
+            (cond ((eql bound -1)
+                   (inst cbnz index error))
+                  ((typep bound '(integer * -1))
+                   ;; Power of two bound, can be checked for fixnumness at
+                   ;; the same time as it always occupies a consecutive bit
+                   ;; range, everything else, including the tag, has to be
+                   ;; zero.
+                   (inst tst index bound)
+                   (inst b :ne error))
+                  (t
+                   (when (and %test-fixnum (not (integerp index)))
+                     (%test-fixnum index nil error t))
+                   (cond ((integerp bound)
+                          (inst cmp index (add-sub-immediate bound))
+                          (inst b :hs error))
+                         ((eql index 0)
+                          (inst cbz bound error))
+                         ((and (tn-p index)
+                               (sc-is index unsigned-reg signed-reg))
+                          (inst cmp index (lsr bound 1))
+                          (inst b :hs error))
+                         (t
+                          (inst cmp bound (add-sub-immediate index))
+                          (inst b :ls error))))))))))
 
 (define-vop (check-bound/fast check-bound)
   (:policy :fast)
@@ -190,18 +186,20 @@
 (define-vop (check-bound/fixnum check-bound)
   (:args (array)
          (bound)
-         (index :scs (any-reg)))
+         (index :scs (any-reg (immediate (typep (tn-value tn) 'sc-offset)))))
   (:arg-types * * tagged-num)
   (:variant nil)
+  (:related-args index)
   (:variant-cost 4))
 
 (define-vop (check-bound/untagged check-bound)
   (:args (array)
          (bound)
-         (index :scs (unsigned-reg signed-reg)))
+         (index :scs (unsigned-reg signed-reg signed-128-reg (immediate (typep (tn-value tn) 'sc-offset)))))
   (:arg-types * *
-              (:or unsigned-num signed-num))
+              (:or unsigned-num signed-num signed-byte-128))
   (:variant nil)
+  (:related-args index)
   (:variant-cost 5))
 ;;;; Accessors/Setters
 
@@ -235,25 +233,26 @@
   (full simple-array-fixnum tagged-num any-reg)
   (full simple-array-signed-byte-64 signed-num signed-reg)
 
-  (partial simple-base-string character :byte nil character-reg)
+  (partial simple-base-string character 8 nil character-reg)
   #+sb-unicode
-  (partial simple-character-string character :word nil character-reg)
+  (partial simple-character-string character 32 nil character-reg)
 
-  (partial simple-array-unsigned-byte-7 positive-fixnum :byte nil unsigned-reg signed-reg)
-  (partial simple-array-unsigned-byte-8 positive-fixnum :byte nil unsigned-reg signed-reg)
+  (partial simple-array-unsigned-byte-7 positive-fixnum 8 nil unsigned-reg signed-reg)
+  (partial simple-array-unsigned-byte-8 positive-fixnum 8 nil unsigned-reg signed-reg)
 
-  (partial simple-array-unsigned-byte-15 positive-fixnum :short nil unsigned-reg signed-reg)
-  (partial simple-array-unsigned-byte-16 positive-fixnum :short nil unsigned-reg signed-reg)
+  (partial simple-array-unsigned-byte-15 positive-fixnum 16 nil unsigned-reg signed-reg)
+  (partial simple-array-unsigned-byte-16 positive-fixnum 16 nil unsigned-reg signed-reg)
 
-  (partial simple-array-unsigned-byte-31 positive-fixnum :word nil unsigned-reg signed-reg)
-  (partial simple-array-unsigned-byte-32 positive-fixnum :word nil unsigned-reg signed-reg)
+  (partial simple-array-unsigned-byte-31 positive-fixnum 32 nil unsigned-reg signed-reg)
+  (partial simple-array-unsigned-byte-32 positive-fixnum 32 nil unsigned-reg signed-reg)
 
-  (partial simple-array-signed-byte-8 tagged-num :byte t signed-reg)
-  (partial simple-array-signed-byte-16 tagged-num :short t signed-reg)
-  (partial simple-array-signed-byte-32 tagged-num :word t signed-reg)
+  (partial simple-array-signed-byte-8 tagged-num 8 t signed-reg)
+  (partial simple-array-signed-byte-16 tagged-num 16 t signed-reg)
+  (partial simple-array-signed-byte-32 tagged-num 32 t signed-reg)
 
   (partial simple-array-single-float single-float :single-float nil single-reg)
-  (full simple-array-double-float double-float double-reg))
+  (full simple-array-double-float double-float double-reg)
+  (full simple-array-complex-single-float complex-single-float complex-single-reg))
 
 ;;; Integer vectors whose elements are smaller than a byte.  I.e. bit, 2-bit,
 ;;; and 4-bit vectors.
@@ -264,7 +263,6 @@
        (define-vop (,(symbolicate "DATA-VECTOR-REF/" type))
          (:note "inline array access")
          (:translate data-vector-ref)
-         (:policy :fast-safe)
          (:args (object :scs (descriptor-reg))
                 (index :scs (unsigned-reg) :to :save))
          (:arg-types ,type positive-fixnum)
@@ -294,7 +292,6 @@
        (define-vop (,(symbolicate "DATA-VECTOR-REF/" type "-C"))
          (:note "inline array access")
          (:translate data-vector-ref)
-         (:policy :fast-safe)
          (:args (object :scs (descriptor-reg)))
          (:info index)
          (:arg-types ,type (:constant index))
@@ -311,7 +308,6 @@
        (define-vop (,(symbolicate "DATA-VECTOR-SET/" type "-C"))
          (:note "inline array store")
          (:translate data-vector-set)
-         (:policy :fast-safe)
          (:args (object :scs (descriptor-reg))
                 (value :scs (unsigned-reg)
                        :load-if (not (and (sc-is value immediate)
@@ -341,7 +337,6 @@
        (define-vop (,(symbolicate "DATA-VECTOR-SET/" type))
          (:note "inline array store")
          (:translate data-vector-set)
-         (:policy :fast-safe)
          (:args (object :scs (descriptor-reg))
                 (index :scs (unsigned-reg)
                        ,@(unless (= bits 1)
@@ -395,7 +390,6 @@
   (def-small-data-vector-frobs simple-array-unsigned-byte-4 4))
 
 (define-vop (data-vector-ref/simple-bit-vector-eq)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg)) (index :scs (unsigned-reg)))
   (:arg-types simple-bit-vector positive-fixnum)
   (:conditional :eq)
@@ -408,7 +402,6 @@
     (inst tst x 1)))
 
 (define-vop (data-vector-ref/simple-bit-vector-c-eq)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg)))
   (:info index)
   (:arg-types simple-bit-vector (:constant index))
@@ -424,69 +417,56 @@
 
 ;;; Complex float arrays.
 
-(define-vop (data-vector-ref/simple-array-complex-single-float)
-  (:note "inline array access")
-  (:translate data-vector-ref)
-  (:policy :fast-safe)
-  (:args (object :scs (descriptor-reg) :to :result)
-         (index :scs (any-reg)))
-  (:arg-types simple-array-complex-single-float positive-fixnum)
-  (:results (value :scs (complex-single-reg)))
-  (:temporary (:scs (non-descriptor-reg) :from (:argument 1)) offset)
-  (:result-types complex-single-float)
-  (:generator 5
-    (inst lsl offset index (- word-shift n-fixnum-tag-bits))
-    (inst add offset offset (- (* vector-data-offset n-word-bytes)
-                              other-pointer-lowtag))
-    (inst ldr value (@ object offset))))
-
-(define-vop (data-vector-set/simple-array-complex-single-float)
-  (:note "inline array store")
-  (:translate data-vector-set)
-  (:policy :fast-safe)
-  (:args (object :scs (descriptor-reg) :to :result)
-         (index :scs (any-reg))
-         (value :scs (complex-single-reg)))
-  (:arg-types simple-array-complex-single-float positive-fixnum
-              complex-single-float)
-  (:temporary (:scs (non-descriptor-reg) :from (:argument 1)) offset)
-  (:generator 5
-    (inst lsl offset index (- word-shift n-fixnum-tag-bits))
-    (inst add offset offset (- (* vector-data-offset n-word-bytes)
-                               other-pointer-lowtag))
-    (inst str value (@ object offset))))
 
 (define-vop (data-vector-ref/simple-array-complex-double-float)
-  (:note "inline array access")
   (:translate data-vector-ref)
-  (:policy :fast-safe)
-  (:args (object :scs (descriptor-reg) :to :result)
-         (index :scs (any-reg)))
-  (:arg-types simple-array-complex-double-float positive-fixnum)
+  (:args (object :scs (descriptor-reg))
+         (index :scs (any-reg unsigned-reg signed-reg immediate)))
+  (:arg-types simple-array-complex-double-float tagged-num)
   (:results (value :scs (complex-double-reg)))
   (:result-types complex-double-float)
-  (:temporary (:scs (non-descriptor-reg) :from (:argument 1)) offset)
-  (:generator 7
-    (inst lsl offset index (1+ (- word-shift n-fixnum-tag-bits)))
-    (inst add offset offset (- (* vector-data-offset n-word-bytes)
-                               other-pointer-lowtag))
-    (inst ldr value (@ object offset))))
+  (:generator 5
+    (sc-case index
+      (immediate
+       (inst ldr value
+             (@ object
+                (load-store-offset
+                 (- (+ (ash vector-data-offset word-shift)
+                       (ash (tn-value index) (1+ word-shift)))
+                    other-pointer-lowtag)))))
+      (t
+       (inst add tmp-tn object
+             (lsl index
+                  (1+ (- word-shift
+                         (if (sc-is index any-reg)
+                             n-fixnum-tag-bits
+                             0)))))
+       (loadw value tmp-tn vector-data-offset other-pointer-lowtag)))))
 
 (define-vop (data-vector-set/simple-array-complex-double-float)
-  (:note "inline array store")
   (:translate data-vector-set)
-  (:policy :fast-safe)
-  (:args (object :scs (descriptor-reg) :to :result)
-         (index :scs (any-reg))
+  (:args (object :scs (descriptor-reg))
+         (index :scs (any-reg unsigned-reg signed-reg immediate))
          (value :scs (complex-double-reg)))
-  (:arg-types simple-array-complex-double-float positive-fixnum
+  (:arg-types simple-array-complex-double-float tagged-num
               complex-double-float)
-  (:temporary (:scs (non-descriptor-reg) :from (:argument 1)) offset)
+  (:vop-var vop)
   (:generator 5
-    (inst lsl offset index (1+ (- word-shift n-fixnum-tag-bits)))
-    (inst add offset offset (- (* vector-data-offset n-word-bytes)
-                               other-pointer-lowtag))
-    (inst str value (@ object offset))))
+    (sc-case index
+      (immediate
+       (inst str value
+             (@ object
+                (load-store-offset
+                 (- (+ (ash vector-data-offset word-shift)
+                       (ash (tn-value index) (1+ word-shift)))
+                    other-pointer-lowtag)))))
+      (t
+       (let ((unshift
+               (if (sc-is index any-reg)
+                   n-fixnum-tag-bits
+                   0)))
+         (inst add tmp-tn object (lsl index (1+ (- word-shift unshift)))))
+       (storew value tmp-tn vector-data-offset other-pointer-lowtag)))))
 
 ;;; These vops are useful for accessing the bits of a vector irrespective of
 ;;; what type of vector it is.
@@ -503,21 +483,18 @@
 
 (define-vop (%compare-and-swap-svref word-index-cas)
   (:note "inline array compare-and-swap")
-  (:policy :fast-safe)
   (:variant vector-data-offset other-pointer-lowtag)
   (:translate %compare-and-swap-svref)
   (:arg-types simple-vector positive-fixnum * *))
 
 (define-vop (%compare-and-swap-svref-v8.1 word-index-cas-v8.1)
   (:note "inline array compare-and-swap")
-  (:policy :fast-safe)
   (:variant vector-data-offset other-pointer-lowtag)
   (:translate %compare-and-swap-svref)
   (:arg-types simple-vector positive-fixnum * *))
 
 (define-vop (array-atomic-incf/word)
   (:translate %array-atomic-incf/word)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg) :target offset)
          (diff :scs (unsigned-reg)))
@@ -543,7 +520,6 @@
 
 (define-vop (array-atomic-incf/word-v8.1)
   (:translate %array-atomic-incf/word)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg) :target offset)
          (diff :scs (unsigned-reg)))
@@ -559,4 +535,3 @@
                                other-pointer-lowtag))
     (inst add lip object offset)
     (inst ldaddal diff result lip)))
-

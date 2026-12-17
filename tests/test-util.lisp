@@ -57,7 +57,9 @@
            #:opaque-identity
            #:runtime #:split-string #:integer-sequence #:shuffle
            #:compile-so
-           :vop-existsp))
+           #:vop-existsp
+           #:push-package
+           #:pop-package))
 
 (in-package :test-util)
 
@@ -347,15 +349,46 @@
       (really-invoke-debugger condition))))
 
 (defun vop-existsp (name &optional (query :translate))
-  (ecase query
-    (:named
-     (gethash name sb-c::*backend-template-names*))
-    (:translate
-     (let ((info (sb-int:info :function :info name)))
-       (when info
-         (sb-c::fun-info-templates info))))))
+  (let ((name (if (stringp name)
+                  (let* ((colon-start (position #\: name))
+                         (colon-end colon-start))
+                    (when (and colon-start
+                               (eq #\: (aref name (1+ colon-start))))
+                      (incf colon-end))
+                    (find-symbol (subseq name (1+ colon-end))
+                                 (subseq name 0 colon-start)))
+                  name)))
+    (when name
+      (ecase query
+        (:named
+         (gethash name sb-c::*backend-template-names*))
+        (:translate
+         (let ((info (sb-int:info :function :info name)))
+           (when info
+             (sb-c::fun-info-templates info))))))))
 
 (defun skipped-p (x)
+  ;; Precheck that the expression makes sense. Otherwise you have things like
+  ;; ":skipped-on (not some-nonexistent-feature)" and silently skip a test forever.
+  ;; The failure mode here isn't great - it should probably count as a failing test
+  ;; if the test's conditions themselves are bogus. But it's somewhat justifiable
+  ;; because validity of the expression is statically checkable, and you should not
+  ;; commit tests that have not made it through a run for syntactic validation.
+  ;; Anyway the pre-check does not change that in fact- the ERROR calls in SKIPPED-P
+  ;; were present but harder to reach, and would never fail for the subtle syntax
+  ;; problems like the wrong symbol "myfeature" vs correct ":myfeature" symbol.
+  (when x
+    (sb-int:named-let recurse ((x x))
+      (etypecase x
+        (keyword)
+        (cons
+         (ecase (car x)
+           (:vop-existsp)
+           ((:not not) (destructuring-bind (x) (cdr x) (recurse x)))
+           ((:and and :or or) (mapc #'recurse (cdr x))))))))
+  (%skipped-p x))
+
+(defun %skipped-p (x)
   (typecase x
     (cons
      (case (car x)
@@ -368,9 +401,9 @@
            (error "too many subexpressions in feature expression: ~S" x))
           ((null (cdr x))
            (error "too few subexpressions in feature expression: ~S" x))
-          (t (not (skipped-p (cadr x))))))
-       ((:and and) (every #'skipped-p (cdr x)))
-       ((:or or) (some #'skipped-p (cdr x)))
+          (t (not (%skipped-p (cadr x))))))
+       ((:and and) (every #'%skipped-p (cdr x)))
+       ((:or or) (some #'%skipped-p (cdr x)))
        (t
         (error "unknown operator in feature expression: ~S." x))))
     (symbol
@@ -837,7 +870,9 @@
                                          form &body cases)
   (flet ((make-case-form (case)
            (if (typep case '(cons (member :return-type)))
-               `',case
+               `',(if (typep (cadr case) '(cons (eql values)))
+                      case
+                      `(,(car case) (values ,(cadr case) &optional)))
                (destructuring-bind (args values &key (test ''equal testp)
                                                      allow-conditions)
                    case
@@ -1142,3 +1177,13 @@
                               "-o" ,solib ,file)
                             :output t :error :output)
         (sb-alien:load-shared-object solib))))
+
+(defvar *packages* nil)
+
+(defmacro push-package ()
+  (push *package* *packages*)
+  nil)
+
+(defmacro pop-package ()
+  `(in-package ,(package-name (pop *packages*))))
+

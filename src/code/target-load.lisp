@@ -5,7 +5,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -17,7 +17,7 @@
   "The source file types which LOAD looks for by default.")
 
 (defvar *load-verbose* nil
-  ;; Note that CMU CL's default for this was T, and ANSI says it's
+  ;; Note that CMUCL's default for this was T, and ANSI says it's
   ;; implementation-dependent. We choose NIL on the theory that it's
   ;; a nicer default behavior for Unix programs.
   "the default for the :VERBOSE argument to LOAD")
@@ -42,16 +42,6 @@
 
 ;;; something not EQ to anything we might legitimately READ
 (define-load-time-global *eof-object* (make-symbol "EOF-OBJECT"))
-
-(macrolet ((make-file-stream-source-info (s)
-             `(sb-c::make-source-info
-               :file-info (sb-c::make-file-info
-                           :%truename :defer
-                           ;; This T-L-P has been around since at least 2011.
-                           ;; It's unclear why an LPN isn't good enough.
-                           :pathname (translate-logical-pathname ,s)
-                           :external-format (stream-external-format ,s)
-                           :write-date (file-write-date ,s)))))
 
 ;;; Load a text stream.  (Note that load-as-fasl is in another file.)
 ;; We'd like, when entering the debugger as a result of an EVAL error,
@@ -83,17 +73,17 @@
                             (car point) (cdr point)
                             (or pathname stream)))))
               (eval-form (form index)
-               (with-simple-restart (continue "Ignore error and continue ~A file ~S."
-                                              context native)
-                 (loop
-                  (handler-bind ((serious-condition #'condition-herald))
-                   (with-simple-restart (retry "Retry EVAL of current toplevel form.")
-                     (if print
-                         (let ((results (multiple-value-list (eval-tlf form index))))
-                           (load-fresh-line)
-                           (format t "~{~S~^, ~}~%" results))
-                         (eval-tlf form index)))
-                    (return))))))
+                (with-simple-restart (continue "Ignore error and continue ~A file ~S."
+                                               context native)
+                  (loop
+                   (handler-bind ((serious-condition #'condition-herald))
+                     (with-simple-restart (retry "Retry EVAL of current toplevel form.")
+                       (if print
+                           (let ((results (multiple-value-list (eval-tlf form index))))
+                             (load-fresh-line)
+                             (format t "~{~S~^, ~}~%" results))
+                           (eval-tlf form index))
+                       (return)))))))
        (let ((sb-c::*current-path* nil)
              (sb-impl::*eval-source-info* nil)
              (sb-impl::*eval-tlf-index* nil)
@@ -101,13 +91,20 @@
          (locally (declare (optimize (sb-c::type-check 0)))
            (setf sb-c::*current-path* (make-unbound-marker)))
          (if pathname
-             (let* ((info (make-file-stream-source-info stream))
-                    (sb-c::*source-info* info))
+             (let* ((info (sb-c::make-source-info
+                           :file-info (sb-c::make-file-info
+                                       :%truename :defer
+                                        ;; This T-L-P has been around since at least 2011.
+                                        ;; It's unclear why an LPN isn't good enough.
+                                        :pathname (translate-logical-pathname stream)
+                                        :external-format (stream-external-format stream)
+                                        :write-date (file-write-date stream))))
+                     (sb-c::*source-info* info))
                (locally (declare (optimize (sb-c::type-check 0)))
                  (setf sb-c::*current-path* (make-unbound-marker)))
                (setf (sb-c::source-info-stream info) stream)
                (sb-c:do-forms-from-info ((form current-index) info
-                                          'sb-c::input-error-in-load)
+                                         'sb-c::input-error-in-load)
                  (sb-c::with-source-paths
                    (sb-c::find-source-paths form current-index)
                    (eval-form form current-index))))
@@ -121,7 +118,6 @@
                      do (sb-c::with-source-paths
                           (eval-form form nil)))))))))
   t)
-) ; end MACROLET
 
 ;;;; LOAD itself
 
@@ -136,6 +132,7 @@
              (invalid-fasl-fhsss condition)))))
 
 (defun call-with-load-bindings (function stream arg pathname-designator)
+  (declare (dynamic-extent function))
   (let* (;; FIXME: we should probably document the circumstances
          ;; where *LOAD-PATHNAME* and *LOAD-TRUENAME* aren't
          ;; pathnames during LOAD.  ANSI makes no exceptions here.
@@ -248,7 +245,7 @@
                    (*package* (sane-package))
                    ;; KLUDGE: I can't find in the ANSI spec where it says
                    ;; that DECLAIM/PROCLAIM of optimization policy should
-                   ;; have file scope. CMU CL did this, and it seems
+                   ;; have file scope. CMUCL did this, and it seems
                    ;; reasonable, but it might not be right; after all,
                    ;; things like (PROCLAIM '(TYPE ..)) don't have file
                    ;; scope, and I can't find anything under PROCLAIM or
@@ -264,7 +261,6 @@
                    ;; of using the compiler to perform interpretation.
                    (sb-c:with-compiler-error-resignalling
                        (load-as-source stream :verbose verbose :print print))))))
-    (declare (dynamic-extent #'load-stream-1))
 
     ;; Case 1: stream.
     (when (streamp filespec)

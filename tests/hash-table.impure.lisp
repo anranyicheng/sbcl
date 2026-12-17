@@ -288,3 +288,65 @@
                   (opaque-identity (make-hash-table))))
   (equalp (opaque-identity (make-hash-table :weakness :key))
           (opaque-identity (make-hash-table))))
+
+(with-test (:name :guess-eq-hash-fun-out-of-bounds)
+  ;; Failed only with #+sb-hash-table-debug
+  (let ((ht (make-hash-table :test 'eq :rehash-threshold 0.1 :rehash-size 50))
+        (keys (loop for i below 60 collect (cons i i))))
+    (loop for k in keys for i from 0 do (setf (gethash k ht) i))
+    (loop for k in keys for i from 0 do (assert (eql (gethash k ht) i))))
+  (loop for (size rehash-size) in '((8 25) (10 30) (15 2.5))
+        do
+        (let ((ht (make-hash-table :test 'eq :size size :rehash-size rehash-size))
+              (keys (loop for i below 50 collect (cons i i))))
+          (loop for k in keys for i from 0 do (setf (gethash k ht) i))
+          (loop for k in keys for i from 0 do (assert (eql (gethash k ht) i))))))
+(defvar *gc* nil)
+
+(defun gc-eql (a b)
+  (when *gc*
+    (setf *gc* nil)
+    (sb-ext:gc :full t))
+  (eql a b))
+
+(defun zero-hash (x)
+  (declare (ignore x))
+  0)
+
+(defun fill-ht (ht n)
+  (dotimes (i n)
+    (setf (gethash i ht) (list i)))
+  ht)
+
+(with-test (:name :grow-hash-table-emptied-weak)
+  (let ((ht (make-hash-table :test 'gc-eql
+                             :hash-function 'zero-hash
+                             :weakness :value
+                             :size 7)))
+    (fill-ht ht 7)
+    (sb-sys:scrub-control-stack)
+    (let ((*gc* t))
+      (setf (gethash 99 ht) :ok))
+    (assert (eq (gethash 99 ht) :ok))))
+
+(defun install-ephemeral-value (ht k)
+  (setf (gethash k ht) (list :ephemeral))
+  ht)
+
+(with-test (:name :weak-gc-race)
+  (let ((ht (make-hash-table :test 'gc-eql
+                             :hash-function 'zero-hash
+                             :weakness :value)))
+    (fill-ht ht 1)
+    (sb-sys:scrub-control-stack)
+    (let ((*gc* t))
+      (setf (gethash 0 ht) :v))
+    (assert (eq (gethash 0 ht) :v)))
+  (let ((ht (make-hash-table :test 'gc-eql
+                             :hash-function 'zero-hash
+                             :weakness :value)))
+    (fill-ht ht 1)
+    (sb-sys:scrub-control-stack)
+    (let ((*gc* t))
+      (remhash 0 ht))
+    (assert (null (nth-value 1 (gethash 0 ht))))))

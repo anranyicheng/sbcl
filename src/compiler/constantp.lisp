@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -165,9 +165,12 @@
 (!defconstantp if (test then &optional else)
    :test
    (and (constantp* test)
-        (constantp* (if (constant-form-value* test)
-                        then
-                        else)))
+        ;; Don't check only one branch based on test, the unreachable
+        ;; branch might hide things like reference to variables, which
+        ;; will become unused if it's used to move code around.
+        ;; (Which is done for &key and &optional processing)
+        (constantp* then)
+        (constantp* else))
    :eval (if (constant-form-value* test)
              (constant-form-value* then)
              (constant-form-value* else)))

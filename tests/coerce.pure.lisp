@@ -189,11 +189,11 @@
   (assert-type
      (lambda (y)
        (coerce "ab" y))
-     (or list (simple-array * (*)) sb-kernel:extended-sequence))
+     (or cons (simple-array * (2)) sb-kernel:extended-sequence))
   (assert-type
    (lambda (x y)
      (coerce (the function x) y))
-   (or function sequence))
+   (or list (simple-array * (*)) function sb-kernel:extended-sequence))
   (assert-type
    (lambda (x y)
      (coerce (the (and symbol (not null)) x) y))
@@ -219,4 +219,44 @@
   (assert-type
    (lambda (x n)
      (coerce n (if x 'single-float 'double-float)))
-   float))
+   float)
+  (assert-type
+   (lambda (n e)
+     (coerce n `(simple-array ,e (* *))))
+   (simple-array * (* *)))
+  (assert-type
+   (lambda (n e)
+     (coerce n `(array ,e (*))))
+   vector))
+
+(with-test (:name :coerce-excluded-types)
+  (assert-type
+   (lambda (x y)
+     (coerce (the (not real) x) y))
+   (not real))
+  (assert-type
+   (lambda (x y)
+     (coerce (the (not fixnum) x) y))
+   (not fixnum)))
+
+(with-test (:name :numbero-to-list-error)
+  (assert-error (coerce (opaque-identity 1)
+                        (opaque-identity 'list))
+                type-error))
+
+(with-test (:name :one-arg-derive-type-unknown-intersections)
+  (assert-type
+   (lambda (x)
+     (coerce (the (or null (and (satisfies eval) unknown)) x) 'integer))
+   (and integer (satisfies eval) unknown)
+   :allow-style-warnings t)
+  (assert-type
+   (lambda (x)
+     (coerce (the (or null (and unknown1 unknown2)) x) 'integer))
+   (and integer unknown1 unknown2)
+   :allow-style-warnings t))
+
+(with-test (:name :coerce-double-float-complex-float)
+  (assert (eql (coerce (opaque-identity 1d0)
+                       (opaque-identity '(complex float)))
+               (opaque-identity #C(1d0 0)))))

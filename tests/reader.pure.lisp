@@ -405,17 +405,15 @@
 (with-test (:name :read-symbol-does-not-cons-per-se
             :fails-on (or :mips :arm :ppc :sparc)) ; no idea why. does it vary by #+/-sb-thread?
   (test-reader-consing "COMMON-LISP-USER::A-SYMBOL"))
-(when (let ((s (find-symbol "ALLOCATE-VECTOR-ON-NUMBER-STACK" "SB-VM")))
-        (and s (gethash s sb-c::*backend-parsed-vops*)))
-  (push :simulated-dx-strings *features*))
-;;; For NAME-CHAR not to cons, the platform must either support DX allocation
-;;; of strings on the control stack, or simulate it via number stack strings.
-;;; Lacking either, we acquire a string buffer from a global buffer pool.
-;;; Pushing a buffer back onto the global pool creates one cons cell,
-;;; in which case this test makes 1 cons per iteration.
-(with-test (:name :name-char-does-not-cons
-            :skipped-on (not (or :c-stack-is-control-stack :simulated-dx-strings)))
-  (test-reader-consing "#\\-"))
+(defglobal *callcount* 0)
+(with-test (:name :name-char-does-not-cons :fails-on (or :mips :sparc))
+  (sb-int:encapsulate 'sb-impl::name-char 'callcount
+    (compile nil '(lambda (f name) (incf *callcount*) (funcall f name))))
+  (unwind-protect
+       (progn (test-reader-consing "#\\Hyphen-Minus")
+              (test-reader-consing "#\\-"))
+    (sb-int:unencapsulate 'sb-impl::name-char 'callcount))
+  (assert (plusp *callcount*)))
 
 (with-test (:name :sharp-left-paren-empty-list)
   (assert (read-from-string "#0()")) ; edge case that works
@@ -580,7 +578,7 @@
               '(simple-array character (9))
               '(simple-array character (9))))))
 
-(with-test (:name :sharp-colon-base-char-preference :skipped-on (not sb-unicode))
+(with-test (:name :sharp-colon-base-char-preference :skipped-on (not :sb-unicode))
   (let ((syms (sb-vm:list-allocated-objects :all :type sb-vm:symbol-widetag)))
     (dolist (x syms)
       (when (eql (sb-kernel:generation-of x) sb-vm:+pseudo-static-generation+)
@@ -641,3 +639,125 @@
   ;; constituent when not a dot by itself (or all dots). And #\( terminates a token.
   ;; The token "#." is then ignored by *read-suppress*
   (assert (equal (read-from-string "#+notfeat #o#.(progn wat)") '(progn wat))))
+
+(with-test (:name :missing-package-restarts)
+  (handler-bind ((reader-error
+                   (lambda (c)
+                     (invoke-restart (find-restart 'symbol c) 'pi))))
+    (assert (eq (read-from-string "missing-package::symbol") 'pi))))
+
+(with-test (:name (:read-suppress :present-feature))
+  (assert (equal (multiple-value-list (read-from-string "#-sbcl 1 2"))
+                 '(2 10)))
+  (assert (equal (multiple-value-list (read-from-string "#+sbcl 1 2"))
+                 '(1 9)))
+  (let ((*read-suppress* t))
+    (assert (equal (multiple-value-list
+                    (let ((*read-suppress* t))
+                      (read-from-string "#-sbcl 1 2")))
+                   '(nil 10))))
+  (assert (equal (multiple-value-list
+                  (let ((*read-suppress* t))
+                    (read-from-string "#+sbcl 1 2")))
+                 '(nil 9))))
+
+(with-test (:name (:read-suppress :missing-feature))
+  (assert (equal (multiple-value-list (read-from-string "#-abcd 1 2"))
+                 '(1 9)))
+  (assert (equal (multiple-value-list (read-from-string "#+abcd 1 2"))
+                 '(2 10)))
+  (let ((*read-suppress* t))
+    (assert (equal (multiple-value-list
+                    (let ((*read-suppress* t))
+                      (read-from-string "#-abcd 1 2")))
+                   '(nil 9))))
+  (assert (equal (multiple-value-list
+                  (let ((*read-suppress* t))
+                    (read-from-string "#+abcd 1 2")))
+                 '(nil 10))))
+
+(with-test (:name (:read-suppress :internal-feature))
+  ;; The test harness appends SB-IMPL::+INTERNAL-FEATURES+ to *FEATURES*.
+  (let* ((*features* (set-difference *features* sb-impl::+internal-features+))
+         (name (princ-to-string (first sb-impl::+internal-features+)))
+         (negative (format nil "#-~A 1 2" name))
+         (positive (format nil "#+~A 1 2" name))
+         (negative-read-pos (+ (length name) 5))
+         (positive-read-pos (+ (length name) 6)))
+    (assert-signal
+     (assert (equal (multiple-value-list (read-from-string negative))
+                    `(1 ,negative-read-pos)))
+     warning)
+    (assert-signal
+     (assert (equal (multiple-value-list (read-from-string positive))
+                    `(2 ,positive-read-pos)))
+     warning)
+    (assert-no-signal
+     (assert (equal (multiple-value-list
+                     (let ((*read-suppress* t))
+                       (read-from-string positive)))
+                    `(nil ,positive-read-pos)))
+     warning)
+    (assert-no-signal
+     (assert (equal (multiple-value-list
+                     (let ((*read-suppress* t))
+                       (read-from-string negative)))
+                    `(nil ,negative-read-pos)))
+     warning)))
+
+;;; TRUNCATE-EXPONENT used to scale numbers whose digits alone are out
+;;; of range back into range: 1000 digits with a zero exponent read as
+;;; about 1d-6 times their value instead of overflowing, and a tiny
+;;; number with a negative exponent read as a much larger one.
+(with-test (:name (read float :long-digits-out-of-range)
+            :fails-on :no-float-traps)
+  (let ((digits (make-string 1000 :initial-element #\9))
+        (zeros (make-string 1000 :initial-element #\0)))
+    (assert-error (read-from-string (concatenate 'string digits "d0"))
+                  sb-kernel:reader-impossible-number-error)
+    (assert-error (read-from-string (concatenate 'string digits "d5"))
+                  sb-kernel:reader-impossible-number-error)
+    (assert (eql (read-from-string (concatenate 'string "0." zeros "1d-1"))
+                 0d0))
+    (assert (eql (read-from-string (concatenate 'string "0." zeros "1d-5"))
+                 0d0))
+    ;; In range despite the long digit strings: unchanged.
+    (assert (= (read-from-string (concatenate 'string "1" (subseq zeros 0 400)
+                                              "d-100"))
+               1d300))
+    (assert (= (read-from-string (concatenate 'string "0." (subseq zeros 0 400)
+                                              "1d300"))
+               1d-101))))
+
+;;; The R exponent marker reads an exact rational, so its exponent must
+;;; not be limited to the range of floats.
+(with-test (:name (read float :rational-exponent-not-truncated))
+  (assert (eql (read-from-string "1r400") (expt 10 400)))
+  (assert (eql (read-from-string "1r-400") (expt 10 -400)))
+  (assert (eql (read-from-string "-2.5r-500") (/ -25 (expt 10 501))))
+  (let ((nines (make-string 500 :initial-element #\9)))
+    (assert (eql (read-from-string (concatenate 'string nines "r5"))
+                 (* (1- (expt 10 500)) (expt 10 5))))))
+
+(with-test (:name :parse-integer-displaced-offset)
+  (assert (= (nth-value 1 (parse-integer (make-array 1
+                                                     :element-type 'character
+                                                     :displaced-to "1 "
+                                                     :displaced-index-offset 1)
+                                         :junk-allowed t))
+             1)))
+
+(with-test (:name :clear-dispatch-macro-character)
+  (let ((*readtable* (copy-readtable nil)))
+    (set-dispatch-macro-character #\# #\m (get-dispatch-macro-character #\# #\x))
+    (assert (eql (read-from-string "#ma") 10))
+    (set-dispatch-macro-character #\# #\m nil)
+    (assert-error (read-from-string "#m1")
+        reader-error)
+    (set-macro-character #\[ (get-macro-character #\())
+    (assert (equal (read-from-string "[1)") '(1)))
+    (set-macro-character #\[ nil)
+    (assert (equal (read-from-string "[") '[))))
+
+(with-test (:name :sign-dot-colon)
+  (assert-error (read-from-string "-.:a") package-error))

@@ -5,7 +5,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -32,6 +32,14 @@
   (:generator 0
     (funcall (symbol-function name) vop x y)))
 
+;;; Read X so that its value stays live for the debugger.
+(define-vop (keep-live)
+  (:translate %keep-live)
+  (:args (x))
+  (:ignore x)
+  (:arg-types *)
+  (:generator 0))
+
 ;;; Emit a label for sub-block (or sub-node) reference.
 (define-vop (emit-label)
   (:info the-label)
@@ -41,7 +49,6 @@
 
 #+sb-safepoint
 (define-vop (sb-vm::insert-safepoint)
-  (:policy :fast-safe)
   (:translate sb-kernel::gc-safepoint)
   (:generator 0
     (sb-vm::emit-safepoint)))
@@ -62,13 +69,5 @@
 ;;; pseudo-atomic would benefit from a way to advise the allocator
 ;;; to fill with a non-default value.
 #-x86-64
-(define-vop ()
-  (:policy :fast-safe)
-  (:translate sb-vm::splat)
-  (:args (vector :scs (sb-vm::descriptor-reg))
-         (words :scs (sb-vm::unsigned-reg sb-vm::immediate)))
-  (:info value)
-  (:arg-types * sb-vm::positive-fixnum (:constant t))
-  (:results (result :scs (sb-vm::descriptor-reg)))
-  (:ignore words value)
-  (:generator 1 (move result vector)))
+(define-source-transform sb-vm::splat (vector n value)
+  `(prog1 ,vector ,n ,value))

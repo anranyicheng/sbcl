@@ -7,7 +7,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -37,7 +37,6 @@
 #include "interr.h"
 #include "thread.h"
 
-#include "validate.h"
 #include "gc.h"
 #include "code.h"
 #include "graphvisit.h"
@@ -739,13 +738,6 @@ static __attribute__((unused)) uword_t corespace_checksum(uword_t* base, int nwo
     return result;
 }
 
-/* TODO: If static + readonly were mapped as desired without disabling ASLR
- * but one of the large spaces couldn't be mapped as desired, start over from
- * the top, disabling ASLR. This should help to avoid relocating the heap
- * if at all possible. It might make sense to parse the core header sooner in
- * startup to avoid wasting time on all actions performed prior to re-exec.
- */
-
 lispobj* linkage_space;
 int linkage_table_count;
 
@@ -776,6 +768,16 @@ process_directory(int count, struct ndir_entry *entry,
 #endif
         // unprotect the pages
         os_protect((void*)TEXT_SPACE_START, text_space_size, OS_VM_PROT_ALL);
+#if defined LISP_FEATURE_ARM64 && defined LISP_FEATURE_IMMOBILE_SPACE
+        // IMMOBILE_TEXT_CORE_SPACE_ID has 0 pages in a split core directory,
+        // so coreparse_alloc_space will not allocate alien linkage space.
+        ALIEN_LINKAGE_SPACE_START =
+            (uword_t)os_alloc_gc_space(ALIEN_LINKAGE_TABLE_CORE_SPACE_ID, MOVABLE,
+                                       (char*)&lisp_code_start - ALIEN_LINKAGE_SPACE_SIZE,
+                                       ALIEN_LINKAGE_SPACE_SIZE);
+        if (!ALIEN_LINKAGE_SPACE_START)
+            lose("Can't allocate alien linkage space");
+#endif
     }
 #endif
 
@@ -887,7 +889,7 @@ process_directory(int count, struct ndir_entry *entry,
             } else
 #endif
             {
-                load_core_bytes(fd, offset + file_offset, (os_vm_address_t)addr, len, id == READ_ONLY_CORE_SPACE_ID);
+                load_core_bytes(fd, offset + file_offset, (os_vm_address_t)addr, len, id);
             }
 
 #ifdef LISP_FEATURE_DARWIN_JIT
@@ -1286,7 +1288,7 @@ void gc_load_corefile_ptes(core_entry_elt_t n_ptes,
                              spaces[IMMOBILE_TEXT_CORE_SPACE_ID].len);
     calc_immobile_space_bounds();
 #endif
-#ifdef LISP_FEATURE_X86_64
+#if defined LISP_FEATURE_X86 || defined LISP_FEATURE_X86_64
     tune_asm_routines_for_microarch();
 #endif
 #ifdef LISP_FEATURE_DARWIN_JIT
@@ -1388,7 +1390,7 @@ init_coreparse_spaces(int n, struct coreparse_space* input)
 
 lispobj* tlsindex_to_symbol_map;
 int tls_map_starting_offset;
-static void construct_tls_map(int starting_tlsoffset)
+static void __attribute__((unused)) construct_tls_map(int starting_tlsoffset)
 {
     int map_nbytes = N_WORD_BYTES * (dynamic_values_bytes / bytes_per_tls_symbol);
     tlsindex_to_symbol_map = checked_malloc(map_nbytes);
@@ -1587,8 +1589,8 @@ load_core_file(char *file, os_vm_offset_t file_offset, int merge_core_pages)
             free(header);
             close(fd);
 #ifdef LISP_FEATURE_SB_THREAD
-            if ((int)SymbolValue(FREE_TLS_INDEX,0) >= dynamic_values_bytes) {
-                dynamic_values_bytes = (int)SymbolValue(FREE_TLS_INDEX,0) * 2;
+            if ((int)SYMBOL(FREE_TLS_INDEX)->value >= dynamic_values_bytes) {
+                dynamic_values_bytes = SYMBOL(FREE_TLS_INDEX)->value * 2;
                 // fprintf(stderr, "NOTE: TLS size increased to %x\n", dynamic_values_bytes);
             }
             construct_tls_map(initfun.tls_map_starting_offset);

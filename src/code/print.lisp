@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -54,7 +54,7 @@ structures are printed with #n#.")
   "The position of the right margin in ems (for pretty-printing).")
 (defvar *print-miser-width* nil
   "If the remaining space between the current column and the right margin
-   is less than this, then print using ``miser-style'' output. Miser
+   is less than this, then print using \"miser-style\" output. Miser
    style conditional newlines are turned on, and all indentations are
    turned off. If NIL, never use miser mode.")
 (defvar *print-pprint-dispatch*
@@ -189,6 +189,45 @@ variable: an unreadable object representing the error is printed instead.")
         (*print-readably* nil))
     (stringify-object object)))
 
+;;; Estimate the number of chars in the printed representation of OBJECT.
+;;; The answer must be an overestimate or exact; never an underestimate.
+(declaim (inline approx-chars-in-repr))
+(defun approx-chars-in-repr (object base radix)
+  (declare (integer object)
+           ((integer 2 36) base))
+  ;; Round *PRINT-BASE* down to the nearest lower power-of-2, call that N,
+  ;; and "guess" that the one character can represent N bits.
+  ;; This is exact for bases which are exactly a power-of-2, or an overestimate
+  ;; otherwise, as mandated by the finite output stream.
+  (let* ((length (if radix 4 0))        ; #rNN or trailing decimal
+         (bits
+           (cond ((zerop object)
+                  (return-from approx-chars-in-repr (1+ length)))
+                 ((fixnump object)
+                  (cond ((minusp object) ; sign
+                         (incf length)
+                         ;; Do integer-length separately, on some
+                         ;; backends integer-length is better for
+                         ;; positive values
+                         (integer-length (- object)))
+                        (t
+                         (integer-length object))))
+                 (t
+                  (cond ((minusp object) ; sign
+                         (incf length)
+                         (sb-bignum::negative-bignum-abs-integer-length object))
+                        (t
+                         (sb-bignum:bignum-integer-length object)))))))
+    (+ length
+       (ceiling bits (aref #.(coerce
+                              ;; base 2 or base 3  = 1 bit per character
+                              ;; base 4 .. base 7  = 2 bits per character
+                              ;; base 8 .. base 15 = 3 bits per character, etc
+                              #(0 0 1 1 2 2 2 2 3 3 3 3 3 3 3 3
+                                4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 5 5 5 5 5)
+                              '(vector (unsigned-byte 8)))
+                           base)))))
+
 ;;; This produces the printed representation of an object as a string.
 ;;; The few ...-TO-STRING functions above call this.
 (defun stringify-object (object)
@@ -199,13 +238,15 @@ variable: an unreadable object representing the error is printed instead.")
        (if pretty
            (%with-output-to-string (stream)
               (sb-pretty:output-pretty-object stream fun object))
-           (let ((buffer-size (approx-chars-in-repr object)))
+           (let* ((radix *print-radix*)
+                  (base *print-base*)
+                  (buffer-size (approx-chars-in-repr object base radix)))
              (let* ((string (make-string buffer-size :element-type 'base-char
-                                         :initial-element (code-char 0)))
+                                                     :initial-element (code-char 0)))
                     (stream (%make-finite-base-string-output-stream string)))
                (declare (inline %make-finite-base-string-output-stream))
                (declare (dynamic-extent stream))
-               (output-integer object stream *print-base* *print-radix*)
+               (output-integer object stream base radix)
                ;; ASSUMPTION: we use pre-zeroed memory for unboxed objects.
                ;; So we can avoid calling %SHRINK-VECTOR, and instead directly
                ;; set the length.
@@ -216,30 +257,6 @@ variable: an unreadable object representing the error is printed instead.")
     (t
      (%with-output-to-string (stream)
        (output-object object stream)))))
-
-;;; Estimate the number of chars in the printed representation of OBJECT.
-;;; The answer must be an overestimate or exact; never an underestimate.
-(defun approx-chars-in-repr (object)
-  (declare (integer object))
-  ;; Round *PRINT-BASE* down to the nearest lower power-of-2, call that N,
-  ;; and "guess" that the one character can represent N bits.
-  ;; This is exact for bases which are exactly a power-of-2, or an overestimate
-  ;; otherwise, as mandated by the finite output stream.
-  (let ((bits-per-char
-         (aref #.(coerce
-                  ;; base 2 or base 3  = 1 bit per character
-                  ;; base 4 .. base 7  = 2 bits per character
-                  ;; base 8 .. base 15 = 3 bits per character, etc
-                  #(1 1 2 2 2 2 3 3 3 3 3 3 3 3
-                    4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 5 5 5 5 5)
-                  '(vector (unsigned-byte 8)))
-               (- *print-base* 2))))
-    (+ (if (minusp object) 1 0) ; leading sign
-       (if *print-radix* 4 0) ; #rNN or trailing decimal
-       (ceiling (if (fixnump object)
-                    sb-vm:n-positive-fixnum-bits
-                    (* (%bignum-length object) sb-bignum::digit-size))
-                bits-per-char))))
 
 ;;;; support for the PRINT-UNREADABLE-OBJECT macro
 
@@ -1051,6 +1068,26 @@ variable: an unreadable object representing the error is printed instead.")
         (incf length)))
     (write-char #\) stream)))
 
+;;; This printer control solves a problem as I'm trying to develop the change to allow
+;;; uninitialized dynamic-extent simple-vectors.  Among the problems are: (1) no existing
+;;; policy quality is the ideal gating factor for whether to allow uninitialized vectors:
+;;; it's not SAFETY because you might want safe code that deals with uninitialized vectors
+;;; and in fact you expressly want downstream consumers to -safely- fail. (2) we don't give
+;;; users a means to find bad code - #+ubsan was intended to do that, however, as with many
+;;; ambitious plans, it has sat by the wayside falling into disrepair. (3) the debugger can't
+;;; efficiently decide (or guess) whether each element of a vector has been initialized.
+;;;
+;;; A brute-force knob that actually helps is to disable printing of dynamic-extent vectors,
+;;; which offers a minor degree of salvation from read-before-write errors in the debugger
+;;; as a result of read-before-write bugs in user code. I claim that this only makes sense
+;;; to globally control; if you know that you have thread-local unprintable vectors,
+;;; why would you try to print them? Just don't do that.
+(sb-ext:define-load-time-global *inhibit-dx-simple-vector-print* nil)
+(defmacro maybe-uninitialized-dx-simple-vector-p (v)
+  `(and (simple-vector-p ,v)
+        (logtest (get-header-data ,v)
+                 (ash sb-vm::+vector-alloc-dynamic-extent-bit+ (- sb-vm:n-widetag-bits)))))
+
 (defmethod print-object ((vector vector) stream)
   (let ((readably *print-readably*))
     (flet ((cut-length ()
@@ -1075,6 +1112,8 @@ variable: an unreadable object representing the error is printed instead.")
                    (t
                     (write-string vector stream))))
             ((or (null (array-element-type vector))
+                 (and *inhibit-dx-simple-vector-print*
+                      (maybe-uninitialized-dx-simple-vector-p vector))
                  (not (or *print-array* readably)))
              (output-terse-array vector stream))
             ((bit-vector-p vector)
@@ -1322,23 +1361,29 @@ variable: an unreadable object representing the error is printed instead.")
 ;;;  if n-word-bytes = 4 then 8 * 4 = 32 characters
 ;;;  if n-word-bytes = 8 then 8 * 8 = 64 characters
 ;;; This allows for output in base 2 worst case.
-;;; We don't need a trailing null.
 (defmacro with-lisp-string-on-alien-stack ((string size-in-chars) &body body)
-  (let ((size-in-lispwords ; +2 words for lisp string header
-          (+ 2 (align-up (ceiling (symbol-value size-in-chars) sb-vm:n-word-bytes)
-                         2)))
-        (alien '#:a)
-        (sap '#:sap))
-    ;; +1 is for alignment if needed
+  (let* ((nchars (constant-form-value size-in-chars))
+         (size-in-lispwords
+          ;; 1+ is for the null. We don't _technically_ need it, but if somebody calls
+          ;; primitive-object-size, it's probably a bad idea for it to give a fictitious
+          ;; answer by over-reporting the size the string occupies in memory.
+          (+ (align-up (ceiling (1+ nchars) sb-vm:n-word-bytes) 2) sb-vm:vector-data-offset))
+         (alien '#:a)
+         (sap '#:sap))
+    ;; +1 is for alignment if needed. However, I think it is -never- needed.
+    ;; On all backends where we cons the array on the alien (C native) stack, the ABI requires
+    ;; that the stack be aligned to at *least* twice the machine's word size at all times.
+    ;; I don't feel like digging into authoritative sources - I'd rather leave the
+    ;; overalignment in place, it's only one word.
     `(with-alien ((,alien (array unsigned ,(1+ size-in-lispwords))))
        (let ((,sap (alien-sap ,alien)))
          (when (logtest (sap-int ,sap) sb-vm:lowtag-mask)
            (setq ,sap (sap+ ,sap sb-vm:n-word-bytes)))
          (setf (sap-ref-word ,sap 0) sb-vm:simple-base-string-widetag
-               (sap-ref-word ,sap sb-vm:n-word-bytes) (ash sb-vm:n-word-bits
-                                                           sb-vm:n-fixnum-tag-bits))
+               (sap-ref-word ,sap sb-vm:n-word-bytes) ,(ash nchars sb-vm:n-fixnum-tag-bits))
+         (setf (sap-ref-8 ,sap ,(+ (ash sb-vm:vector-data-offset sb-vm:word-shift) nchars)) 0)
          (let ((,string
-                (truly-the simple-base-string
+                (truly-the (simple-base-string ,nchars)
                            (%make-lisp-obj (logior (sap-int ,sap)
                                                    sb-vm:other-pointer-lowtag)))))
            ,@body)))))
@@ -1635,13 +1680,6 @@ variable: an unreadable object representing the error is printed instead.")
             #+long-float
             (long-float long-float-min-e))))
     (multiple-value-bind (f e) (integer-decode-float float)
-      ;; An extra step became necessary here for subnormals because the
-      ;; algorithm assumes that the fraction is left-aligned in a field
-      ;; that is FLOAT-DIGITS wide.
-      (when (< (float-precision float) float-digits)
-        (let ((shift (- float-digits (integer-length f))))
-          (setq f (ash f shift)
-                e (- e shift))))
       (let (;; FIXME: these even tests assume normal IEEE rounding
             ;; mode.  I wonder if we should cater for non-normal?
             (high-ok (evenp f))
@@ -1979,94 +2017,68 @@ variable: an unreadable object representing the error is printed instead.")
       (prin1 (fdefn-name fdefn) stream))))
 
 #+sb-simd-pack
-(defmethod print-object ((pack simd-pack) stream)
+(defun simd-pack-print (stream type tag pack multiplier)
+  (declare ((integer 0 8) multiplier)
+           ((integer 0 9) tag)
+           (notinline format))
   (cond ((and *print-readably* *read-eval*)
-         (format stream "#.(~S #b~3,'0b #x~16,'0X #x~16,'0X)"
-                 '%make-simd-pack
-                 (%simd-pack-tag pack)
-                 (%simd-pack-low pack)
-                 (%simd-pack-high pack)))
-        (*print-readably*
-         (print-not-readable-error pack stream))
+         (format stream "#.(~s-~a #b~3,'0b" 'sb-vm::%make type tag)
+         (loop for i below multiplier
+               do (format stream " #x~16,'0X" (sb-vm::%simd-pack-ref-64 pack i)))
+         (write-char #\) stream))
         (t
          (print-unreadable-object (pack stream)
-           (etypecase pack
-             ((simd-pack double-float)
-              (multiple-value-call #'format stream "~S~@{ ~,13E~}" 'simd-pack
-                (%simd-pack-doubles pack)))
-             ((simd-pack single-float)
-              (multiple-value-call #'format stream "~S~@{ ~,7E~}" 'simd-pack
-                (%simd-pack-singles pack)))
-             ((simd-pack (unsigned-byte 8))
-              (multiple-value-call #'format stream "~S~@{ ~3D~}" 'simd-pack
-                (%simd-pack-ub8s pack)))
-             ((simd-pack (unsigned-byte 16))
-              (multiple-value-call #'format stream "~S~@{ ~5D~}" 'simd-pack
-                (%simd-pack-ub16s pack)))
-             ((simd-pack (unsigned-byte 32))
-              (multiple-value-call #'format stream "~S~@{ ~10D~}" 'simd-pack
-                (%simd-pack-ub32s pack)))
-             ((simd-pack (unsigned-byte 64))
-              (multiple-value-call #'format stream "~S~@{ ~20D~}" 'simd-pack
-                (%simd-pack-ub64s pack)))
-             ((simd-pack (signed-byte 8))
-              (multiple-value-call #'format stream "~S~@{ ~4,@D~}" 'simd-pack
-                (%simd-pack-sb8s pack)))
-             ((simd-pack (signed-byte 16))
-              (multiple-value-call #'format stream "~S~@{ ~6,@D~}" 'simd-pack
-                (%simd-pack-sb16s pack)))
-             ((simd-pack (signed-byte 32))
-              (multiple-value-call #'format stream "~S~@{ ~11@D~}" 'simd-pack
-                (%simd-pack-sb32s pack)))
-             ((simd-pack (signed-byte 64))
-              (multiple-value-call #'format stream "~S~@{ ~20@D~}" 'simd-pack
-                (%simd-pack-sb64s pack))))))))
+           (princ type stream)
+           (macrolet ((simd-pack-case (&body cases)
+                        (let ((vector (make-list (length +simd-pack-element-types+))))
+                          (loop for (type . rest) in cases
+                                do (setf (elt vector (position type +simd-pack-element-types+ :test #'equal))
+                                         rest))
+                          `(load-time-value (vector ,@(apply #'append vector))))))
+             (let ((cases
+                     (simd-pack-case
+                      (double-float " ~,13E" 0 #'sb-vm::%simd-pack-ref-double "f64")
+                      (single-float " ~,7E" 1 #'sb-vm::%simd-pack-ref-single "f32")
+                      ((unsigned-byte 8) "~4D" 3 #'sb-vm::%simd-pack-ref-8 "u8")
+                      ((unsigned-byte 16) "~6D" 2 #'sb-vm::%simd-pack-ref-16 "u16")
+                      ((unsigned-byte 32) "~11D" 1 #'sb-vm::%simd-pack-ref-32 "u32")
+                      ((unsigned-byte 64) "~21D" 0 #'sb-vm::%simd-pack-ref-64 "u64")
+                      ((signed-byte 8) "~5@D" 3 #'sb-vm::%simd-pack-signed-ref-8 "s8")
+                      ((signed-byte 16) "~7@D" 2 #'sb-vm::%simd-pack-signed-ref-16 "s16")
+                      ((signed-byte 32) "~12@D" 1 #'sb-vm::%simd-pack-signed-ref-32 "s32")
+                      ((signed-byte 64) "~21@D" 0 #'sb-vm::%simd-pack-signed-ref-64 "s64"))))
+               (let* ((start (* tag 4))
+                      (format (aref cases start))
+                      (count-shift (aref cases (+ start 1)))
+                      (accessor (aref cases (+ start 2)))
+                      (type (aref cases (+ start 3)))
+                      (length (ash multiplier (truly-the (integer 0 3) count-shift))))
+                 (declare (notinline format))
+                 (format stream " ~a.~d" type length)
+                 (loop for i below length
+                       do (format stream format (funcall (truly-the function accessor) pack i))))))))))
+
+#+sb-simd-pack
+(defmethod print-object ((pack simd-pack) stream)
+  (simd-pack-print stream 'simd-pack (%simd-pack-tag pack) pack 2))
 
 #+sb-simd-pack-256
 (defmethod print-object ((pack simd-pack-256) stream)
-  (cond ((and *print-readably* *read-eval*)
-         (format stream "#.(~S #b~3,'0B #x~16,'0D #x~16,'0D #x~16,'0D #x~16,'0D)"
-                 '%make-simd-pack-256
-                 (%simd-pack-256-tag pack)
-                 (%simd-pack-256-0 pack)
-                 (%simd-pack-256-1 pack)
-                 (%simd-pack-256-2 pack)
-                 (%simd-pack-256-3 pack)))
-        (*print-readably*
-         (print-not-readable-error pack stream))
-        (t
-         (print-unreadable-object (pack stream)
-           (etypecase pack
-             ((simd-pack-256 double-float)
-              (multiple-value-call #'format stream "~S~@{ ~,13E~}" 'simd-pack-256
-                (%simd-pack-256-doubles pack)))
-             ((simd-pack-256 single-float)
-              (multiple-value-call #'format stream "~S~@{ ~,7E~}" 'simd-pack-256
-                (%simd-pack-256-singles pack)))
-             ((simd-pack-256 (unsigned-byte 8))
-              (multiple-value-call #'format stream "~S~@{ ~3D~}" 'simd-pack-256
-                (%simd-pack-256-ub8s pack)))
-             ((simd-pack-256 (unsigned-byte 16))
-              (multiple-value-call #'format stream "~S~@{ ~5D~}" 'simd-pack-256
-                (%simd-pack-256-ub16s pack)))
-             ((simd-pack-256 (unsigned-byte 32))
-              (multiple-value-call #'format stream "~S~@{ ~10D~}" 'simd-pack-256
-                (%simd-pack-256-ub32s pack)))
-             ((simd-pack-256 (unsigned-byte 64))
-              (multiple-value-call #'format stream "~S~@{ ~20D~}" 'simd-pack-256
-                (%simd-pack-256-ub64s pack)))
-             ((simd-pack-256 (signed-byte 8))
-              (multiple-value-call #'format stream "~S~@{ ~4@D~}" 'simd-pack-256
-                (%simd-pack-256-sb8s pack)))
-             ((simd-pack-256 (signed-byte 16))
-              (multiple-value-call #'format stream "~S~@{ ~6@D~}" 'simd-pack-256
-                (%simd-pack-256-sb16s pack)))
-             ((simd-pack-256 (signed-byte 32))
-              (multiple-value-call #'format stream "~S~@{ ~11@D~}" 'simd-pack-256
-                (%simd-pack-256-sb32s pack)))
-             ((simd-pack-256 (signed-byte 64))
-              (multiple-value-call #'format stream "~S~@{ ~20@D~}" 'simd-pack-256
-                (%simd-pack-256-sb64s pack))))))))
+  (simd-pack-print stream 'simd-pack-256 (%simd-pack-256-tag pack) pack 4))
+
+#+sb-simd-pack-512
+(defmethod print-object ((pack simd-pack-512) stream)
+  (simd-pack-print stream 'simd-pack-512 (%simd-pack-512-tag pack) pack 8))
+
+#+sb-simd-pack-512
+(defmethod print-object ((mask simd-pack-512-mask) stream)
+  (let ((value (%simd-pack-512-mask-value mask)))
+    (cond ((and *print-readably* *read-eval*)
+           (format stream "#.(~S #x~16,'0X)" '%make-simd-pack-512-mask value))
+          (t
+           (print-unreadable-object (mask stream)
+             (format stream "~S ~20D" 'simd-pack-512-mask value))))))
+
 
 ;;;; functions
 
@@ -2084,16 +2096,21 @@ variable: an unreadable object representing the error is printed instead.")
     (when (unprintable-instance-p object)
       (return-from print-object
         (print-unreadable-object (object stream :type t :identity t)))))
-  (let* ((name (%fun-name object))
+  (let* ((unencapsulated (sb-ext:unencapsulated-function object))
+         (name (%fun-name unencapsulated))
          (proper-name-p (and (legal-fun-name-p name) (fboundp name)
                              (eq (fdefinition name) object))))
     ;; ":TYPE T" is no good, since CLOSURE doesn't have full-fledged status.
     (print-unreadable-object (object stream :identity (not proper-name-p))
-      (format stream "~A~@[ ~S~]"
-              ;; CLOSURE and SIMPLE-FUN should print as #<FUNCTION>
+      (format stream "~A~@[ ~S~]~:[ ENCAPSULATED~;~]"
+              ;; CLOSURE and SIMPLE-FUN should print as #<FUNCTION>,
               ;; but anything else prints as its exact type.
-              (if (funcallable-instance-p object) (type-of object) 'function)
-              name))))
+              (if (or (funcallable-instance-p object)
+                      (typep object 'sb-kernel:interpreted-function))
+                  (type-of object)
+                  'function)
+              name
+              (eq unencapsulated object)))))
 
 ;;;; catch-all for unknown things
 

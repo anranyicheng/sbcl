@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -62,12 +62,121 @@
                           ptr cons-cdr-slot list-pointer-lowtag))))
              (move result res))))))
 
+(define-vop (list-copier-helper)
+  (:translate list-copier-helper)
+  (:args (list :scs (descriptor-reg) :target input))
+  (:results (remaining-input :scs (descriptor-reg))
+            (new-list-head :scs (descriptor-reg))
+            (new-list-tail :scs (descriptor-reg)))
+  (:temporary (:sc descriptor-reg :from (:argument 0) :to (:result 0)
+               :target remaining-input) input)
+  (:temporary (:sc non-descriptor-reg) freeptr limit head last car)
+  (:temporary (:sc non-descriptor-reg :offset lr-offset) lr)
+  (:node-var node)
+  (:generator 0
+    (move input list)
+    (let* ((systemp (system-tlab-p 0 node))
+           (tlab (if systemp thread-sys-cons-tlab-slot thread-cons-tlab-slot))
+           (fallback (gen-label)))
+      (pseudo-atomic (lr :sync nil)
+        (inst ldp freeptr limit (@ thread-tn (* n-word-bytes tlab)))
+        (inst cmp freeptr limit)
+        (inst b :hs fallback)
+        (move head freeptr)
+        (move last freeptr)
+        LOOP
+        (inst add freeptr freeptr (* cons-size n-word-bytes))
+        COPY
+        (loadw car input cons-car-slot list-pointer-lowtag)
+        (loadw input input cons-cdr-slot list-pointer-lowtag)
+        ;; Test (consp input): Z=1 (:eq) if NIL or non-list atom, Z=0 (:ne) if cons.
+        (inst and tmp-tn input lowtag-mask)
+        (inst cmp tmp-tn list-pointer-lowtag)
+        (inst ccmp input null-tn :eq 4)
+        (inst b :eq TERMINATE)
+        (inst cmp freeptr limit)
+        (inst b :hs PARTIAL)
+        (inst add tmp-tn freeptr list-pointer-lowtag)
+        (inst stp car tmp-tn (@ last))
+        (move last freeptr)
+        (inst b LOOP)
+        (assemble (:elsewhere)
+          (emit-label FALLBACK)
+          (inst mov tmp-tn (* cons-size n-word-bytes))
+          (invoke-asm-routine (if systemp 'sys-list-alloc-tramp 'list-alloc-tramp) lr)
+          (move head tmp-tn)
+          (move last tmp-tn)
+          (inst ldp freeptr limit (@ thread-tn (* n-word-bytes tlab)))
+          (inst b COPY))
+        PARTIAL
+        ;; Plop a 0 in the CDR of LAST, and return the remainder of the input.
+        (inst stp car zr-tn (@ last))
+        (move remaining-input input)
+        (inst b OUT)
+        TERMINATE
+        (inst stp car input (@ last))
+        (move remaining-input null-tn)
+        OUT
+        (storew freeptr thread-tn tlab)
+        (inst add new-list-head head list-pointer-lowtag)
+        (inst add new-list-tail last list-pointer-lowtag)))))
+
+(define-vop (list-reverse-helper)
+  (:translate list-reverse-helper)
+  (:args (list :scs (descriptor-reg) :target input)
+         (tail :scs (descriptor-reg any-reg) :target acc))
+  (:results (remaining-input :scs (descriptor-reg))
+            (result :scs (descriptor-reg)))
+  (:temporary (:sc descriptor-reg :from (:argument 0) :to (:result 0)
+               :target remaining-input) input)
+  (:temporary (:sc descriptor-reg :from (:argument 1) :to (:result 1)
+               :target result) acc)
+  (:temporary (:sc non-descriptor-reg) freeptr limit car)
+  (:temporary (:sc non-descriptor-reg :offset lr-offset) lr)
+  (:node-var node)
+  (:generator 0
+    (move input list)
+    (move acc tail)
+    (let* ((systemp (system-tlab-p 0 node))
+           (tlab (if systemp thread-sys-cons-tlab-slot thread-cons-tlab-slot))
+           (fallback (gen-label)))
+      (pseudo-atomic (lr :sync nil)
+        (inst ldp freeptr limit (@ thread-tn (* n-word-bytes tlab)))
+        (inst cmp freeptr limit)
+        (inst b :hs fallback)
+        LOOP
+        (loadw car input cons-car-slot list-pointer-lowtag)
+        (loadw input input cons-cdr-slot list-pointer-lowtag)
+        (inst stp car acc (@ freeptr (* cons-size n-word-bytes) :post-index))
+        (inst add-sub acc freeptr (- list-pointer-lowtag (* cons-size n-word-bytes)))
+        CHECK
+        ;; Test (consp input): Z=1 (:eq) if NIL or non-list atom, Z=0 (:ne) if cons.
+        (inst and tmp-tn input lowtag-mask)
+        (inst cmp tmp-tn list-pointer-lowtag)
+        (inst ccmp input null-tn :eq 4)
+        (inst b :eq DONE)
+        (inst cmp freeptr limit)
+        (inst b :lo LOOP)
+        (assemble (:elsewhere)
+          (emit-label FALLBACK)
+          (inst mov tmp-tn (* cons-size n-word-bytes))
+          (invoke-asm-routine (if systemp 'sys-list-alloc-tramp 'list-alloc-tramp) lr)
+          (loadw car input cons-car-slot list-pointer-lowtag)
+          (loadw input input cons-cdr-slot list-pointer-lowtag)
+          (inst stp car acc (@ tmp-tn))
+          (inst add acc tmp-tn list-pointer-lowtag)
+          (inst ldp freeptr limit (@ thread-tn (* n-word-bytes tlab)))
+          (inst b CHECK))
+        DONE
+        (storew freeptr thread-tn tlab)
+        (move remaining-input input)
+        (move result acc)))))
+
 (define-vop ()
   (:translate unaligned-dx-cons)
   (:args (car))
   (:results (result :scs (descriptor-reg)))
   (:ignore car)
-  (:policy :fast-safe)
   (:generator 0
     (inst str null-tn (@ csp-tn n-word-bytes :post-index))
     (inst add-sub result csp-tn (- list-pointer-lowtag (* cons-size n-word-bytes)))))
@@ -79,7 +188,6 @@
   (:temporary (:sc non-descriptor-reg) temp)
   (:temporary (:scs (non-descriptor-reg) :offset lr-offset) lr)
   (:results (result :scs (descriptor-reg) :from :argument))
-  (:policy :fast-safe)
   (:translate make-fdefn)
   (:generator 37
     (with-fixed-allocation (result lr fdefn-widetag fdefn-size)
@@ -166,7 +274,7 @@
     ;; Allocate the object and set its header
     (pseudo-atomic (lr)
       (allocation nil bytes lowtag result :flag-tn lr)
-      (storew header result 0 lowtag))))
+      (storew header tmp-tn))))
 
 #+(and sb-xc-host immobile-space)
 (define-vop (alloc-immobile-fixedobj)

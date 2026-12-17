@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -69,32 +69,63 @@
 (define-move-vop move-arg :move-arg
   (character-reg) (any-reg descriptor-reg))
 
+;;; Exploit the fact that the MSB of character-widetag is 0 and that n-fixnum-tag-bits is 1
+(eval-when (:compile-toplevel)
+  (assert (not (logbitp 7 character-widetag))))
+
 ;;;; Other operations:
 (define-vop (char-code)
   (:translate char-code)
-  (:policy :fast-safe)
-  (:args (ch :scs (character-reg)))
+  (:args (ch :scs (character-reg any-reg)
+             :sc-costs (any-reg 1)))
   (:arg-types character)
-  (:results (res :scs (any-reg)))
+  (:results (res :scs (any-reg unsigned-reg signed-reg)
+                 :sc-costs (any-reg 1)))
   (:result-types positive-fixnum)
   (:generator 1
-    (inst lsl res ch n-fixnum-tag-bits)))
+    (sc-case ch
+      (any-reg
+       (sc-case res
+         (any-reg
+          (inst lsr res ch (- n-widetag-bits n-fixnum-tag-bits)))
+         (t
+          (inst lsr res ch n-widetag-bits))))
+      (t
+       (sc-case res
+         (any-reg
+          (inst lsl res ch n-fixnum-tag-bits))
+         (t
+          (move res ch)))))))
 
 (define-vop (code-char)
   (:translate code-char)
-  (:policy :fast-safe)
-  (:args (code :scs (any-reg)))
+  (:args (code :scs (any-reg signed-reg unsigned-reg)
+               :sc-costs (any-reg 1)))
   (:arg-types positive-fixnum)
-  (:results (res :scs (character-reg)))
+  (:results (res :scs (character-reg any-reg)
+                 :sc-costs (any-reg 1)))
   (:result-types character)
   (:generator 1
-    (inst lsr res code n-fixnum-tag-bits)))
+    (sc-case code
+      (any-reg
+       (sc-case res
+         (any-reg
+          (inst lsl res code (- n-widetag-bits n-fixnum-tag-bits))
+          (inst add res res character-widetag))
+         (t
+          (inst lsr res code n-fixnum-tag-bits))))
+      (t
+       (sc-case res
+         (any-reg
+          (inst lsl res code n-widetag-bits)
+          (inst add res res character-widetag))
+         (t
+          (move res code)))))))
 
 (define-vop (character-compare)
   (:args (x :scs (character-reg any-reg))
          (y :scs (character-reg any-reg)))
   (:arg-types character character)
-  (:policy :fast-safe)
   (:note "inline comparison")
   (:variant-vars invert-condition)
   (:vop-var vop)
@@ -115,16 +146,16 @@
             (change-vop-flags vop invert-condition))
           (inst cmp y (asr x 8))))))))
 
-(define-vop (fast-char=/character character-compare)
+(define-vop (char=/character character-compare)
   (:translate char=)
   (:conditional :eq))
 
-(define-vop (fast-char>/character character-compare)
+(define-vop (char>/character character-compare)
   (:translate char>)
   (:conditional :gt)
   (:variant '(:lt)))
 
-(define-vop (fast-char</character character-compare)
+(define-vop (char</character character-compare)
   (:translate char<)
   (:conditional :lt)
   (:variant '(:gt)))
@@ -137,20 +168,19 @@
   (:args (x :scs (character-reg)))
   (:arg-types character (:constant (satisfies char-immediate-p)))
   (:info y)
-  (:policy :fast-safe)
   (:note "inline constant comparison")
   (:generator 2
     (inst cmp x (char-code y))))
 
-(define-vop (fast-char=/character/c character-compare/c)
+(define-vop (char=/character/c character-compare/c)
   (:translate char=)
   (:conditional :eq))
 
-(define-vop (fast-char>/character/c character-compare/c)
+(define-vop (char>/character/c character-compare/c)
   (:translate char>)
   (:conditional :gt))
 
-(define-vop (fast-char</character/c character-compare/c)
+(define-vop (char</character/c character-compare/c)
   (:translate char<)
   (:conditional :lt))
 
@@ -161,7 +191,6 @@
   (:translate base-char-p)
   (:temporary (:sc unsigned-reg :from (:argument 0)) temp)
   (:conditional :eq)
-  (:policy :fast-safe)
   (:generator 4
     (inst and temp value (lognot #x7F00))
     (inst cmp temp character-widetag)))
@@ -172,7 +201,6 @@
   (:arg-types character)
   (:translate base-char-p)
   (:conditional :eq)
-  (:policy :fast-safe)
   (:generator 3
     (inst tst value (lognot #x7FFF))))
 
@@ -182,32 +210,5 @@
   (:arg-types character)
   (:translate base-char-p)
   (:conditional :lt)
-  (:policy :fast-safe)
   (:generator 2
     (inst cmp value base-char-code-limit)))
-
-(defoptimizer (sb-c::vop-optimize move-to-character) (vop)
-  (when (sb-c:next-vop-is vop 'char-code)
-    (sb-c:replace-vops 2 vop 'tagged-char-code)))
-
-;;; Exploit the fact that the MSB of character-widetag is 0 and that n-fixnum-tag-bits is 1.
-(eval-when (:compile-toplevel)
-  (assert (not (logbitp 7 character-widetag))))
-(define-vop (tagged-char-code)
-  (:args (x :scs (any-reg descriptor-reg)))
-  (:results (y :scs (any-reg descriptor-reg)))
-  (:note "character untagging")
-  (:generator 1
-    (inst lsr y x (- n-widetag-bits n-fixnum-tag-bits))))
-
-(defoptimizer (sb-c::vop-optimize code-char) (vop)
-  (when (sb-c:next-vop-is vop 'move-from-character)
-    (sb-c:replace-vops 2 vop 'tagged-code-char)))
-
-(define-vop (tagged-code-char)
-  (:args (x :scs (any-reg descriptor-reg)))
-  (:results (y :scs (any-reg descriptor-reg)))
-  (:note "character tagging")
-  (:generator 1
-    (inst lsl y x (- n-widetag-bits n-fixnum-tag-bits))
-    (inst add y y character-widetag)))

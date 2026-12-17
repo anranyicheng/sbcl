@@ -30,7 +30,7 @@
   (:report (lambda (condition stream)
              (handler-case
                  (format stream "~@<The slot ~/sb-ext:print-symbol-with-prefix/ ~
-                         is unbound in the object ~A.~@:>"
+                         is unbound in the object ~S.~@:>"
                          (cell-error-name condition)
                          (unbound-slot-instance condition))
                (serious-condition ()
@@ -57,7 +57,7 @@
 
 (declaim (inline standard-instance-access
                  (setf standard-instance-access)
-                 (cas stadard-instance-access)
+                 (cas standard-instance-access)
                  funcallable-standard-instance-access
                  (setf funcallable-standard-instance-access)
                  (cas funcallable-standard-instance-access)))
@@ -84,7 +84,7 @@
 
 ;;;; SLOT-VALUE, (SETF SLOT-VALUE), SLOT-BOUNDP, SLOT-MAKUNBOUND
 
-;;; Structure-slot-value is usually faster than our litle chunks of code that are
+;;; Structure-slot-value is usually faster than our little chunks of code that are
 ;;; automatically cobbled together for SLOT-VALUE on an unknown type but constant slot name.
 ;;; While the global generic for a specific slot might only need to invoke a type-check,
 ;;; the dispatch function is not faster than this, if even as fast.

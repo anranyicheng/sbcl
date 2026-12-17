@@ -13,7 +13,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -44,7 +44,6 @@
 #include <unistd.h>
 #include <linux/version.h>
 
-#include "validate.h"
 #include "thread.h"
 #include "gc.h"
 #include <fcntl.h>
@@ -275,17 +274,6 @@ int os_preinit(char *argv[], char *envp[])
  * page fault on this OS.
  */
 static void
-fallback_sigsegv_handler(__attribute__((unused)) int signal,
-                         siginfo_t *info, os_context_t *context)
-{
-    // This calls corruption_warning_and_maybe_lose.
-    lisp_memory_fault_error(context, arch_get_bad_addr(signal, info, context));
-}
-
-void (*sbcl_fallback_sigsegv_handler)  // Settable by user.
-       (int, siginfo_t*, os_context_t*) = fallback_sigsegv_handler;
-
-static void
 sigsegv_handler(int signal, siginfo_t *info, os_context_t *context)
 {
     os_vm_address_t addr = arch_get_bad_addr(signal, info, context);
@@ -310,8 +298,7 @@ sigsegv_handler(int signal, siginfo_t *info, os_context_t *context)
 #ifdef LISP_FEATURE_SYSTEM_TLABS
     if (diagnose_arena_fault(context, addr)) return;
 #endif
-    if (!handle_guard_page_triggered(context, addr))
-            sbcl_fallback_sigsegv_handler(signal, info, context);
+    handle_guard_or_memfault(signal, info, context, addr);
 }
 
 void interrupt_handle_now_handler(int signal, siginfo_t *info, os_context_t *context);

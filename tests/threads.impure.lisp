@@ -20,6 +20,21 @@
 
 (setf sb-unix::*on-dangerous-wait* :error)
 
+(with-test (:name :custom-stack-size :skipped-on (:not :sb-thread)
+            :broken-on (not :c-stack-is-control-stack)
+            :fails-on :win32)
+  (let ((old-size (extern-alien "thread_control_stack_size" unsigned-int))
+        (new-size 131072))
+    (setf (extern-alien "thread_control_stack_size" unsigned-int) new-size)
+    (let* ((thr
+            (make-thread
+             (lambda ()
+               (list (sb-vm::current-thread-offset-sap sb-vm::thread-control-stack-start-slot)
+                     (sb-vm::current-thread-offset-sap sb-vm::thread-control-stack-end-slot))))))
+      (setf (extern-alien "thread_control_stack_size" unsigned-int) old-size)
+      (let ((result (join-thread thr)))
+        (assert (<= (sap- (cadr result) (car result)) new-size))))))
+
 (with-test (:name (:threads :trivia))
   (assert (eq *current-thread*
               (find (thread-name *current-thread*) (list-all-threads)
@@ -135,24 +150,6 @@
     symbol-value)
   (def (cas :svref/0) (vector 0 nil) incf-svref/0 (lambda (x) (svref x 0)))
   (def (cas :svref/1) (vector nil 0) incf-svref/1 (lambda (x) (svref x 1))))
-
-(with-test (:name (:threads :more-trivia))
-  (let ((old-threads (list-all-threads))
-        (thread (make-thread
-                 (lambda ()
-                   ;; I honestly have no idea what this is testing.
-                   ;; It seems to be nothing more than an implementation change detector test.
-                   (assert (sb-thread::avl-find
-                            (sb-thread::thread-primitive-thread sb-thread:*current-thread*)
-                            sb-thread::*all-threads*))
-                   (sleep 2))))
-        (new-threads (list-all-threads)))
-    (assert (thread-alive-p thread))
-    ;; there is no order guarantee
-    ;;(assert (eq thread (first new-threads)))
-    (assert (= (1+ (length old-threads)) (length new-threads)))
-    (sleep 3)
-    (assert (not (thread-alive-p thread)))))
 
 (with-test (:name (join-thread :abort :default))
   (let* ((sym (gensym))

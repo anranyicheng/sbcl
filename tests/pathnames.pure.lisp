@@ -518,7 +518,7 @@
           ;; no error is signalled. The dilemma here is "what is the
           ;; correct result when defaults is a _file_, not a
           ;; directory". Currently (0.8.10.73) we get #P"foo" here (as
-          ;; opposed to eg. #P"/path/to/current/foo"), which is
+          ;; opposed to e.g. #P"/path/to/current/foo"), which is
           ;; possibly mildly surprising but probably conformant.
           (assert (parse-namestring "foo" nil f)))))
 
@@ -1055,3 +1055,13 @@
     (assert (not (pathname-type (pathname "^^^.abc")))))
   (let ((p #-win32 #p"a*\\.c" #+win32 #p"a*^.c"))
     (assert (equal (pathname (namestring p)) p))))
+
+(with-test (:name :parse-namestring-start)
+  (multiple-value-bind (path pos)
+      (parse-namestring "abc/def" nil #p"" :start 3)
+    (assert (equal path #p"/def"))
+    (assert (eql pos 7)))
+  (multiple-value-bind (path pos)
+      (sb-ext:parse-native-namestring "abc/def" nil #p"" :start 3)
+    (assert (equal path #p"/def"))
+    (assert (eql pos 7))))

@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -18,8 +18,7 @@
   ;; Compilation to memory stores each toplevel form given to %COMPILE.
   ;; That form can generate multiple functions, and those functions can
   ;; be in one or more code components. They all point at the same form.
-  form
-  (function nil :read-only t))
+  form)
 
 ;;; FIXME: There are an awful lot of package prefixes in this code.
 ;;; Couldn't we have SB-DI use the SB-C and SB-VM packages?
@@ -200,7 +199,7 @@
   (print-unreadable-object (debug-var stream :type t :identity t)
     (format stream
             "~A:~A ~W"
-            (sb-xc:package-name (debug-var-package debug-var))
+            (acond ((debug-var-package debug-var) (sb-xc:package-name it)) (t "#"))
             (debug-var-name debug-var)
             (debug-var-id debug-var))))
 
@@ -277,7 +276,7 @@
     (prin1 (debug-block-fun-name obj) str)))
 
 (setf (documentation 'debug-block-successors 'function)
-  "Returns the list of possible code-locations where execution may continue
+  "Return the list of possible code-locations where execution may continue
    when the basic-block represented by debug-block completes its execution.")
 
 (setf (documentation 'debug-block-elsewhere-p 'function)
@@ -509,6 +508,13 @@
   (kind :unparsed :type (or (member :unparsed) sb-c::location-kind))
   (step-info :unparsed :type (or (member :unparsed) simple-string))
   (context :unparsed))
+
+;;; Whether the compiler inserted step information at CODE-LOCATION
+;;; for the stepper to look at.
+(defun code-location-steppable-p (code-location)
+  (and (typep code-location 'compiled-code-location)
+       (let ((info (compiled-code-location-step-info code-location)))
+         (and (stringp info) (plusp (length info))))))
 
 ;;;; frames
 
@@ -527,10 +533,17 @@
   ;; * For backends without LRA: one boxed constant holds the code
   ;;   object to which to return, one holds the displacement into that
   ;;   object.
-  ;; All backends have an additional slot to hold the cookie.
-  (+ code-constants-offset 3))
+  ;; All backends have an additional slot to hold the cookie, and one
+  ;; to hold the :FUN-END breakpoints whose hooks the trap invokes.
+  (+ code-constants-offset 4))
 (defconstant real-lra-slot code-constants-offset)
 (defconstant cookie-slot (+ code-constants-offset 2))
+(defconstant bpt-lra-breakpoints-slot (+ code-constants-offset 3))
+
+(define-load-time-global *breakpoint-datas-lock*
+    (sb-thread:make-mutex :name "breakpoint data"))
+(define-load-time-global *bpt-lras* '())
+(declaim (list *bpt-lras*))
 
 (declaim (inline control-stack-pointer-valid-p))
 (defun control-stack-pointer-valid-p (x &optional (aligned t))
@@ -835,7 +848,7 @@
 (defun (setf frame-saved-lra) (new-lra frame debug-fun)
   (sub-set-debug-var-slot
    (frame-pointer frame)
-   (return-pc-offset-for-location debug-fun (frame-code-location frame))
+   (return-pc-offset-for-location debug-fun frame)
    #+c-stack-is-control-stack new-lra
    #-c-stack-is-control-stack (%make-lisp-obj (sap-int new-lra))
    (compiled-frame-escaped frame))
@@ -875,6 +888,59 @@
         (format nil "foreign function: ~A" name)
         (format nil "foreign function: #x~X" (sap-int sap)))))
 
+;;; Resolve the DEBUG-FUN of the function the call instruction at
+;;; PC-OFFSET in the code component CODE calls, given the register
+;;; CONTEXT at the trap. NIL when the callee is a static function or
+;;; an assembly routine, which has no debug fun of its own, or when
+;;; the call instruction has a target the decoder cannot resolve.
+(defun call-site-target-debug-fun (code pc-offset context)
+  (let* ((breakpoint-data (breakpoint-data code pc-offset nil))
+         (target (context-call-site-target
+                  context
+                  ;; If there is a breakpoint set at the location,
+                  ;; get the real call instruction.
+                  (and breakpoint-data
+                       (breakpoint-data-instruction breakpoint-data))))
+         (callee-code (and target (code-header-from-pc target)))
+         (debug-fun (and callee-code
+                         (debug-fun-from-pc
+                          callee-code
+                          (with-pinned-objects (callee-code)
+                            (sap- target
+                                  (code-instructions callee-code)))))))
+    (cond ((null debug-fun) nil)
+          ((eq (debug-fun-kind debug-fun) :external)
+           (fun-debug-fun (debug-fun-fun debug-fun)))
+          ((bogus-debug-fun-p debug-fun)
+           nil)
+          (t debug-fun))))
+
+;;; Return the frame pointer the local call at PC-OFFSET in CODE passes
+;;; to its callee, interrupted at the call site in the context ESCAPED
+;;; with FP already pointing at the callee's new frame.  It is in the
+;;; callee's OLD-FP location, a register unless the callee keeps it in
+;;; its frame.
+#-fp-and-pc-standard-save
+(defun local-call-passed-fp (fp code pc-offset escaped)
+  (let ((callee (ignore-errors
+                 (call-site-target-debug-fun code pc-offset escaped))))
+    (if (compiled-debug-fun-p callee)
+        (get-lisp-obj-address
+         (sub-access-debug-var-slot
+          fp
+          (sb-c::compiled-debug-fun-old-fp
+           (compiled-debug-fun-compiler-debug-fun callee))
+          escaped))
+        (sap-ref-word fp (* sb-vm:ocfp-save-offset sb-vm:n-word-bytes)))))
+
+;;; Return the offset of the point a call returns to in its code, given
+;;; the offset of its LRA there.
+(declaim (inline lra-return-pc-offset))
+(defun lra-return-pc-offset (pc-offset)
+  ;; The SPARC returns past the JMPL whose address the LRA is, and its
+  ;; delay slot.
+  (+ pc-offset #+sparc 8 #-sparc 0))
+
 ;;; This returns a frame for the one existing in time immediately
 ;;; prior to the frame referenced by current-fp. This is current-fp's
 ;;; caller or the next frame down the control stack. If there is no
@@ -897,38 +963,71 @@
              (when (and (code-component-p code)
                         (eq (%code-debug-info code) :bpt-lra))
                ;; If :bpt-lra grab the real lra.
-               (setq pc-offset (code-header-ref code (1+ real-lra-slot)))
+               (setq pc-offset (lra-return-pc-offset
+                                (code-header-ref code (1+ real-lra-slot))))
                (setq code (code-header-ref code real-lra-slot))
                (aver code)))
             ((not escaped)
              (multiple-value-setq (pc-offset code)
                (compute-lra-data-from-pc ra))
-             (unless code
-               (setf code :foreign-function
-                     pc-offset 0))))
-      (let ((d-fun (case code
-                     (:undefined-function
-                      (make-bogus-debug-fun
-                       "undefined function"))
-                     (:foreign-function
-                      (make-bogus-debug-fun
-                       (foreign-function-backtrace-name ra)))
-                     ((nil)
-                      (make-bogus-debug-fun
-                       "bogus stack frame"))
-                     (t
-                      (debug-fun-from-pc code pc-offset
-                                         ;; Assembly routines share the frame
-                                         ;; but still use call/return,
-                                         ;; and debug-fun-from-pc will
-                                         ;; match the correct location
-                                         ;; if it's at the end of a
-                                         ;; debug-fun
-                                         (unless assembly-routine-p
-                                           escaped))))))
-        (make-compiled-frame caller up-frame d-fun
-                             (code-location-from-pc d-fun pc-offset
-                                                    escaped)
+             (cond ((not code)
+                    (setf code :foreign-function
+                          pc-offset 0))
+                   ((and (code-component-p code)
+                         (eq (%code-debug-info code) :bpt-lra))
+                    (setq pc-offset (lra-return-pc-offset
+                                     (code-header-ref code (1+ real-lra-slot)))
+                          code (code-header-ref code real-lra-slot)))
+                   (t
+                    (setq pc-offset (lra-return-pc-offset pc-offset))))))
+      (let* ((d-fun (case code
+                      (:undefined-function
+                       (make-bogus-debug-fun
+                        "undefined function"))
+                      (:foreign-function
+                       (make-bogus-debug-fun
+                        (foreign-function-backtrace-name ra)))
+                      ((nil)
+                       (make-bogus-debug-fun
+                        "bogus stack frame"))
+                      (t
+                       (debug-fun-from-pc code pc-offset
+                                          ;; Assembly routines share the frame
+                                          ;; but still use call/return,
+                                          ;; and debug-fun-from-pc will
+                                          ;; match the correct location
+                                          ;; if it's at the end of a
+                                          ;; debug-fun
+                                          (unless assembly-routine-p
+                                            escaped)))))
+             (loc (code-location-from-pc d-fun pc-offset escaped))
+             (kind (and escaped
+                        (compiled-debug-fun-p d-fun)
+                        (not (code-location-unknown-p loc))
+                        (code-location-kind loc)))
+             ;; Interrupted at the call site of a full or a local call,
+             ;; the frame pointer already points at the callee's new
+             ;; frame; ours is where the call passes it to the callee.
+             (caller
+               (case kind
+                 ((:call-site :local-call-site)
+                  (int-sap
+                   ;; The new frame's OCFP slot.
+                   #+(or x86 x86-64)
+                   (sap-ref-word caller
+                                 (sb-vm::frame-byte-offset sb-vm:ocfp-save-offset))
+                   #+(or arm arm64)
+                   (sap-ref-word caller
+                                 (* sb-vm:ocfp-save-offset sb-vm:n-word-bytes))
+                   #-(or x86 x86-64 arm arm64)
+                   (if (eq kind :local-call-site)
+                       (local-call-passed-fp caller code pc-offset escaped)
+                       ;; A full call passes it in the OCFP register
+                       ;; here, and the callee stores it in its frame
+                       ;; itself.
+                       (context-register escaped sb-vm::ocfp-offset))))
+                 (t caller))))
+        (make-compiled-frame caller up-frame d-fun loc
                              (if up-frame (1+ (frame-number up-frame)) 0)
                              ;; If we have an interrupt-context that's not on
                              ;; our stack at all, and we're computing the
@@ -1289,7 +1388,6 @@
     (bogus-debug-fun
      (bogus-debug-fun-%name debug-fun))))
 
-(sb-impl:define-thread-local *current-internal-error* nil)
 (defun interrupted-frame-error (frame &aux (err *current-internal-error*))
   (when (and err
              (compiled-frame-p frame)
@@ -1339,13 +1437,13 @@
                  (lambda (x)
                    (and (sb-c::compiled-debug-fun-p x)
                         (equal (sb-c::compiled-debug-fun-name x) name)
-                        (eq (sb-c::compiled-debug-fun-kind x) nil)))
+                        (member (sb-c::compiled-debug-fun-kind x) '(nil :closure))))
                  (get-debug-info-fun-map
                   (%code-debug-info component)))))
       (cond (res
              (make-compiled-debug-fun res component))
             ((null local-name)
-             ;; KLUDGE: comment from CMU CL:
+             ;; KLUDGE: comment from CMUCL:
              ;;   This used to be the non-interpreted branch, but
              ;;   William wrote it to return the debug-fun of fun's XEP
              ;;   instead of fun's debug-fun. The above code does this
@@ -1363,8 +1461,10 @@
   ;; declamation, not just a doc string
   (etypecase debug-fun
     (compiled-debug-fun
-     (sb-c::compiled-debug-fun-kind
-      (compiled-debug-fun-compiler-debug-fun debug-fun)))
+     (let ((kind (sb-c::compiled-debug-fun-kind
+                  (compiled-debug-fun-compiler-debug-fun debug-fun))))
+       (unless (eq kind :closure)
+         kind)))
     (bogus-debug-fun
      nil)))
 
@@ -1382,13 +1482,13 @@
   (let ((vars (ambiguous-debug-vars debug-fun (symbol-name symbol)))
         (package (and (sb-xc:symbol-package symbol)
                       (sb-xc:package-name (sb-xc:symbol-package symbol)))))
-    (delete-if (if (stringp package)
-                   (lambda (var)
-                     (let ((p (sb-xc:package-name (debug-var-package var))))
+    (delete-if (lambda (var)
+                 (let* ((var-package (debug-var-package var))
+                        (p (and var-package (sb-xc:package-name var-package))))
+                   (if (stringp package)
                        (or (not (stringp p))
-                           (string/= p package))))
-                   (lambda (var)
-                     (stringp (sb-xc:package-name (debug-var-package var)))))
+                           (string/= p package))
+                       (stringp p))))
                vars)))
 
 ;;; Return a list of DEBUG-VARs in DEBUG-FUN whose names contain
@@ -1406,19 +1506,20 @@
                (pos (find-var name-prefix-string variables len))
                (res nil))
           (when pos
-            ;; Find names from pos to variable's len that contain prefix.
+            ;; Find names from pos to variable's len that contain
+            ;; prefix. The variables are sorted by package before
+            ;; name, so these needn't be next to each other.
             (do ((i pos (1+ i)))
                 ((= i len))
               (let* ((var (svref variables i))
                      (name (debug-var-name var))
                      (name-len (length name)))
                 (declare (simple-string name))
-                (when (/= (or (string/= name-prefix-string name
-                                        :end1 prefix-len :end2 name-len)
-                              prefix-len)
-                          prefix-len)
-                  (return))
-                (push var res)))
+                (when (= (or (string/= name-prefix-string name
+                                       :end1 prefix-len :end2 name-len)
+                             prefix-len)
+                         prefix-len)
+                  (push var res))))
             (setq res (nreverse res)))
           res))))
 
@@ -1524,14 +1625,14 @@
         (result '()))
     (flet ((push-var (tag-and-info &optional var-count)
              (push (if var-count
-                       (sys-tlab-append tag-and-info
+                       (sys-tlab-append2 tag-and-info
                                (loop :repeat var-count :collect
                                      (compiled-debug-fun-lambda-list-var
                                       args (incf i) vars)))
                        tag-and-info)
                    result))
            (var-or-deleted (index-or-deleted)
-             (if (eq index-or-deleted 'sb-c::deleted)
+             (if (eq index-or-deleted 'sb-c::%deleted)
                  :deleted
                  (svref vars index-or-deleted))))
       (loop
@@ -1539,24 +1640,24 @@
         do
            (let ((ele (aref args i)))
              (cond
-               ((eq ele 'sb-c::optional-args)
+               ((eq ele 'sb-c::%optional)
                 (setf optionalp t))
-               ((eq ele 'sb-c::rest-arg)
+               ((eq ele 'sb-c::%rest)
                 (push-var '(:rest) 1))
                ;; The next two args are the &MORE arg context and
                ;; count.
-               ((eq ele 'sb-c::more-arg)
+               ((eq ele 'sb-c::%more)
                 (push-var '(:more) 2))
                ;; SUPPLIED-P var immediately following keyword or
                ;; optional. Stick the extra var in the result element
                ;; representing the keyword or optional, which is the
                ;; previous one.
-               ((eq ele 'sb-c::supplied-p)
+               ((eq ele 'sb-c::%supplied-p)
                 (push-var (pop result) 1))
                ;; The keyword of a keyword parameter. Store it so the next
                ;; element can be used to form a (:keyword KEYWORD VALUE)
                ;; entry.
-               ((typep ele '(and symbol (not (eql sb-c::deleted))))
+               ((typep ele '(and symbol (not (eql sb-c::%deleted))))
                 (setf keyword ele))
                ;; The previous element was the keyword of a keyword
                ;; parameter and is stored in KEYWORD. The current element
@@ -1570,7 +1671,7 @@
                (optionalp
                 (push-var (list :optional (var-or-deleted ele))))
                ;; Deleted required, optional or keyword argument.
-               ((eq ele 'sb-c::deleted)
+               ((eq ele 'sb-c::%deleted)
                 (push-var :deleted))
                ;; Required arg at beginning of args array.
                (t
@@ -1584,7 +1685,7 @@
            (simple-vector vars))
   (let ((ele (aref args i)))
     (cond ((typep ele 'index) (svref vars ele))
-          ((eq ele 'sb-c::deleted) :deleted)
+          ((eq ele 'sb-c::%deleted) :deleted)
           (t (error "malformed arguments description")))))
 
 (defun compiled-debug-fun-debug-info (debug-fun)
@@ -1636,72 +1737,96 @@
     (unless blocks
       (return-from parse-compiled-debug-blocks nil))
     (macrolet ((aref+ (a i) `(prog1 (aref ,a ,i) (incf ,i))))
-      (let ((i 0)
-            (len (length blocks))
-            (last-pc 0)
-            prev-form-number
-            prev-live)
+      (let* ((i 0)
+             (len (length blocks))
+             (last-pc (sb-c::compiled-debug-fun-start-pc compiler-debug-fun))
+             (prev-form-number 0)
+             (prev-live
+               (or (sb-c::dfun-initial-live compiler-debug-fun)
+                   #*))
+             (first t))
         (loop
          (when (>= i len) (return))
-         (let ((succ-and-flags (sb-c::read-var-integerf blocks i))
-               (successors nil)
-               locations)
-           (declare (list successors))
-           (dotimes (k (ash succ-and-flags
-                            (- sb-c::compiled-debug-block-nsucc-shift)))
-             (push (sb-c::read-var-integerf blocks i) successors))
+         (let ((successors nil)
+               locations
+               elsewhere-p
+               elsewhere)
+           (when (sb-c::compiled-debug-fun-stepping compiler-debug-fun)
+             (dotimes (k (sb-c::read-var-integerf blocks i))
+               (push (sb-c::read-var-integerf blocks i) successors)))
            (dotimes (k (sb-c:read-var-integerf blocks i))
              (let* ((flags (aref+ blocks i))
+                    (stepping-p (and (= flags sb-c::compiled-code-location-stepping-mark)
+                                     (setf flags (aref+ blocks i))
+                                     t))
                     (kind (svref sb-c::+compiled-code-location-kinds+
-                                 (ldb sb-c::compiled-code-location-kind-byte
-                                      flags)))
-                    (pc (+ last-pc
-                           (sb-c:read-var-integerf blocks i)))
+                                 (ldb sb-c::compiled-code-location-kind-byte flags)))
+                    (kind (case kind
+                            (:elsewhere
+                             (setf elsewhere-p k)
+                             :internal-error)
+                            (t
+                             kind)))
+                    (pc (cond (first
+                               (setf first nil)
+                               last-pc)
+                              (t
+                               (+ last-pc
+                                  (sb-c:read-var-integerf blocks i)))))
                     (tlf-offset (or tlf-number
                                     (sb-c:read-var-integerf blocks i)))
                     (equal-live (logtest sb-c::compiled-code-location-equal-live flags))
+                    (live (logtest sb-c::compiled-code-location-live flags))
                     (form-number
-                      (cond ((logtest sb-c::compiled-code-location-zero-form-number flags)
-                             0)
-                            ((and equal-live
-                                  (logtest sb-c::compiled-code-location-live flags))
+                      (cond ((logtest sb-c::compiled-code-location-same-form-number flags)
                              prev-form-number)
                             (t
                              (setf prev-form-number
                                    (sb-c:read-var-integerf blocks i)))))
                     (live-set
-                      (cond (equal-live
+                      (cond ((and equal-live live)
+                             ;; Single bit difference
+                             (let ((copy (copy-seq prev-live))
+                                   (bit (sb-c:read-var-integerf blocks i)))
+                               (setf (sbit copy bit) (logxor (sbit copy bit) 1)
+                                     prev-live copy)))
+                            (equal-live
                              prev-live)
-                            ((logtest sb-c::compiled-code-location-live flags)
+                            (live
                              (setf prev-live
                                    (sb-c:read-packed-bit-vector live-set-len blocks i)))
                             (t
                              (make-array (* live-set-len 8) :element-type 'bit))))
                     (step-info
-                      (if (logtest sb-c::compiled-code-location-stepping flags)
+                      (if stepping-p
                           (sb-c:read-var-string blocks i)
                           ""))
                     (context
                       (and (logtest sb-c::compiled-code-location-context flags)
                            (compact-vector-ref (sb-c::compiled-debug-info-contexts
                                                 (%code-debug-info (compiled-debug-fun-component debug-fun)))
-                                               (sb-c:read-var-integerf blocks i)))))
-               (push (make-known-code-location
-                      pc debug-fun tlf-offset
-                      form-number live-set kind
-                      step-info context)
-                     locations)
+                                               (sb-c:read-var-integerf blocks i))))
+                    (loc (make-known-code-location
+                          pc debug-fun tlf-offset
+                          form-number live-set kind
+                          step-info context)))
+               (if elsewhere-p
+                   (push loc elsewhere)
+                   (push loc locations))
                (setf last-pc pc)))
            (let* ((locations (coerce (nreverse locations) 'simple-vector))
-                  (block (make-compiled-debug-block
-                          locations successors
-                          (not (zerop (logand
-                                       sb-c::compiled-debug-block-elsewhere-p
-                                       succ-and-flags))))))
+                  (block (make-compiled-debug-block locations successors nil)))
              (push block result-blocks)
              (dotimes (k (length locations))
                (setf (code-location-%debug-block (svref locations k))
-                     block))))))
+                     block))
+             (when elsewhere-p
+               (let* ((locations (coerce (nreverse elsewhere) 'simple-vector))
+                      (block (make-compiled-debug-block locations nil t)))
+                 (push block result-blocks)
+                 (dotimes (k (length locations))
+                   (setf (code-location-%debug-block (svref locations k))
+                         block))))))))
       (let ((res (coerce (nreverse result-blocks) 'simple-vector)))
         (dotimes (i (length res))
           (let* ((block (svref res i))
@@ -1725,12 +1850,16 @@
 ;;; Parse the packed representation of DEBUG-VARs from
 ;;; DEBUG-FUN's SB-C::COMPILED-DEBUG-FUN, returning a vector
 ;;; of DEBUG-VARs, or NIL if there was no information to parse.
+;;;
+;;; This is written by SB-C::DUMP-1-VAR
 (defun parse-compiled-debug-vars (debug-fun)
   (let* ((cdebug-fun (compiled-debug-fun-compiler-debug-fun
                       debug-fun))
          (packed-vars (sb-c::compiled-debug-fun-vars cdebug-fun))
-         (default-package (sb-c::compiled-debug-info-package
-                           (compiled-debug-fun-debug-info debug-fun)))
+         (debug-info (compiled-debug-fun-debug-info debug-fun))
+         (default-package (sb-c::compiled-debug-info-package debug-info))
+         (contexts (sb-c::compiled-debug-info-contexts debug-info))
+
          (args-minimal (eq (sb-c::compiled-debug-fun-arguments cdebug-fun)
                            :minimal)))
     (unless packed-vars
@@ -1742,51 +1871,84 @@
           (id 0)
           (len (length packed-vars))
           (buffer (make-array 0 :fill-pointer 0 :adjustable t))
-          prev-name)
+          prev-name
+          previously-read-package
+          previous-package)
       (loop
-        ;; The routines in the "SB-C" package are macros that advance the
-        ;; index.
-        (let* ((flags (prog1 (aref packed-vars i) (incf i)))
-               (minimal (logtest sb-c::compiled-debug-var-minimal-p flags))
-               (deleted (logtest sb-c::compiled-debug-var-deleted-p flags))
-               (name (cond (minimal "")
-                           ((logtest sb-c::compiled-debug-var-same-name-p flags)
-                            prev-name)
-                           (t (sb-c::read-var-string packed-vars i))))
-               (package (cond
-                          (minimal default-package)
-                          ((logtest sb-c::compiled-debug-var-packaged
-                                    flags)
-                           (find-package (sb-c::read-var-string packed-vars i)))
-                          ((logtest sb-c::compiled-debug-var-uninterned
-                                    flags)
-                           nil)
-                          (t
-                           default-package)))
-               (sc+offset
-                 (if deleted 0 (sb-c::read-var-integerf packed-vars i)))
-               (save-sc+offset
-                 (if (logtest sb-c::compiled-debug-var-save-loc-p flags)
-                     (sb-c::read-var-integerf packed-vars i)
-                     nil))
-               (indirect-sc+offset
-                 (if (logtest sb-c::compiled-debug-var-indirect-p flags)
-                     (sb-c::read-var-integerf packed-vars i)
-                     nil)))
-          (aver (not (and args-minimal (not minimal))))
-          (cond ((and prev-name (string= prev-name name))
-                 (incf id))
-                (t
-                 (setf id 0
-                       prev-name name)))
-          (vector-push-extend
-           (make-compiled-debug-var
-            name package id
-            (logtest sb-c::compiled-debug-var-environment-live flags)
-            sc+offset save-sc+offset
-            indirect-sc+offset)
-           buffer))
-        (when (>= i len) (return)))
+       ;; The routines in the "SB-C" package are macros that advance the
+       ;; index.
+       (let* ((flags (prog1 (aref packed-vars i) (incf i)))
+              (deleted (and args-minimal
+                            (logtest sb-c::compiled-debug-var-deleted-p flags)))
+              (same-name-p (logtest sb-c::compiled-debug-var-same-name-p flags))
+              (common-name-p (logtest sb-c::compiled-debug-common-name-p flags))
+              ;; same-name-p at the start means it's a minimal var without a name
+              (minimal (and same-name-p
+                            (not prev-name)))
+              (context-sym (and (not minimal)
+                                (logtest sb-c::compiled-debug-var-deleted-p flags)
+                                (compact-vector-ref
+                                 contexts
+                                 (sb-c::read-var-integerf packed-vars i))))
+              (packaged (logtest sb-c::compiled-debug-var-packaged flags))
+
+              (uninterned (logtest sb-c::compiled-debug-var-uninterned flags))
+              (name (cond (minimal "")
+                          (context-sym (symbol-name context-sym))
+                          ;; If packaged is 1 then same-name-p means same-package-p
+                          ((and (not packaged) same-name-p)
+                           prev-name)
+                          (common-name-p
+                           (aref sb-c::*common-var-names*
+                                 (prog1 (aref packed-vars i) (incf i))))
+                          (t (sb-c::read-var-string packed-vars i))))
+              (package (cond
+                         (minimal default-package)
+                         (context-sym (symbol-package context-sym))
+                         (packaged
+                          (cond (same-name-p ; now same-package-p
+                                 previously-read-package)
+                                ;; packaged & uninterned means it's
+                                ;; writen as an integer package-id
+                                (uninterned
+                                 (setf previously-read-package
+                                       (aref sb-impl::*id->package*
+                                             (prog1 (aref packed-vars i) (incf i)))))
+                                (t
+                                 (setf previously-read-package
+                                       (find-package (sb-c::read-var-string packed-vars i))))))
+                         (uninterned
+                          nil)
+                         (same-name-p
+                          previous-package)
+                         (t
+                          default-package)))
+              (sc+offset
+                (if deleted 0 (sb-c::read-var-integerf packed-vars i)))
+              (save-sc+offset
+                (if (logtest sb-c::compiled-debug-var-save-loc-p flags)
+                    (sb-c::read-var-integerf packed-vars i)
+                    nil))
+              (indirect-sc+offset
+                (if (logtest sb-c::compiled-debug-var-indirect-p flags)
+                    (sb-c::read-var-integerf packed-vars i)
+                    nil)))
+         (aver (not (and args-minimal (not minimal))))
+         (cond ((or minimal
+                    (and prev-name (string= prev-name name)))
+                (incf id))
+               (t
+                (setf id 0
+                      prev-name name)))
+         (setf previous-package package)
+         (vector-push-extend
+          (make-compiled-debug-var
+           name package id
+           (logtest sb-c::compiled-debug-var-environment-live flags)
+           sc+offset save-sc+offset
+           indirect-sc+offset)
+          buffer))
+       (when (>= i len) (return)))
       (let ((result (coerce buffer 'simple-vector)))
         (when args-minimal
           (assign-minimal-var-names result))
@@ -1867,15 +2029,15 @@
               (let ((arg (sb-c::read-var-integerf map i)))
                 (case arg
                   (#.sb-c::packed-debug-fun-arg-deleted
-                   (vector-push-extend 'sb-c::deleted buffer))
+                   (vector-push-extend 'sb-c::%deleted buffer))
                   (#.sb-c::packed-debug-fun-arg-supplied-p
-                   (vector-push-extend 'sb-c::supplied-p buffer))
+                   (vector-push-extend 'sb-c::%supplied-p buffer))
                   (#.sb-c::packed-debug-fun-arg-optional
-                   (vector-push-extend 'sb-c::optional buffer))
+                   (vector-push-extend 'sb-c::%optional buffer))
                   (#.sb-c::packed-debug-fun-arg-rest
-                   (vector-push-extend 'sb-c::rest buffer))
+                   (vector-push-extend 'sb-c::%rest buffer))
                   (#.sb-c::packed-debug-fun-arg-more
-                   (vector-push-extend 'sb-c::more buffer))
+                   (vector-push-extend 'sb-c::%more buffer))
                   (#.sb-c::packed-debug-fun-key-arg-keyword
                    (vector-push-extend (intern (sb-c::read-var-string map i)
                                                *keyword-package*)
@@ -1926,7 +2088,9 @@
       (setq code-start-pc (+ code-start-pc (sb-c::read-var-integerf map i)))
       (+ code-start-pc (sb-c::read-var-integerf map i)))
     :elsewhere-pc
-    (setq elsewhere-pc (+ elsewhere-pc (sb-c::read-var-integerf map i)))))
+    (setq elsewhere-pc (+ elsewhere-pc (sb-c::read-var-integerf map i)))
+    :stepping
+    (logtest flags sb-c::packed-debug-fun-stepping)))
 
 ;;; Return a normal function map derived from a packed debug info
 ;;; function map. This involves looping parsing PACKED-DEBUG-FUNs and
@@ -2306,7 +2470,14 @@
           (escaped
            (sub-access-debug-var-slot
             (frame-pointer frame)
-            (compiled-debug-var-sc+offset debug-var)
+            ;; Immediately after a call returns, saved locations have
+            ;; not been restored yet, so we access the debug var
+            ;; directly from the save location.
+            (or (let ((loc (frame-code-location frame)))
+                  (and (not (code-location-unknown-p loc))
+                       (memq (code-location-kind loc) '(:single-value-return :unknown-return :known-return))
+                       (compiled-debug-var-save-sc+offset debug-var)))
+                (compiled-debug-var-sc+offset debug-var))
             escaped))
           (t
            (sub-access-debug-var-slot
@@ -2395,6 +2566,7 @@
                          nil)))))))
 
 (defun sub-access-debug-var-slot (fp sc+offset &optional escaped integer-float)
+  (declare ((or null system-area-pointer) fp))
   ;; NOTE: The long-float support in here is obviously decayed.  When
   ;; the x86oid and non-x86oid versions of this function were unified,
   ;; the behavior of long-floats was preserved, which only served to
@@ -2402,7 +2574,7 @@
   (macrolet ((with-escaped-value ((var) &body forms)
                `(if escaped
                     (let ((,var (context-register escaped
-                                 (sb-c:sc+offset-offset sc+offset))))
+                                                  (sb-c:sc+offset-offset sc+offset))))
                       ,@forms)
                     :invalid-value-for-unescaped-register-storage))
              (escaped-boxed-value ()
@@ -2414,19 +2586,18 @@
              (escaped-float-value (format)
                `(if escaped
                     (context-float-register escaped
-                     (sb-c:sc+offset-offset sc+offset) ',format integer-float)
+                                            (sb-c:sc+offset-offset sc+offset) ',format integer-float)
                     :invalid-value-for-unescaped-register-storage))
              (with-nfp ((var) &body body)
-               ;; x86oids have no separate number stack, so dummy it
-               ;; up for them. ARM64 Windows is similar - use control stack pointer.
-               #+c-stack-is-control-stack
-               `(let ((,var fp))
-                  ,@body)
-               #-c-stack-is-control-stack
-               `(let ((,var (if escaped
-                                (int-sap
-                                 (context-register escaped sb-vm::nfp-offset))
-                                (sap-ref-sap fp (* nfp-save-offset n-word-bytes)))))
+               `(let ((,var
+                        ;; x86oids have no separate number stack
+                        #+c-stack-is-control-stack
+                        fp
+                        #-c-stack-is-control-stack
+                        (if escaped
+                            (int-sap
+                             (context-register escaped sb-vm::nfp-offset))
+                            (sap-ref-sap fp (* nfp-save-offset n-word-bytes)))))
                   ,@body))
              (number-stack-offset (&optional (offset 0))
                `(+ #+c-stack-is-control-stack
@@ -2446,78 +2617,79 @@
          (int-sap val)))
       (#.signed-reg-sc-number
        (with-escaped-value (val)
-         (if (logbitp (1- n-word-bits) val)
-             (logior val (ash -1 n-word-bits))
-             val)))
+         (sb-c::mask-signed-field n-word-bits val)))
       ((#.unsigned-reg-sc-number #-c-stack-is-control-stack #.non-descriptor-reg-sc-number)
        (with-escaped-value (val)
          val))
       #+sb-simd-pack
-      ((#.sb-vm::sse-reg-sc-number #.sb-vm::int-sse-reg-sc-number)
-       (escaped-float-value simd-pack-int))
+      ((#+x86-64 #.sb-vm::sse-reg-sc-number #+x86-64 #.sb-vm::int-sse-reg-sc-number
+        #+arm64 #.sb-vm::neon-reg-sc-number #+arm64 #.sb-vm::int-neon-reg-sc-number)
+       (escaped-float-value simd-pack))
       #+sb-simd-pack
-      ((#.sb-vm::single-sse-reg-sc-number)
-       (escaped-float-value simd-pack-single))
+      ((#+x86-64 #.sb-vm::single-sse-reg-sc-number
+        #+arm64 #.sb-vm::single-neon-reg-sc-number)
+       (escaped-float-value simd-pack))
       #+sb-simd-pack
-      ((#.sb-vm::double-sse-reg-sc-number)
-       (escaped-float-value simd-pack-double))
+      ((#+x86-64 #.sb-vm::double-sse-reg-sc-number
+        #+arm64 #.sb-vm::double-neon-reg-sc-number)
+       (escaped-float-value simd-pack))
       #+sb-simd-pack
-      ((#.sb-vm::int-sse-stack-sc-number)
+      ((#+x86-64 #.sb-vm::int-sse-stack-sc-number
+        #+arm64 #.sb-vm::int-neon-stack-sc-number)
        (with-nfp (nfp)
-         (%make-simd-pack-ub64
-          (sap-ref-64 nfp (number-stack-offset 0))
-          (sap-ref-64 nfp (number-stack-offset 8)))))
+         (sb-vm::sap-ref-128 nfp (number-stack-offset 0))))
       #+sb-simd-pack
-      ((#.sb-vm::single-sse-stack-sc-number)
+      ((#+x86-64 #.sb-vm::single-sse-stack-sc-number
+        #+arm64 #.sb-vm::single-neon-stack-sc-number)
        (with-nfp (nfp)
-         (%make-simd-pack-single
-          (sap-ref-single nfp (number-stack-offset 0))
-          (sap-ref-single nfp (number-stack-offset 4))
-          (sap-ref-single nfp (number-stack-offset 8))
-          (sap-ref-single nfp (number-stack-offset 12)))))
+         (sb-vm::%simd-pack-int-to-single (sb-vm::sap-ref-128 nfp (number-stack-offset 0)))))
       #+sb-simd-pack
-      ((#.sb-vm::double-sse-stack-sc-number)
+      ((#+x86-64 #.sb-vm::double-sse-stack-sc-number
+        #+arm64 #.sb-vm::double-neon-stack-sc-number)
        (with-nfp (nfp)
-         (%make-simd-pack-double
-          (sap-ref-double nfp (number-stack-offset 0))
-          (sap-ref-double nfp (number-stack-offset 8)))))
+         (sb-vm::%simd-pack-int-to-double (sb-vm::sap-ref-128 nfp (number-stack-offset 0)))))
       #+sb-simd-pack-256
-      ((#.sb-vm::ymm-reg-sc-number #.sb-vm::int-avx2-reg-sc-number)
-       (escaped-float-value simd-pack-256-int))
+      (#.sb-vm::int-avx2-reg-sc-number
+       (escaped-float-value simd-pack-256))
       #+sb-simd-pack-256
       ((#.sb-vm::single-avx2-reg-sc-number)
-       (escaped-float-value simd-pack-256-single))
+       (escaped-float-value simd-pack-256))
       #+sb-simd-pack-256
       ((#.sb-vm::double-avx2-reg-sc-number)
-       (escaped-float-value simd-pack-256-double))
+       (escaped-float-value simd-pack-256))
       #+sb-simd-pack-256
       ((#.sb-vm::int-avx2-stack-sc-number)
        (with-nfp (nfp)
-         (%make-simd-pack-256-ub64
-          (sap-ref-64 nfp (number-stack-offset 0))
-          (sap-ref-64 nfp (number-stack-offset 8))
-          (sap-ref-64 nfp (number-stack-offset 16))
-          (sap-ref-64 nfp (number-stack-offset 24)))))
+         (sb-vm::sap-ref-256 nfp (number-stack-offset 0))))
       #+sb-simd-pack-256
       ((#.sb-vm::single-avx2-stack-sc-number)
        (with-nfp (nfp)
-         (%make-simd-pack-256-single
-          (sap-ref-single nfp (number-stack-offset 0))
-          (sap-ref-single nfp (number-stack-offset 4))
-          (sap-ref-single nfp (number-stack-offset 8))
-          (sap-ref-single nfp (number-stack-offset 12))
-          (sap-ref-single nfp (number-stack-offset 16))
-          (sap-ref-single nfp (number-stack-offset 20))
-          (sap-ref-single nfp (number-stack-offset 24))
-          (sap-ref-single nfp (number-stack-offset 28)))))
+         (sb-vm::%simd-pack-256-int-to-single (sb-vm::sap-ref-256 nfp (number-stack-offset 0)))))
       #+sb-simd-pack-256
       ((#.sb-vm::double-avx2-stack-sc-number)
        (with-nfp (nfp)
-         (%make-simd-pack-256-double
-          (sap-ref-double nfp (number-stack-offset 0))
-          (sap-ref-double nfp (number-stack-offset 8))
-          (sap-ref-double nfp (number-stack-offset 16))
-          (sap-ref-double nfp (number-stack-offset 24)))))
+         (sb-vm::%simd-pack-256-int-to-double (sb-vm::sap-ref-256 nfp (number-stack-offset 0)))))
+      #+sb-simd-pack-512
+      (#.sb-vm::int-avx512-reg-sc-number
+       (escaped-float-value simd-pack-512))
+      #+sb-simd-pack-512
+      ((#.sb-vm::single-avx512-reg-sc-number)
+       (escaped-float-value simd-pack-512))
+      #+sb-simd-pack-512
+      ((#.sb-vm::double-avx512-reg-sc-number)
+       (escaped-float-value simd-pack-512))
+      #+sb-simd-pack-512
+      ((#.sb-vm::int-avx512-stack-sc-number)
+       (with-nfp (nfp)
+         (sb-vm::sap-ref-512 nfp (number-stack-offset 0))))
+      #+sb-simd-pack-512
+      ((#.sb-vm::single-avx512-stack-sc-number)
+       (with-nfp (nfp)
+         (sb-vm::%simd-pack-512-int-to-single (sb-vm::sap-ref-512 nfp (number-stack-offset 0)))))
+      #+sb-simd-pack-512
+      ((#.sb-vm::double-avx512-stack-sc-number)
+       (with-nfp (nfp)
+         (sb-vm::%simd-pack-512-int-to-double (sb-vm::sap-ref-512 nfp (number-stack-offset 0)))))
       (#.single-reg-sc-number
        (escaped-float-value single-float))
       (#.double-reg-sc-number
@@ -2549,9 +2721,11 @@
           (sap-ref-single nfp (number-stack-offset 4)))))
       (#.complex-double-stack-sc-number
        (with-nfp (nfp)
-         (complex
-          (sap-ref-double nfp (number-stack-offset))
-          (sap-ref-double nfp (number-stack-offset 8)))))
+         (let ((offset (number-stack-offset #+stack-grows-downward-not-upward
+                                            (- sb-vm:n-word-bytes))))
+           (complex
+            (sap-ref-double nfp offset)
+            (sap-ref-double nfp (+ offset 8))))))
       #+long-float
       (#.complex-long-stack-sc-number
        (with-nfp (nfp)
@@ -2584,7 +2758,22 @@
       (#.immediate-sc-number
        (sb-c:sc+offset-offset sc+offset))
       (#.sb-vm::negative-immediate-sc-number
-       (- (sb-c:sc+offset-offset sc+offset))))))
+       (- (sb-c:sc+offset-offset sc+offset)))
+      #+(or arm64 x86-64)
+      (#.sb-vm::signed-128-reg-sc-number
+       (if escaped
+           (let* ((offset (sb-c:sc+offset-offset sc+offset))
+                  (lo (context-register escaped offset))
+                  (hi (context-register escaped (1+ offset))))
+             (+ (ash (sb-c::mask-signed-field 64 hi) 64)
+                lo))
+           :invalid-value-for-unescaped-register-storage))
+      #+(or arm64 x86-64)
+      (#.sb-vm::signed-128-stack-sc-number
+       (with-nfp (nfp)
+         (+ (ash (signed-sap-ref-word nfp (+ (number-stack-offset) 8))
+                 64)
+            (sap-ref-word nfp (number-stack-offset))))))))
 
 ;;; This stores value as the value of DEBUG-VAR in FRAME. In the
 ;;; COMPILED-DEBUG-VAR case, access the current value to determine if
@@ -2615,6 +2804,7 @@
          value))))
 
 (defun sub-set-debug-var-slot (fp sc+offset value &optional escaped)
+  (declare ((or null system-area-pointer) fp))
   ;; Like sub-access-debug-var-slot, this is the unification of two
   ;; divergent copy-pasted functions.  The astute reviewer will notice
   ;; that long-floats are messed up here as well, that x86oids
@@ -2683,36 +2873,28 @@
       (#.non-descriptor-reg-sc-number
        (error "Local non-descriptor register access?"))
       #+sb-simd-pack
-      ((#.sb-vm::sse-reg-sc-number #.sb-vm::int-sse-reg-sc-number)
+      ((#+x86-64 #.sb-vm::sse-reg-sc-number #+x86-64 #.sb-vm::int-sse-reg-sc-number
+        #+arm64 #.sb-vm::neon-reg-sc-number #+arm64 #.sb-vm::int-neon-reg-sc-number)
        (set-escaped-float-value simd-pack-int value))
       #+sb-simd-pack
-      ((#.sb-vm::single-sse-reg-sc-number)
+      ((#+x86-64 #.sb-vm::single-sse-reg-sc-number
+        #+arm64 #.sb-vm::single-neon-reg-sc-number)
        (set-escaped-float-value simd-pack-single value))
       #+sb-simd-pack
-      ((#.sb-vm::double-sse-reg-sc-number)
+      ((#+x86-64 #.sb-vm::double-sse-reg-sc-number
+        #+arm64 #.sb-vm::double-neon-reg-sc-number)
        (set-escaped-float-value simd-pack-double value))
       #+sb-simd-pack
-      ((#.sb-vm::int-sse-stack-sc-number)
-       (multiple-value-bind (a b) (%simd-pack-ub64s value)
-         (with-nfp (nfp)
-           (setf (sap-ref-64 nfp (number-stack-offset 0)) a
-                 (sap-ref-64 nfp (number-stack-offset 8)) b))))
-      #+sb-simd-pack
-      ((#.sb-vm::single-sse-stack-sc-number)
-       (multiple-value-bind (a b c d) (%simd-pack-singles value)
-         (with-nfp (nfp)
-           (setf (sap-ref-single nfp (number-stack-offset 0)) a
-                 (sap-ref-single nfp (number-stack-offset 4)) b
-                 (sap-ref-single nfp (number-stack-offset 8)) c
-                 (sap-ref-single nfp (number-stack-offset 12)) d))))
-      #+sb-simd-pack
-      ((#.sb-vm::double-sse-stack-sc-number)
-       (multiple-value-bind (a b) (%simd-pack-doubles value)
-         (with-nfp (nfp)
-           (setf (sap-ref-double nfp (number-stack-offset 0)) a
-                 (sap-ref-double nfp (number-stack-offset 8)) b))))
+      ((#+x86-64 #.sb-vm::single-sse-stack-sc-number
+        #+x86-64 #.sb-vm::int-sse-stack-sc-number
+        #+x86-64 #.sb-vm::double-sse-stack-sc-number
+        #+arm64 #.sb-vm::double-neon-stack-sc-number
+        #+arm64 #.sb-vm::single-neon-stack-sc-number
+        #+arm64 #.sb-vm::int-neon-stack-sc-number)
+       (with-nfp (nfp)
+         (setf (sb-vm::sap-ref-128 nfp (number-stack-offset 0)) (sb-vm::sap-ref-128 value 0))))
       #+sb-simd-pack-256
-      ((#.sb-vm::ymm-reg-sc-number #.sb-vm::int-avx2-reg-sc-number)
+      (#.sb-vm::int-avx2-reg-sc-number
        (set-escaped-float-value simd-pack-256-int value))
       #+sb-simd-pack-256
       ((#.sb-vm::single-avx2-reg-sc-number)
@@ -2721,33 +2903,13 @@
       ((#.sb-vm::double-avx2-reg-sc-number)
        (set-escaped-float-value simd-pack-256-double value))
       #+sb-simd-pack-256
-      ((#.sb-vm::int-avx2-stack-sc-number)
+      ((#.sb-vm::int-avx2-stack-sc-number #.sb-vm::single-avx2-stack-sc-number #.sb-vm::double-avx2-stack-sc-number)
        (with-nfp (nfp)
-         (multiple-value-bind (a b c d) (%simd-pack-256-ub64s value)
-           (setf (sap-ref-64 nfp (number-stack-offset 0)) a
-                 (sap-ref-64 nfp (number-stack-offset 8)) b
-                 (sap-ref-64 nfp (number-stack-offset 16)) c
-                 (sap-ref-64 nfp (number-stack-offset 24)) d))))
-      #+sb-simd-pack-256
-      ((#.sb-vm::single-avx2-stack-sc-number)
-       (multiple-value-bind (a b c d e f g h) (%simd-pack-256-singles value)
-         (with-nfp (nfp)
-           (setf (sap-ref-single nfp (number-stack-offset 0)) a
-                 (sap-ref-single nfp (number-stack-offset 4)) b
-                 (sap-ref-single nfp (number-stack-offset 8)) c
-                 (sap-ref-single nfp (number-stack-offset 12)) d
-                 (sap-ref-single nfp (number-stack-offset 16)) e
-                 (sap-ref-single nfp (number-stack-offset 20)) f
-                 (sap-ref-single nfp (number-stack-offset 24)) g
-                 (sap-ref-single nfp (number-stack-offset 28)) h))))
-      #+sb-simd-pack-256
-      ((#.sb-vm::double-avx2-stack-sc-number)
-       (multiple-value-bind (a b c d) (%simd-pack-256-doubles value)
-         (with-nfp (nfp)
-           (setf (sap-ref-double nfp (number-stack-offset 0)) a
-                 (sap-ref-double nfp (number-stack-offset 8)) b
-                 (sap-ref-double nfp (number-stack-offset 16)) c
-                 (sap-ref-double nfp (number-stack-offset 24)) d))))
+         (setf (sb-vm::sap-ref-256 nfp (number-stack-offset 0)) (sb-vm::sap-ref-256 value 0))))
+      #+sb-simd-pack-512
+      ((#.sb-vm::int-avx512-stack-sc-number #.sb-vm::single-avx512-stack-sc-number #.sb-vm::double-avx512-stack-sc-number)
+       (with-nfp (nfp)
+         (setf (sb-vm::sap-ref-512 nfp (number-stack-offset 0)) (sb-vm::sap-ref-512 value 0))))
       (#.single-reg-sc-number
        #-(or x86 x86-64) ;; don't have escaped floats.
        (set-escaped-float-value single-float value))
@@ -2790,16 +2952,18 @@
                (the single-float (realpart value)))))
       (#.complex-double-stack-sc-number
        (with-nfp (nfp)
-         (setf (sap-ref-double nfp (number-stack-offset))
-               #+(or x86 x86-64)
-               (realpart (the (complex double-float) value))
-               #-(or x86 x86-64)
-               (the double-float (realpart value)))
-         (setf (sap-ref-double nfp (number-stack-offset 8))
-               #+(or x86 x86-64)
-               (imagpart (the (complex double-float) value))
-               #-(or x86 x86-64)
-               (the double-float (realpart value)))))
+         (let ((offset (number-stack-offset #+stack-grows-downward-not-upward
+                                            (- sb-vm:n-word-bytes))))
+           (setf (sap-ref-double nfp offset)
+                 #+(or x86 x86-64)
+                 (realpart (the (complex double-float) value))
+                 #-(or x86 x86-64)
+                 (the double-float (realpart value)))
+           (setf (sap-ref-double nfp (+ offset 8))
+                 #+(or x86 x86-64)
+                 (imagpart (the (complex double-float) value))
+                 #-(or x86 x86-64)
+                 (the double-float (realpart value))))))
       #+long-float
       (#.complex-long-stack-sc-number
        (with-nfp (nfp)
@@ -2811,7 +2975,7 @@
                (the long-float (realpart value)))
          (setf (sap-ref-long
                 nfp (number-stack-offset #+sparc 4
-                                        #+(or x86 x86-64) 3))
+                                         #+(or x86 x86-64) 3))
                #+(or x86 x86-64)
                (imagpart (the (complex long-float) value))
                #-(or x86 x86-64)
@@ -3049,7 +3213,6 @@
                  (let ((*read-suppress* t)
                        (*features* (if sbcl-source-p
                                        (append *features*
-                                               '(:sb-xc)
                                                sb-impl:+internal-features+)
                                        *features*)))
                    (loop repeat tlf-offset
@@ -3190,7 +3353,8 @@
        (etypecase what
          (compiled-code-location
           ;; This slot is filled in due to calling CODE-LOCATION-UNKNOWN-P.
-          (when (eq (compiled-code-location-kind what) :unknown-return)
+          (when (and (eq (compiled-code-location-kind what) :unknown-return)
+                     (plusp single-value-return-byte-offset))
             (let ((other-bpt (%make-breakpoint hook-fun what
                                                :unknown-return-partner
                                                info)))
@@ -3210,7 +3374,7 @@
                (starter (compiled-debug-fun-end-starter what))
                (returns (sb-c::compiled-debug-fun-returns
                          (compiled-debug-fun-compiler-debug-fun what))))
-          (when (eq returns :fixed)
+          (unless (fun-end-breakpoint-supported-p what)
             (error ":FUN-END breakpoints are currently unsupported ~
                     for the known return convention on low debug."))
           (unless starter
@@ -3222,6 +3386,13 @@
           (push bpt (breakpoint-%info starter))
           (setf (breakpoint-cookie-fun bpt) fun-end-cookie)
           bpt))))))
+
+;;; Whether a :FUN-END breakpoint can be made for DEBUG-FUN.
+(defun fun-end-breakpoint-supported-p (debug-fun)
+  (and (compiled-debug-fun-p debug-fun)
+       (not (eq (sb-c::compiled-debug-fun-returns
+                 (compiled-debug-fun-compiler-debug-fun debug-fun))
+                :fixed))))
 
 ;;; These are unique objects created upon entry into a function by a
 ;;; :FUN-END breakpoint's starter hook. These are only created
@@ -3244,22 +3415,22 @@
 ;;; fake code actually breaks. Upon return from the break, the code
 ;;; provides the returnee with any values. Since the returned function
 ;;; effectively activates FUN-END-BPT on each entry to DEBUG-FUN's
-;;; function, we must establish breakpoint-data about FUN-END-BPT.
+;;; function, we must make the trap of the LRA invoke FUN-END-BPT.
 (defun fun-end-starter-hook (starter-bpt debug-fun &optional known-return-p)
   (declare (type breakpoint starter-bpt)
            (type compiled-debug-fun debug-fun))
   (lambda (frame breakpoint)
     (declare (ignore breakpoint)
              (type frame frame))
-    (multiple-value-bind (lra bpt-codeblob offset)
+    (multiple-value-bind (lra bpt-codeblob)
         (make-bpt-lra (frame-saved-lra frame debug-fun)
                       known-return-p)
+      (with-system-mutex (*breakpoint-datas-lock*)
+        (push bpt-codeblob *bpt-lras*))
       (setf (frame-saved-lra frame debug-fun) lra)
       (let ((end-bpts (breakpoint-%info starter-bpt)))
-        (let ((data (breakpoint-data bpt-codeblob offset)))
-          (setf (breakpoint-data-breakpoints data) end-bpts)
-          (dolist (bpt end-bpts)
-            (setf (breakpoint-internal-data bpt) data)))
+        (setf (code-header-ref bpt-codeblob bpt-lra-breakpoints-slot)
+              end-bpts)
         (let ((cookie (make-fun-end-cookie lra debug-fun)))
           (setf (code-header-ref bpt-codeblob cookie-slot) cookie)
           (dolist (bpt end-bpts)
@@ -3288,8 +3459,8 @@
 
 ;;; Cause the system to invoke the breakpoint's hook function until
 ;;; the next call to DEACTIVATE-BREAKPOINT or DELETE-BREAKPOINT. The
-;;; system invokes breakpoint hook functions in the opposite order
-;;; that you activate them.
+;;; system invokes breakpoint hook functions in the order that you
+;;; activate them.
 (defun activate-breakpoint (breakpoint)
   (when (eq (breakpoint-status breakpoint) :deleted)
     (error "cannot activate a deleted breakpoint: ~S" breakpoint))
@@ -3326,6 +3497,17 @@
          ))))
   breakpoint)
 
+;;; Return the offset in its code component of the breakpoint
+;;; instruction for CODE-LOCATION.  That of the single value return of
+;;; a call is past the instructions receiving the value, where it can
+;;; be at the next location.
+(defun code-location-breakpoint-pc (code-location)
+  (declare (type compiled-code-location code-location))
+  (+ (compiled-code-location-pc code-location)
+     (if (eq (compiled-code-location-kind code-location) :single-value-return)
+         single-value-return-byte-offset
+         0)))
+
 (defun activate-compiled-code-location-breakpoint (breakpoint)
   (declare (type breakpoint breakpoint))
   (let ((loc (breakpoint-what breakpoint)))
@@ -3334,11 +3516,9 @@
      breakpoint
      (breakpoint-data (compiled-debug-fun-component
                        (code-location-debug-fun loc))
-                      (+ (compiled-code-location-pc loc)
-                         (if (or (eq (breakpoint-kind breakpoint)
-                                     :unknown-return-partner)
-                                 (eq (compiled-code-location-kind loc)
-                                     :single-value-return))
+                      (+ (code-location-breakpoint-pc loc)
+                         (if (eq (breakpoint-kind breakpoint)
+                                 :unknown-return-partner)
                              single-value-return-byte-offset
                              0))))))
 
@@ -3475,66 +3655,84 @@
 
 ;;;; breakpoint handlers (layer between C and exported interface)
 
-;;; This maps components to a mapping of offsets to BREAKPOINT-DATAs.
-;;; FIXME: these data should hang off of the component itself.
-(define-load-time-global *component-breakpoint-offsets*
-    (make-hash-table :test 'eq :synchronized t))
+;;; The BREAKPOINT-DATAs of the breakpoint instructions installed in
+;;; code.  Writers replace the list whole while holding the lock, so
+;;; that the breakpoint trap handler can read it without locking
+;;; themselves.
+(define-load-time-global *breakpoint-datas* '())
+(declaim (list *breakpoint-datas*))
+
+;;; Return the BREAKPOINT-DATA for OFFSET in COMPONENT, or NIL.
+(declaim (inline find-breakpoint-data))
+(defun find-breakpoint-data (component offset)
+  (declare (index offset))
+  (dolist (data *breakpoint-datas*)
+    (when (and (eq (breakpoint-data-component data) component)
+               (eql (breakpoint-data-offset data) offset))
+      (return data))))
 
 ;;; This returns the BREAKPOINT-DATA object associated with component cross
 ;;; offset. If none exists, this makes one, installs it, and returns it.
 (defun breakpoint-data (component offset &optional (create t))
   (aver component)
-  (flet ((install-breakpoint-data ()
-           ;; Well, this has at least these three problems if not more:
-           ;; 1. For the double-checked lock pattern to be correct we have to
-           ;;    re-check whether a key is in the table within the scope of the lock.
-           ;; 2. The push should probably be a PUSHNEW, but even better, it too
-           ;;    needs to be locked or else dups can occur. Maybe use our newfangled
-           ;;    ordered lockfree linked lists.
-           ;; 3. The hash-table should probably be weak keyed
-           (when create
-             (let ((data (make-breakpoint-data component offset)))
-               (push (cons offset data)
-                     (gethash component *component-breakpoint-offsets*))
-               data))))
-    (let ((offsets (gethash component *component-breakpoint-offsets*)))
-      (if offsets
-          (let ((data (assoc offset offsets)))
-            (if data
-                (cdr data)
-                (install-breakpoint-data)))
-          (install-breakpoint-data)))))
+  (or (find-breakpoint-data component offset)
+      (when create
+        (with-system-mutex (*breakpoint-datas-lock*)
+          (or (find-breakpoint-data component offset)
+              (let ((data (make-breakpoint-data component offset)))
+                (setf *breakpoint-datas* (cons data *breakpoint-datas*))
+                data))))))
 
 ;;; We use this when there are no longer any active breakpoints
 ;;; corresponding to DATA.
 (defun delete-breakpoint-data (data)
-  ;; Again, this looks brittle. Is there no danger of being interrupted
-  ;; here?
-  (let* ((component (breakpoint-data-component data))
-         (offsets (delete (breakpoint-data-offset data)
-                          (gethash component *component-breakpoint-offsets*)
-                          :key #'car)))
-    (if offsets
-        (setf (gethash component *component-breakpoint-offsets*) offsets)
-        (remhash component *component-breakpoint-offsets*)))
+  (with-system-mutex (*breakpoint-datas-lock*)
+    (setf *breakpoint-datas* (remove data *breakpoint-datas*)))
   (values))
+
+;;; True while this thread handles a breakpoint trap.
+(sb-impl:define-thread-local *handling-breakpoint* nil)
 
 ;;; The C handler for interrupts calls this when it has a
 ;;; debugging-tool break instruction. This does *not* handle all
 ;;; breaks; for example, it does not handle breaks for internal
 ;;; errors.
 (defun handle-breakpoint (offset component signal-context)
-  (let ((data (breakpoint-data component offset nil)))
-    (unless data
-      (error "unknown breakpoint in ~S at offset ~S"
-              (debug-fun-name (debug-fun-from-pc component offset))
-              offset))
-    (let ((breakpoints (breakpoint-data-breakpoints data)))
-      (if (or (null breakpoints)
-              (eq (breakpoint-kind (car breakpoints)) :fun-end))
-          (handle-fun-end-breakpoint-aux breakpoints data signal-context)
-          (handle-breakpoint-aux breakpoints data
-                                 offset component signal-context)))))
+  (declare (index offset))
+  (if (eq (%code-debug-info component) :bpt-lra)
+      (let ((nested *handling-breakpoint*)
+            (*handling-breakpoint* t))
+        (unless nested
+          (handle-fun-end-breakpoint-aux
+           (code-header-ref component bpt-lra-breakpoints-slot)
+           component signal-context))
+        (with-system-mutex (*breakpoint-datas-lock*)
+          (setf *bpt-lras* (delete component *bpt-lras*))))
+      (let ((data (find-breakpoint-data component offset)))
+        (unless data
+          (error "unknown breakpoint in ~S at offset ~S"
+                 (debug-fun-name (debug-fun-from-pc component offset))
+                 offset))
+        (unless *handling-breakpoint*
+          (let ((*handling-breakpoint* t))
+            (handle-breakpoint-aux (breakpoint-data-breakpoints data) data
+                                   signal-context))
+          ;; The hooks may have deactivated breakpoints here, and if
+          ;; they deactivated them all, DATA is deleted and the
+          ;; normal instruction is back, so look it up again.
+          (setf data (find-breakpoint-data component offset)))
+        (when (and data (breakpoint-data-breakpoints data))
+          ;; The breakpoint is still active, so we need to execute the
+          ;; displaced instruction and leave the breakpoint instruction
+          ;; behind. The best way to do this is different on each
+          ;; machine, so we just leave it up to the C code.
+          (breakpoint-do-displaced-inst signal-context
+                                        (breakpoint-data-instruction data))
+          ;; Some platforms have no usable sigreturn() call.  If your
+          ;; implementation of arch_do_displaced_inst() _does_
+          ;; sigreturn(), it's polite to warn here
+          #+(and sparc solaris)
+          (error "BREAKPOINT-DO-DISPLACED-INST returned?")))))
 
 ;;; This holds breakpoint-datas while invoking the breakpoint hooks
 ;;; associated with that particular component and location. While they
@@ -3546,80 +3744,47 @@
 
 ;;; This handles code-location and DEBUG-FUN :FUN-START
 ;;; breakpoints.
-(defun handle-breakpoint-aux (breakpoints data offset component signal-context)
+(defun handle-breakpoint-aux (breakpoints data signal-context)
   (unless breakpoints
     (bug "breakpoint that nobody wants"))
   (unless (member data *executing-breakpoint-hooks*)
     (let ((*executing-breakpoint-hooks* (cons data
                                               *executing-breakpoint-hooks*)))
-      (invoke-breakpoint-hooks breakpoints signal-context)))
-  ;; At this point breakpoints may not hold the same list as
-  ;; BREAKPOINT-DATA-BREAKPOINTS since invoking hooks may have allowed
-  ;; a breakpoint deactivation. In fact, if all breakpoints were
-  ;; deactivated then data is invalid since it was deleted and so the
-  ;; correct one must be looked up if it is to be used. If there are
-  ;; no more breakpoints active at this location, then the normal
-  ;; instruction has been put back, and we do not need to
-  ;; DO-DISPLACED-INST.
-  (setf data (breakpoint-data component offset nil))
-  (when (and data (breakpoint-data-breakpoints data))
-    ;; The breakpoint is still active, so we need to execute the
-    ;; displaced instruction and leave the breakpoint instruction
-    ;; behind. The best way to do this is different on each machine,
-    ;; so we just leave it up to the C code.
-    (breakpoint-do-displaced-inst signal-context
-                                  (breakpoint-data-instruction data))
-    ;; Some platforms have no usable sigreturn() call.  If your
-    ;; implementation of arch_do_displaced_inst() _does_ sigreturn(),
-    ;; it's polite to warn here
-    #+(and sparc solaris)
-    (error "BREAKPOINT-DO-DISPLACED-INST returned?")))
+      (invoke-breakpoint-hooks breakpoints signal-context))))
 
+;;; The hooks of the breakpoints that trapped run in turn, so one can
+;;; delete a breakpoint whose hook is still to run; that hook is
+;;; skipped.
 (defun invoke-breakpoint-hooks (breakpoints signal-context)
   (let* ((frame (signal-context-frame signal-context)))
     (dolist (bpt breakpoints)
-      (funcall (breakpoint-hook-fun bpt)
-               frame
-               ;; If this is an :UNKNOWN-RETURN-PARTNER, then pass the
-               ;; hook function the original breakpoint, so that users
-               ;; aren't forced to confront the fact that some
-               ;; breakpoints really are two.
-               (if (eq (breakpoint-kind bpt) :unknown-return-partner)
-                   (breakpoint-unknown-return-partner bpt)
-                   bpt)))))
+      (unless (eq (breakpoint-status bpt) :deleted)
+        (funcall (breakpoint-hook-fun bpt)
+                 frame
+                 ;; If this is an :UNKNOWN-RETURN-PARTNER, then pass the
+                 ;; hook function the original breakpoint, so that users
+                 ;; aren't forced to confront the fact that some
+                 ;; breakpoints really are two.
+                 (if (eq (breakpoint-kind bpt) :unknown-return-partner)
+                     (breakpoint-unknown-return-partner bpt)
+                     bpt))))))
 
 (defun signal-context-frame (signal-context)
   (let* ((scp (sb-alien:sap-alien signal-context (* os-context-t)))
          (cfp (int-sap (context-register scp sb-vm::cfp-offset))))
     (compute-calling-frame cfp (context-pc scp) nil)))
 
-(defun handle-fun-end-breakpoint (offset component context)
-  (let ((data (breakpoint-data component offset nil)))
-    (unless data
-      (error "unknown breakpoint in ~S at offset ~S"
-              (debug-fun-name (debug-fun-from-pc component offset))
-              offset))
-    (let ((breakpoints (breakpoint-data-breakpoints data)))
-      (when breakpoints
-        (aver (eq (breakpoint-kind (car breakpoints)) :fun-end))
-        (handle-fun-end-breakpoint-aux breakpoints data context)))))
-
-;;; Either HANDLE-BREAKPOINT calls this for :FUN-END breakpoints
-;;; [old C code] or HANDLE-FUN-END-BREAKPOINT calls this directly
-;;; [new C code].
-(defun handle-fun-end-breakpoint-aux (breakpoints data signal-context)
-  ;; FIXME: This looks brittle: what if we are interrupted somewhere
-  ;; here? ...or do we have interrupts disabled here?
-  (delete-breakpoint-data data)
-  (let* ((scp (sb-alien:sap-alien signal-context (* os-context-t)))
-         (frame (signal-context-frame signal-context))
-         (component (breakpoint-data-component data))
-         (cookie (code-header-ref component cookie-slot)))
-    (dolist (bpt breakpoints)
-      (funcall (breakpoint-hook-fun bpt)
-               frame bpt
-               (get-fun-end-breakpoint-values bpt scp)
-               cookie))))
+(defun handle-fun-end-breakpoint-aux (breakpoints component signal-context)
+  (when breakpoints
+    (let* ((scp (sb-alien:sap-alien signal-context (* os-context-t)))
+           (frame (signal-context-frame signal-context))
+           (cookie (code-header-ref component cookie-slot)))
+      (dolist (bpt breakpoints)
+        (unless (eq (breakpoint-status bpt) :deleted)
+          (funcall (breakpoint-hook-fun bpt)
+                   frame bpt
+                   (get-fun-end-breakpoint-values bpt scp)
+                   cookie))))))
 
 (defun get-fun-end-breakpoint-values (bpt scp)
   (let ((ocfp (int-sap (context-register
@@ -3631,10 +3796,25 @@
                   (compiled-debug-fun-compiler-debug-fun
                    (breakpoint-what bpt))))
         (results nil))
+    #+tls-based-mv-return (declare (ignorable ocfp))
     (case returns
       (:standard
        (let ((nargs (boxed-context-register scp sb-vm::nargs-offset))
              (reg-arg-offsets '#.sb-vm::*register-arg-offsets*))
+         #+tls-based-mv-return
+         (let* ((misc (sb-vm::current-thread-offset-sap sb-vm::thread-breakpoint-misc-slot))
+                (mv-sap (if (zerop (sap-int misc))
+                            (sap+ (sb-thread::current-thread-sap)
+                                  (ash sb-vm::thread-mv-return-values-slot sb-vm:word-shift))
+                            misc)))
+           (dotimes (arg-num nargs)
+             (push (if reg-arg-offsets
+                       (boxed-context-register scp (pop reg-arg-offsets))
+                       (sap-ref-lispobj mv-sap
+                                        (ash (- arg-num sb-vm::register-arg-count)
+                                             sb-vm:word-shift)))
+                   results)))
+         #-tls-based-mv-return
          (dotimes (arg-num nargs)
            (push (if reg-arg-offsets
                      (boxed-context-register scp (pop reg-arg-offsets))
@@ -3705,7 +3885,13 @@
         ;; CODE-OBJECT is implicitly pinned after leaving
         ;; WITH-PINNED-OBJECTS (and would be pinned even if the W-P-O
         ;; were deleted), so it's OK to return a SAP into CODE-OBJECT.
-        (values dst-start code-object trap-offset)))))
+        (values #-sparc dst-start
+                ;; The SPARC returns past the address in the LRA, that
+                ;; of the JMPL of the call, and its delay slot: with
+                ;; multiple values to the start of the copied code,
+                ;; and with a single value past its first branch.
+                #+sparc (sap+ dst-start -8)
+                code-object trap-offset)))))
 
 ;;;; miscellaneous
 
@@ -3731,136 +3917,10 @@
 
 ;;;; Single-stepping
 
-;;; The single-stepper works by inserting conditional trap instructions
-;;; into the generated code (see src/compiler/*/call.lisp), currently:
-;;;
-;;;   1) Before the code generated for a function call that was
-;;;      translated to a VOP
-;;;   2) Just before the call instruction for a full call
-;;;
-;;; In both cases, the trap will only be executed if stepping has been
-;;; enabled, in which case it'll ultimately be handled by
-;;; HANDLE-SINGLE-STEP-TRAP, which will either signal a stepping condition,
-;;; or replace the function that's about to be called with a wrapper
-;;; which will signal the condition.
-
-(defun handle-single-step-trap (kind callee-register-offset)
-  (let ((context (nth-interrupt-context (1- *free-interrupt-context-index*))))
-    ;; The following calls must get tail-call eliminated for
-    ;; *STEP-FRAME* to get set correctly on non-x86.
-    (if (= kind single-step-before-trap)
-        (handle-single-step-before-trap context)
-        (handle-single-step-around-trap context callee-register-offset))))
-
+;;; The frame that triggered a single-step condition.  Used to
+;;; provide a *STACK-TOP-HINT*; bound by the breakpoint stepper
+;;; when it signals a step condition.
 (defvar *step-frame* nil)
-
-(defun handle-single-step-before-trap (context)
-  (let ((step-info (single-step-info-from-context context)))
-    ;; If there was not enough debug information available, there's no
-    ;; sense in signaling the condition.
-    (when step-info
-      (let ((*step-frame*
-             (signal-context-frame (sb-alien:alien-sap context))))
-        (sb-impl::step-form step-info
-                            ;; We could theoretically store information in
-                            ;; the debug-info about to determine the
-                            ;; arguments here, but for now let's just pass
-                            ;; on it.
-                            :unknown)))))
-
-;;; This function will replace the fdefn / function that was in the
-;;; register at CALLEE-REGISTER-OFFSET with a wrapper function. To
-;;; ensure that the full call will use the wrapper instead of the
-;;; original, conditional trap must be emitted before the fdefn /
-;;; function is converted into a raw address.
-(defun handle-single-step-around-trap (context callee-register-offset)
-  ;; Fetch the function / fdefn we're about to call from the
-  ;; appropriate register.
-  (let* ((callee
-          #+linkage-space
-          (sb-vm::linkage-addr->name (context-register context callee-register-offset) :abs)
-          #-linkage-space
-          (make-lisp-obj (context-register context callee-register-offset)))
-         (step-info (single-step-info-from-context context)))
-    ;; If there was not enough debug information available, there's no
-    ;; sense in signaling the condition.
-    (unless step-info
-      (return-from handle-single-step-around-trap))
-    (let* ((fun (lambda (&rest args)
-                  (flet ((call ()
-                           (apply (typecase callee
-                                    (fdefn (fdefn-fun callee))
-                                    ((or function #+linkage-space symbol) callee))
-                                  args)))
-                    ;; Signal a step condition
-                    (let* ((step-in
-                             (let ((*step-frame* (frame-down (top-frame))))
-                               (sb-impl::step-form step-info args))))
-                      ;; And proceed based on its return value.
-                      (if step-in
-                          ;; STEP-INTO was selected. Use *STEP-OUT* to
-                          ;; let the stepper know that selecting the
-                          ;; STEP-OUT restart is valid inside this
-                          (let ((sb-impl::*step-out* :maybe))
-                            ;; Pass the return values of the call to
-                            ;; STEP-VALUES, which will signal a
-                            ;; condition with them in the VALUES slot.
-                            (unwind-protect
-                                 (multiple-value-call #'sb-impl::step-values
-                                   step-info
-                                   (call))
-                              ;; If the user selected the STEP-OUT
-                              ;; restart during the call, resume
-                              ;; stepping
-                              (when (eq sb-impl::*step-out* t)
-                                (sb-impl::enable-stepping))))
-                          ;; STEP-NEXT / CONTINUE / OUT selected:
-                          ;; Disable the stepper for the duration of
-                          ;; the call.
-                          (sb-impl::with-stepping-disabled
-                            (call)))))))
-           (new-callee (etypecase callee
-                         #+linkage-space ((or list symbol) (sb-vm::stepper-fun fun))
-                         #-linkage-space
-                         (fdefn
-                          (let ((fdefn (make-fdefn '(#:dummy))))
-                            (setf (fdefn-fun fdefn) fun)
-                            fdefn))
-                         (function fun))))
-      ;; And then store the wrapper in the same place.
-      (with-pinned-objects (new-callee)
-        ;; %SET-CONTEXT-REGISTER is a function, so the address of
-        ;; NEW-CALLEE gets converted to a fixnum before passing, which
-        ;; won't keep NEW-CALLEE pinned down. Once it's inside
-        ;; CONTEXT, which is registered in thread->interrupt_contexts,
-        ;; it will properly point to NEW-CALLEE.
-        (typecase callee
-         #+linkage-space ((or list symbol)
-          ;; the new callee is a funcallable instance that jumps to FUN.
-          ;; Point the callee register to the address of the FIN's trampoline word
-          (setf (context-register context callee-register-offset)
-                (+ (get-lisp-obj-address new-callee)
-                   (- sb-vm:n-word-bytes sb-vm:fun-pointer-lowtag))))
-         (t
-          (setf (context-register context callee-register-offset)
-                (get-lisp-obj-address new-callee))))))))
-
-;;; Given a signal context, fetch the step-info that's been stored in
-;;; the debug info at the trap point.
-(defun single-step-info-from-context (context)
-  (multiple-value-bind (code pc-offset)
-      (escaped-frame-from-context context)
-    (let* ((debug-fun (debug-fun-from-pc code pc-offset))
-           (location (code-location-from-pc debug-fun
-                                            pc-offset
-                                            nil)))
-      (handler-case
-          (progn
-            (fill-in-code-location location)
-            (code-location-debug-source location)
-            (compiled-code-location-step-info location))
-        (debug-condition ()
-          nil)))))
 
 ;;; Return the frame that triggered a single-step condition. Used to
 ;;; provide a *STACK-TOP-HINT*.
@@ -3904,3 +3964,17 @@
                 (flush-frames-above caller)
                 (return caller)))))
       ((or error debug-condition) ()))))
+
+;;;; breakpoint stepping support
+
+;;; Return the DEBUG-FUN of the function FRAME, stopped at a call
+;;; site, is about to call, or NIL.
+(defun frame-call-site-target (frame)
+  (declare (type frame frame))
+  (let ((location (frame-code-location frame)))
+    (etypecase location
+      (compiled-code-location
+       (call-site-target-debug-fun
+        (compiled-debug-fun-component (code-location-debug-fun location))
+        (compiled-code-location-pc location)
+        (compiled-frame-escaped frame))))))

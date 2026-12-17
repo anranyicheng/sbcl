@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -42,6 +42,10 @@
  ;;; miscellaneous
 
  ("src/code/cross-early" :c-headers :not-target)
+
+ ;; assembly files generally don't depend on anything that hasn't already
+ ;; been baked in to the cross-compiler
+ ("src/assembly/master" :assem :not-host)
 
  ;; This comes early because it's useful for debugging everywhere.
  ("src/code/show" :c-headers)
@@ -185,7 +189,7 @@
  ("src/compiler/policies")
 
  ("src/code/target-lfhash" :not-host)
- ("src/compiler/info-vector" :c-headers)
+ ("src/compiler/packed-info" :c-headers)
  ("src/compiler/globaldb" :c-headers)
  ("src/compiler/generic/objdef" :c-headers)
  ("src/code/lockfree-list" :c-headers)
@@ -195,7 +199,9 @@
  ("src/code/specializable-array" :not-target)
 
  ("src/compiler/sset" :c-headers)
+ #+adaptive-conset ("src/compiler/int-sset" :not-host)
  ;; for e.g. BLOCK-ANNOTATION, needed by "compiler/vop"
+ ("src/compiler/struct-flags" :c-headers)
  ("src/compiler/node" :c-headers :block-compile)
  ;; This has ASSEMBLY-UNIT-related stuff needed by core.lisp.
  ;; and LABEL, needed by IR2-NLX-INFO
@@ -230,7 +236,6 @@
  ("src/code/target-c-call"    :not-host)
 
  ("src/code/misc-aliens" :not-host)
- #+(or x86-64 system-tlabs) ("src/code/arena" :not-host)
  ("src/code/weak"             :not-host)
  ("src/code/array"            :not-host)
 
@@ -249,7 +254,7 @@
  ("src/code/target-random" :not-host)
  ;; META-FIXME: I think I figured out why this was, and fixed that,
  ;; and never removed the following comment, nor can I remember why.
- ;; FIXME: Classic CMU CL had (OPTIMIZE (SAFETY 2) (DEBUG 2) declared
+ ;; FIXME: Classic CMUCL had (OPTIMIZE (SAFETY 2) (DEBUG 2) declared
  ;; around the compilation of "code/class". Why?
  ("src/code/class" :c-headers)
  ("src/pcl/pre-warm")
@@ -361,6 +366,7 @@
  ("src/compiler/ir1tran")
  ("src/compiler/ir1tran-lambda")
  ("src/compiler/ir1-translators")
+ ("src/compiler/combination-match")
  ("src/compiler/ir1util")
  ("src/compiler/callable-args")
  ("src/compiler/locall")
@@ -372,6 +378,7 @@
  ("src/compiler/constraint-back")
  ("src/compiler/saptran")
  ("src/compiler/modarith")
+ ("src/compiler/perfect-hash")
  ("src/compiler/sxhash")
  ("src/code/quantifiers")
  ("src/compiler/bitops-derive-type")
@@ -391,15 +398,17 @@
  ("src/compiler/target-dstate" :not-host)
  ("src/compiler/asm-target/insts")
  #+avx2 ("src/compiler/{arch}/avx2-insts")
+ #+avx512 ("src/compiler/{arch}/avx512-insts")
  ("src/compiler/{arch}/macros")
 
  ("src/assembly/{arch}/support")
 
  ("src/compiler/{arch}/move")
  ("src/compiler/{arch}/float")
+ ("src/compiler/{arch}/sap")
  #+sb-simd-pack ("src/compiler/{arch}/simd-pack")
  #+sb-simd-pack-256 ("src/compiler/{arch}/simd-pack-256")
- ("src/compiler/{arch}/sap")
+ #+sb-simd-pack-512 ("src/compiler/{arch}/simd-pack-512")
  ("src/compiler/{arch}/char")
  ("src/compiler/{arch}/system")
  ("src/compiler/{arch}/memory")
@@ -414,8 +423,6 @@
  ("src/assembly/{arch}/array")
  ("src/assembly/{arch}/arith")
  ("src/assembly/{arch}/alloc")
- ;; assembly files are all loaded by genesis before any compiled files.
- ("src/assembly/master" :assem :not-host)
 
  ("src/compiler/float-tran")
  ("src/compiler/array-tran")
@@ -445,7 +452,6 @@
  #+(and x86-64 sb-thread) ("src/compiler/{arch}/tls")
  ("src/compiler/{arch}/call")
  ("src/compiler/{arch}/nlx")
- ("src/compiler/generic/late-nlx")
  ("src/compiler/{arch}/show")
  ("src/compiler/{arch}/array")
  ("src/compiler/generic/type-error")
@@ -459,9 +465,13 @@
  ("src/compiler/ltv")
  ("src/compiler/gtn")
  ("src/compiler/ltn")
+ ("src/compiler/select-tagging")
  ("src/compiler/stack")
  ("src/compiler/control")
  ("src/compiler/entry")
+
+ ("src/compiler/generic/generic-vops")
+
  ("src/compiler/ir2tran")
 
  ("src/compiler/generic/vm-ir2tran")
@@ -551,8 +561,6 @@
 
  ("src/code/target-misc"       :not-host) ; dribble-stream, used by "save"
 
- ("src/code/early-step")                  ; target-thread needs *STEP-OUT*
-
  ("src/code/avltree"           :c-headers)
  ("src/code/target-thread"     :not-host)
 
@@ -560,6 +568,7 @@
  ;; defines SB-DI:DO-DEBUG-FUN-BLOCKS, needed by target-disassem.lisp
  ("src/code/debug-int" :not-host)
  ("src/code/gc"                :not-host)
+ #+system-tlabs ("src/code/arena" :not-host)
 
  ("src/code/interr" :not-host)
 
@@ -573,6 +582,7 @@
  #+avx2 ("src/compiler/{arch}/target-avx2-insts" :not-host)
 
  ("src/code/debug" :not-host)
+ ("src/compiler/keytran" :not-host)
 
  ("src/code/octets" :not-host)
  ("src/code/external-formats/enc-basic" :not-host)
@@ -619,10 +629,7 @@
 (("src/code/room" ; for MAP-ALLOCATED-OBJECTS
   #+x86-64 "src/code/text-space" ; needs src/code/room
   "src/code/warm-error"
-  ;; Redefine some functions that contributed to far too numerous
-  ;; xperfecthash entries due to variation by build configuration.
-  "src/compiler/generic/static-syms"
- #+(and sb-futex (or arm64 x86-64)) "src/code/rwlock"
+ #+(and rwlock sb-futex (or arm64 x86-64)) "src/code/rwlock"
   "src/code/icf"
   "src/code/defpackage")
 
@@ -691,7 +698,6 @@
   "src/pcl/env"
   "src/pcl/documentation"
   "src/pcl/print-object"
-  "src/pcl/precom1"
   "src/pcl/precom2"
   "src/code/ntrace")
 
@@ -729,6 +735,6 @@
   "src/code/query"
   "src/code/timer"
   "src/code/repack-xref"
-  #+cheneygc "src/code/purify"
+  "src/code/purify"
   "src/code/module"
   "src/code/save"))

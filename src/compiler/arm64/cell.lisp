@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -70,7 +70,6 @@
 (define-vop (checked-cell-ref)
   (:args (object :scs (descriptor-reg) :to :save))
   (:results (value :scs (descriptor-reg any-reg)))
-  (:policy :fast-safe)
   (:vop-var vop)
   (:save-p :compute-only))
 
@@ -190,7 +189,6 @@
   (:args (object :scs (descriptor-reg)))
   (:conditional)
   (:info target not-p)
-  (:policy :fast-safe)
   (:temporary (:scs (descriptor-reg)) value)
   (:translate boundp)
   #+sb-thread
@@ -217,7 +215,6 @@
   (:translate symbol-global-value))
 
 (define-vop (symbol-global-value)
-  (:policy :fast-safe)
   (:translate symbol-global-value)
   (:args (object :scs (descriptor-reg) :to (:result 1)))
   (:results (value :scs (descriptor-reg any-reg)))
@@ -230,7 +227,6 @@
       (inst b :eq err-lab))))
 
 (define-vop (symbol-hash)
-  (:policy :fast-safe)
   (:translate symbol-hash)
   (:args (symbol :scs (descriptor-reg)))
   (:results (res :scs (unsigned-reg)))
@@ -250,7 +246,6 @@
   (:results (result :scs (unsigned-reg)))
   (:result-types positive-fixnum)
   (:translate symbol-package-id)
-  (:policy :fast-safe)
   (:generator 1
     #.(assert (= sb-impl::package-id-bits 16))
     (inst ldrh result (@ symbol (- 2 other-pointer-lowtag))))) ; little-endian
@@ -267,7 +262,6 @@
   #+sb-thread
   (:temporary (:sc any-reg) tls-index)
   (:temporary (:sc non-descriptor-reg) lip)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 15
     (emit-gengc-barrier symbol nil lip (vop-nth-arg 2 vop))
@@ -309,7 +303,6 @@
   #+sb-thread
   (:temporary (:sc any-reg) tls-index)
   (:temporary (:sc non-descriptor-reg) lip)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:guard (member :arm-v8.1 *backend-subfeatures*))
   (:generator 14
@@ -338,7 +331,6 @@
 
 (define-vop (safe-fdefn-fun)
   (:translate safe-fdefn-fun)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg) :to :save))
   (:results (value :scs (descriptor-reg any-reg)))
   (:vop-var vop)
@@ -352,7 +344,6 @@
     RETRY))
 
 (define-vop (set-fdefn-fun)
-  (:policy :fast-safe)
   (:args (function :scs (descriptor-reg))
          (fdefn :scs (descriptor-reg)))
   (:temporary (:scs (non-descriptor-reg)) lip)
@@ -370,7 +361,6 @@
     (storew function fdefn fdefn-fun-slot other-pointer-lowtag)))
 
 (define-vop (fdefn-makunbound)
-  (:policy :fast-safe)
   (:translate fdefn-makunbound)
   (:args (fdefn :scs (descriptor-reg)))
   (:temporary (:scs (non-descriptor-reg)) temp)
@@ -531,12 +521,10 @@
     (store-binding-stack-pointer bsp)))
 
 (define-vop (unbind-to-here)
-  (:args (arg :scs (descriptor-reg any-reg) :target where))
-  (:temporary (:scs (any-reg) :from (:argument 0)) where)
+  (:args (where :scs (descriptor-reg any-reg)))
   (:temporary (:scs (descriptor-reg)) symbol value)
   (:temporary (:scs (any-reg)) bsp)
   (:generator 0
-    (move where arg)
     (unbind-to-here where symbol value bsp)))
 
 #-sb-thread
@@ -593,9 +581,12 @@
 (define-vop (closure-init)
   (:args (object :scs (descriptor-reg))
          (value :scs (descriptor-reg any-reg)))
-  (:info offset dx)
+  (:arg-refs nil value-ref)
+  (:info offset dx barrier)
   (:ignore dx)
   (:generator 4
+    (when barrier
+      (emit-gengc-barrier object nil tmp-tn value-ref))
     (storew value object (+ closure-info-offset offset) fun-pointer-lowtag)))
 
 (define-vop (closure-init-from-fp)
@@ -612,7 +603,6 @@
 ;;;; Instance hackery:
 
 (define-vop ()
-  (:policy :fast-safe)
   (:translate %instance-length)
   (:args (struct :scs (descriptor-reg)))
   (:results (res :scs (unsigned-reg)))
@@ -628,7 +618,6 @@
   instance-pointer-lowtag (descriptor-reg any-reg) * %instance-set)
 
 (define-vop (%instance-cas word-index-cas)
-  (:policy :fast-safe)
   (:translate %instance-cas)
   (:variant instance-slots-offset instance-pointer-lowtag)
   (:arg-types instance tagged-num * *))
@@ -653,7 +642,6 @@
   (:translate %raw-instance-cas/signed-word))
 
 (define-vop (%instance-cas-v8.1 word-index-cas-v8.1)
-  (:policy :fast-safe)
   (:translate %instance-cas)
   (:variant instance-slots-offset instance-pointer-lowtag)
   (:arg-types instance tagged-num * *))
@@ -686,7 +674,6 @@
 #-darwin-jit
 (define-vop (code-header-set)
   (:translate code-header-set)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg))
          (value :scs (any-reg descriptor-reg)))
@@ -775,15 +762,14 @@
                         `((,move-macro result value))))))
          (multiple-value-bind (immediate-sc immediate-value)
              (case name
-               (single (values 'single-immediate 0f0))
-               (double (values 'double-immediate 0d0))
-               (complex-single (values 'complex-single-immediate #c(0f0 0f0)))
-               ;(complex-double (values 'complex-double-immediate #c(0d0 0d0)))
+               (single (values 'fp-immediate 0f0))
+               (double (values 'fp-immediate 0d0))
+               (complex-single (values 'fp-immediate #c(0f0 0f0)))
+               ;(complex-double (values 'fp-immediate #c(0d0 0d0)))
                (t (values 'immediate 0)))
            `(progn
               (define-vop ()
                 (:translate ,(symbolicate "%RAW-INSTANCE-REF/" name))
-                (:policy :fast-safe)
                 (:args (object :scs (descriptor-reg))
                        (index :scs (any-reg immediate)))
                 (:arg-types * positive-fixnum)
@@ -793,7 +779,6 @@
                 (:generator 5 ,@(emit-generator 'ldr nil)))
               (define-vop ()
                 (:translate ,(symbolicate "%RAW-INSTANCE-SET/" name))
-                (:policy :fast-safe)
                 (:args (object :scs (descriptor-reg))
                        (index :scs (any-reg immediate))
                        (value :scs (,value-sc (,immediate-sc
@@ -811,11 +796,10 @@
   (def single single-float single-reg move-float)
   (def double double-float double-reg move-float)
   (def complex-single complex-single-float complex-single-reg move-float)
-  (def complex-double complex-double-float complex-double-reg move-complex-double))
+  (def complex-double complex-double-float complex-double-reg move))
 
 (define-vop (raw-instance-atomic-incf/word)
   (:translate %raw-instance-atomic-incf/word)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg))
          (diff :scs (unsigned-reg)))
@@ -840,7 +824,6 @@
 
 (define-vop (raw-instance-atomic-incf/word-v8.1)
   (:translate %raw-instance-atomic-incf/word)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg))
          (diff :scs (unsigned-reg)))

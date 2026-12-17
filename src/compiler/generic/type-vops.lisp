@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -187,15 +187,7 @@
 (define-type-vop simd-pack-p (simd-pack-widetag))
 #+sb-simd-pack-256
 (define-type-vop simd-pack-256-p (simd-pack-256-widetag))
-
-;;; Not type vops, but generic over all backends
-(macrolet ((def (name lowtag)
-             `(define-vop ()
-                (:translate ,name)
-                (:policy :fast-safe)
-                (:args (x :scs (descriptor-reg)))
-                (:results (res :scs (unsigned-reg)))
-                (:result-types unsigned-num)
-                (:generator 2 (loadw res x 0 ,lowtag)))))
-  (def function-header-word fun-pointer-lowtag)
-  (def instance-header-word instance-pointer-lowtag))
+#+sb-simd-pack-512
+(progn
+  (define-type-vop simd-pack-512-p (simd-pack-512-widetag))
+  (define-type-vop simd-pack-512-mask-p (simd-pack-512-mask-widetag)))

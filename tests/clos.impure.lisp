@@ -11,8 +11,6 @@
 ;;;; absolutely no warranty. See the COPYING and CREDITS files for
 ;;;; more information.
 
-#+interpreter (invoke-restart 'run-tests::skip-file)
-
 (load "compiler-test-util.lisp")
 (defpackage "CLOS-IMPURE"
   (:use "CL" "SB-EXT" "ASSERTOID" "TEST-UTIL" "COMPILER-TEST-UTIL"))
@@ -973,7 +971,7 @@
 (let ((x (make-string-output-stream)))
   (let ((value (bug222-b t x)))
     ;; not specified by ANSI
-    #+#.(cl:if (cl:eq sb-ext:*evaluator-mode* :compile) '(and) '(or))
+    #-interpreter
     (assert (= value 3)))
   ;; specified.
   (assert (char= (char (get-output-stream-string x) 0) #\1)))
@@ -2284,7 +2282,7 @@
   y))
 (defun i-cause-an-gf-info-update ()
   (i-dont-want-to-be-clobbered-2 t t t))
-(with-test (:name (defgeneric :should-clobber-ftype))
+(with-test (:name (defgeneric :should-clobber-ftype) :skipped-on :interpreter)
   ;; (because it doesn't check the argument or result types)
   (assert (equal '(function (t t t) *)
                  (sb-kernel:type-specifier
@@ -2351,7 +2349,7 @@
                         (setf slot :value)
                         (go TAG)))
      TAG)))
-(with-test (:name :bug-520366)
+(with-test (:name :bug-520366 :skipped-on :interpreter)
   (let ((callees (find-named-callees #'bar-520366)))
     (assert (equal '(quux-520366) callees))))
 
@@ -2433,7 +2431,7 @@
              (symbol-name s)))
     (assert (equal "FOO" (funcall 'lp-618387 :foo)))))
 
-(with-test (:name (defmethod :pcl-spurious-ignore-warnings))
+(with-test (:name (defmethod :pcl-spurious-ignore-warnings) :skipped-on :interpreter)
   (defgeneric no-spurious-ignore-warnings (req &key key))
   (handler-bind ((warning (lambda (x) (error "~A" x))))
     (eval
@@ -2700,6 +2698,22 @@
         (count2 (hash-table-count sb-pcl::*fgens*)))
     (declare (ignore foo bar))
     (assert (= count0 count1 count2))))
+
+;; and for effective methods that check keywords
+(defclass fgens-keys-a () ())
+(defclass fgens-keys-b () ())
+(defgeneric fgens-keys (x &key))
+(defmethod fgens-keys ((x fgens-keys-a) &key k) k)
+(defmethod fgens-keys ((x fgens-keys-b) &key k) k)
+(with-test (:name (:fgens-sharing :keyword-check))
+  (let* ((a (make-instance 'fgens-keys-a))
+         (b (make-instance 'fgens-keys-b))
+         (foo (fgens-keys a :k 1))
+         (count1 (hash-table-count sb-pcl::*fgens*))
+         (bar (fgens-keys b :k 1))
+         (count2 (hash-table-count sb-pcl::*fgens*)))
+    (declare (ignore foo bar))
+    (assert (= count1 count2))))
 
 
 ;;; Classes shouldn't be their own direct or indirect superclasses or

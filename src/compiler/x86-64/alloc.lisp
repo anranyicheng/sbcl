@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -213,6 +213,9 @@
 (define-vop (sb-c::end-pseudo-atomic)
   (:generator 1 (emit-end-pseudo-atomic)))
 
+(defun avx512-tn-p (tn)
+  (sc-is tn int-avx512-reg double-avx512-reg single-avx512-reg mask-reg))
+
 ;;; Emit code to allocate an object with a size in bytes given by
 ;;; SIZE into ALLOC-TN. The size may be an integer of a TN.
 ;;; NODE may be used to make policy-based decisions.
@@ -248,12 +251,12 @@
            (free-pointer (thread-slot-ea
                           (if systemp
                               (if (eql type +cons-primtype+)
-                                   thread-sys-cons-tlab-slot
-                                   thread-sys-mixed-tlab-slot)
-                               (if (eql type +cons-primtype+)
-                                   thread-cons-tlab-slot
-                                   thread-mixed-tlab-slot))
-                           #+gs-seg thread-temp))
+                                  thread-sys-cons-tlab-slot
+                                  thread-sys-mixed-tlab-slot)
+                              (if (eql type +cons-primtype+)
+                                  thread-cons-tlab-slot
+                                  thread-mixed-tlab-slot))
+                          #+gs-seg thread-temp))
            (end-addr (ea (sb-x86-64-asm::ea-segment free-pointer)
                          (+ n-word-bytes (ea-disp free-pointer))
                          (ea-base free-pointer))))
@@ -326,7 +329,7 @@
 ;;; below the region's free pointer. Right now we can do the inits either inside or outside
 ;;; of pseudo-atomic because all pages except CONS are prezeroed.
 (defun emit-alloc-other (node thread-temp widetag nwords result-tn
-                         &optional alloc-temps init
+                         &key alloc-temps init
                          &aux (bytes (pad-data-block nwords)))
   (declare (dynamic-extent init))
   #+bignum-assertions
@@ -505,7 +508,6 @@
   (:vop-var vop)
   (:node-var node)
   (:translate acons)
-  (:policy :fast-safe)
   (:generator 10
     (cond
       ((node-stack-allocate-p node)
@@ -595,12 +597,175 @@
             (inst mov (ea (- -8 list-pointer-lowtag) temp) temp))
           (finish-list alloc result))))))
 
+(define-allocator (list-copier-helper)
+  (:translate list-copier-helper)
+  (:args (list :scs (descriptor-reg) :target input))
+  (:results (remaining-input :scs (descriptor-reg))
+            (new-list-head :scs (descriptor-reg))
+            (new-list-tail :scs (descriptor-reg)))
+  (:temporary (:sc descriptor-reg :from (:argument 0) :to (:result 0)) input)
+  (:temporary (:sc descriptor-reg :to (:result 0)) freeptr limit temp)
+  (:temporary (:sc descriptor-reg :to (:result 2)) last)
+#|
+Register lifetime specs:
+
+                  :load  (:argument 0)  (:result 0)  (:result 1)  (:result 2)
+list:            --------------|
+remaining-input:                             |--------------------------------
+new-list-head:                                            |-------------------
+new-list-tail:                                                         |------
+input:                         |-------------|
+freeptr:            |------------------------|
+limit:              |------------------------|
+temp:               |------------------------|
+last:               |--------------------------------------------------|
+|#
+
+  (:generator 0
+    (move input list)
+    (let* ((systemp (system-tlab-p 0 node))
+           (tlab (if systemp thread-sys-cons-tlab-slot thread-cons-tlab-slot))
+           (freeptr-ea (thread-slot-ea tlab)) ; #+gs-seg is bitrotted
+           (limit-ea (ea (sb-x86-64-asm::ea-segment freeptr-ea)
+                         (+ n-word-bytes (ea-disp freeptr-ea))
+                         (ea-base freeptr-ea)))
+           (fallback (gen-label)))
+      (pseudo-atomic ()
+        (inst mov freeptr freeptr-ea)
+        (inst mov limit limit-ea)
+        (inst cmp freeptr limit)
+        (inst jmp :ae fallback)
+        (inst mov last freeptr)
+        ;; FREEPTR becomes the head of the result list. Don't need to know the
+        ;; original value of FREEPTR until returning from the vop.
+        ;; Thus we can use it to allocate each additional cons.
+        (inst push freeptr)
+        LOOP
+        (inst add freeptr 16) ; this is where the next cons will go
+        COPY
+        (loadw temp input cons-car-slot list-pointer-lowtag)
+        (loadw input input cons-cdr-slot list-pointer-lowtag)
+        (storew temp last cons-car-slot 0)
+        ;; Termination test - INPUT is an atom, our TLAB is out of space
+        (inst lea :dword temp (ea (- list-pointer-lowtag) input))
+        (inst cmp input null-tn)
+        (inst jmp :e TERMINATE)
+        (inst test :byte temp lowtag-mask)
+        (inst jmp :nz TERMINATE)
+        (inst cmp freeptr limit)
+        (inst jmp :ae PARTIAL)
+        ;; chain LAST to its successor
+        (inst lea temp (ea list-pointer-lowtag freeptr))
+        (storew temp last cons-cdr-slot 0)
+        (inst mov last freeptr)
+        (inst jmp LOOP)
+        (assemble (:elsewhere)
+          (emit-label FALLBACK)
+          (inst push 16)
+          (invoke-asm-routine 'call (if systemp 'sys-list-alloc-tramp 'list-alloc-tramp) node)
+          (inst mov last (ea rsp-tn)) ; load LAST from the stack, but don't pop
+          (inst mov freeptr freeptr-ea) ; was already bumped by the C fallback
+          (inst mov limit limit-ea)
+          (inst jmp COPY))
+      PARTIAL
+        ;; Plop a 0 in the CDR of LAST, and return the remainder of the input.
+        (storew 0 last cons-cdr-slot 0)
+        ;; The input list has more conses but our TLAB ran out of space.
+        ;; Writeback FREEPTR first because any of the vop results could pack into this register.
+        (inst mov freeptr-ea freeptr)
+        ;; Moving INPUT to REMAINING-INPUT can not clobber LAST, because LAST
+        ;; and INPUT can't be packed in the same physical reg.
+        (inst mov remaining-input input) ; first vop result
+        (inst jmp OUT)
+      TERMINATE
+        (storew input last cons-cdr-slot 0)
+        ;; We were able to copy the whole input.
+        (inst mov freeptr-ea freeptr) ; as above, writeback first
+        (inst mov remaining-input null-tn) ; first vop result. This also can't clobber LAST
+      OUT
+        (inst lea new-list-tail (ea list-pointer-lowtag last)) ; 3rd vop result
+        (inst pop new-list-head) ; 2nd vop result
+        (inst add new-list-head list-pointer-lowtag)))))
+
+(define-allocator (list-reverse-helper)
+  (:translate list-reverse-helper)
+  (:args (list :scs (descriptor-reg) :target input)
+         (tail :scs (descriptor-reg any-reg) :target acc))
+  (:results (remaining-input :scs (descriptor-reg))
+            (result :scs (descriptor-reg)))
+  (:temporary (:sc descriptor-reg :from (:argument 0) :to (:result 0)
+               :target remaining-input) input)
+  (:temporary (:sc descriptor-reg :from (:argument 1) :to (:result 1)
+               :target result) acc)
+  (:temporary (:sc descriptor-reg :from :eval :to (:result 0)) freeptr limit temp)
+#|
+Register lifetime specs:
+                  (:argument 0)  (:argument 1)  :eval  (:result 0)  (:result 1)
+list:            -------|
+tail:            ----------------------|
+remaining-input:                                            |-------------------
+result:                                                                  |------
+input:                  |-----------------------------------|
+acc:                                   |---------------------------------|
+freeptr:                                          |---------|
+limit:                                            |---------|
+temp:                                             |---------|
+|#
+  (:generator 0
+    (move input list)
+    (move acc tail)
+    (let* ((systemp (system-tlab-p 0 node))
+           (tlab (if systemp thread-sys-cons-tlab-slot thread-cons-tlab-slot))
+           (freeptr-ea (thread-slot-ea tlab)) ; #+gs-seg is bitrotted
+           (limit-ea (ea (sb-x86-64-asm::ea-segment freeptr-ea)
+                         (+ n-word-bytes (ea-disp freeptr-ea))
+                         (ea-base freeptr-ea)))
+           (fallback (gen-label)))
+      (pseudo-atomic ()
+        (inst mov freeptr freeptr-ea)
+        (inst mov limit limit-ea)
+        (inst cmp freeptr limit)
+        (inst jmp :ae fallback)
+        LOOP
+        (loadw temp input cons-car-slot list-pointer-lowtag)
+        (loadw input input cons-cdr-slot list-pointer-lowtag)
+        (storew temp freeptr cons-car-slot 0)
+        (storew acc freeptr cons-cdr-slot 0)
+        (inst lea acc (ea list-pointer-lowtag freeptr))
+        (inst add freeptr 16)
+        CHECK
+        ;; Stop if INPUT is not a cons, or our TLAB is out of space.
+        (inst lea :dword temp (ea (- list-pointer-lowtag) input))
+        (inst cmp input null-tn)
+        (inst jmp :e DONE)
+        (inst test :byte temp lowtag-mask)
+        (inst jmp :nz DONE)
+        (inst cmp freeptr limit)
+        (inst jmp :b LOOP)
+        (assemble (:elsewhere)
+          (emit-label FALLBACK)
+          (inst push 16)
+          (invoke-asm-routine 'call (if systemp 'sys-list-alloc-tramp 'list-alloc-tramp) node)
+          (inst pop freeptr) ; newly allocated cons (untagged)
+          (loadw temp input cons-car-slot list-pointer-lowtag)
+          (loadw input input cons-cdr-slot list-pointer-lowtag)
+          (storew temp freeptr cons-car-slot 0)
+          (storew acc freeptr cons-cdr-slot 0)
+          (inst lea acc (ea list-pointer-lowtag freeptr))
+          (inst mov freeptr freeptr-ea) ; was already bumped by the C fallback
+          (inst mov limit limit-ea)
+          (inst jmp CHECK))
+        DONE
+        ;; Writeback FREEPTR first because any of the vop results could pack into it.
+        (inst mov freeptr-ea freeptr)
+        (move remaining-input input)
+        (move result acc)))))
+
 (define-vop ()
   (:translate unaligned-dx-cons)
   (:args (car))
   (:results (result :scs (descriptor-reg)))
   (:ignore car)
-  (:policy :fast-safe)
   (:generator 0
     (inst push null-tn)
     (inst lea result (ea (- list-pointer-lowtag n-word-bytes) rsp-tn))))
@@ -642,41 +807,6 @@
       (inst mov size (object-slot-ea object slot lowtag) word)))))
 
 ;;; ALLOCATE-VECTOR
-(defun store-string-trailing-null (vector type length words)
-  ;; BASE-STRING needs to have a null terminator. The byte is inaccessible
-  ;; to lisp, so clear it now.
-  (cond ((and (sc-is type immediate)
-              (/= (tn-value type) sb-vm:simple-base-string-widetag))) ; do nothing
-        ((and (sc-is type immediate)
-              (= (tn-value type) sb-vm:simple-base-string-widetag)
-              (sc-is length immediate))
-         (inst mov :byte (ea (- (+ (ash vector-data-offset word-shift)
-                                   (tn-value length))
-                                other-pointer-lowtag)
-                             vector)
-               0))
-        ;; Zeroizing the entire final word is easier than using LENGTH now.
-        ((sc-is words immediate)
-         ;; I am not convinced that this case is reachable -
-         ;; we won't DXify a vector of unknown type.
-         (inst mov :qword
-               ;; Given N data words, write to word N-1
-               (ea (- (ash (+ (tn-value words) vector-data-offset -1)
-                           word-shift)
-                      other-pointer-lowtag)
-                   vector)
-               0))
-        (t
-         ;; This final case is ok with 0 data words - it might clobber the LENGTH
-         ;; slot, but subsequently we rewrite that slot.
-         ;; But strings always have at least 1 word, so no worries either way.
-         (inst mov :qword
-               (ea (- (ash (1- vector-data-offset) word-shift)
-                      other-pointer-lowtag)
-                   vector
-                   words (ash 1 (- word-shift n-fixnum-tag-bits)))
-               0))))
-
 (macrolet ((calc-size-in-bytes (n-words size-tn)
              `(cond ((sc-is ,n-words immediate)
                      (pad-data-block (+ (tn-value ,n-words) vector-data-offset)))
@@ -686,10 +816,17 @@
                                nil ,n-words (ash 1 (- word-shift n-fixnum-tag-bits))))
                      (inst and ,size-tn (lognot lowtag-mask))
                      ,size-tn)))
-           (put-header (vector-tn lowtag type len zeroed temp)
+           (put-header (dx vector-tn lowtag type len temp
+                        &aux (zeroed (if dx nil t)))
              `(let ((len (if (sc-is ,len immediate) (fixnumize (tn-value ,len)) ,len))
                     (type (if (sc-is ,type immediate) (tn-value ,type) ,type)))
-                (storew* type ,vector-tn 0 ,lowtag ,zeroed ,temp)
+                ,(if dx
+                     `(let* ((flag +vector-alloc-dynamic-extent-bit+)
+                             (known-type (integerp type)))
+                        (storew (if known-type (logior type flag) type) ,vector-tn 0 ,lowtag)
+                        (unless known-type
+                          (inst or :byte (ea (- 3 ,lowtag) ,vector-tn) (ash flag -24))))
+                     `(storew* type ,vector-tn 0 ,lowtag ,zeroed ,temp))
                 #+ubsan (inst mov :dword (vector-len-ea ,vector-tn ,lowtag) len)
                 #-ubsan (storew* len ,vector-tn vector-length-slot
                                        ,lowtag ,zeroed ,temp)))
@@ -731,7 +868,6 @@
     (:arg-types #+ubsan (:constant t)
                 positive-fixnum positive-fixnum positive-fixnum)
     (:temporary (:sc unsigned-reg) temp)
-    (:policy :fast-safe)
     (:generator 100
       #+ubsan
       (when (want-shadow-bits)
@@ -746,7 +882,7 @@
         (let ((nbytes (calc-shadow-bits-size result)))
           (allocating ()
             ;; Allocate the bits into RESULT
-            (allocation simple-bit-vector-widetag nbytes 0 result temp nil)
+            (allocation simple-bit-vector-widetag nbytes 0 result temp nil )
             (inst mov :byte (ea result) simple-bit-vector-widetag)
             (inst mov :dword (vector-len-ea result 0)
                   (if (sc-is length immediate) (fixnumize (tn-value length)) length))
@@ -785,7 +921,7 @@
                           size-tn instrumentation-temp)
         (allocating ()
          (allocation type size-tn 0 result alloc-temp)
-         (put-header result 0 type length t alloc-temp)
+         (put-header nil result 0 type length alloc-temp)
          (inst or :byte result other-pointer-lowtag)))
       #+ubsan
       (cond ((want-shadow-bits)
@@ -803,6 +939,7 @@
            (words :scs (any-reg (immediate
                                  (typep (pad-data-block (+ (tn-value tn) vector-data-offset))
                                         'sc-offset)))))
+    (:arg-refs type-ref)
     (:results (result :scs (descriptor-reg) :from :load))
     (:temporary (:sc unsigned-reg) bytes)
     (:node-var node)
@@ -812,7 +949,6 @@
     #+ubsan (:temporary (:sc any-reg :offset rax-offset) rax)
     #+ubsan (:temporary (:sc any-reg :offset rcx-offset) rcx)
     #+ubsan (:temporary (:sc any-reg :offset rdi-offset) rdi)
-    (:policy :fast-safe)
     (:generator 10
       #+ubsan
       (when (want-shadow-bits)
@@ -839,10 +975,10 @@
                           ;; If already aligned RSP, don't need to do it again.
                           #+ubsan (and (want-shadow-bits) :aligned-stack))
         ;; NB: store the trailing null BEFORE storing the header,
-        ;; in case the length in words is 0, which stores into the LENGTH slot
-        ;; as if it were element -1 of data (which probably can't happen).
-        (store-string-trailing-null result type length words)
-        (put-header result other-pointer-lowtag type length nil nil)
+        ;; in case runtime WORDS is 0 for a non-base-string of dynamic TYPE,
+        ;; which stores into the LENGTH slot as element -1 of data.
+        (store-string-trailing-null result type-ref length words)
+        (put-header t result other-pointer-lowtag type length nil)
         )
       #+ubsan
       (cond ((want-shadow-bits)
@@ -857,6 +993,7 @@
     (:args (type :scs (unsigned-reg immediate))
            (length :scs (any-reg immediate))
            (words :scs (any-reg immediate)))
+    (:arg-refs type-ref)
     (:results (result :scs (descriptor-reg) :from :load))
     (:arg-types #+ubsan (:constant t)
                 positive-fixnum positive-fixnum positive-fixnum)
@@ -867,16 +1004,15 @@
     (:temporary (:sc unsigned-reg) bytes)
     (:node-var node)
     (:vop-var vop)
-    (:policy :fast-safe)
     (:generator 10
       (let ((size (calc-size-in-bytes words bytes)))
         ;; Compute tagged pointer sooner than later since access off RSP
         ;; requires an extra byte in the encoding anyway.
         (stack-allocation size other-pointer-lowtag result)
-        (store-string-trailing-null result type length words)
+        (store-string-trailing-null result type-ref length words)
         (when (sb-c::make-vector-check-overflow-p node)
           (generate-stack-overflow-check vop size))
-        (put-header result other-pointer-lowtag type length nil nil)
+        (put-header t result other-pointer-lowtag type length nil)
         (cond ((sc-is words immediate)
                (inst mov rcx (+ (tn-value words) vector-data-offset)))
               (t
@@ -922,7 +1058,6 @@
            (element :scs (any-reg descriptor-reg)))
     (:results (result :scs (descriptor-reg) :from :load))
     (:arg-types positive-fixnum *)
-    (:policy :fast-safe)
     (:node-var node)
     (:vop-var vop)
     (:temporary (:sc unsigned-reg) bytes)
@@ -953,7 +1088,6 @@
            (element :scs (any-reg descriptor-reg)))
     (:results (result :scs (descriptor-reg) :from :load))
     (:arg-types positive-fixnum *)
-    (:policy :fast-safe)
     (:temporary (:sc descriptor-reg) tail next limit)
     (:generator 20
       (multiple-value-bind (size scale)
@@ -993,13 +1127,13 @@
       done))) ; label needed by calc-size-in-bytes
 
 (define-allocator (make-fdefn)
-  (:policy :fast-safe)
   (:translate make-fdefn)
   (:args (name :scs (descriptor-reg) :to :eval))
   (:results (result :scs (descriptor-reg) :from :argument))
   (:generator 37
-    (alloc-other fdefn-widetag fdefn-size result nil
-      (lambda () (storew name result fdefn-name-slot other-pointer-lowtag)))))
+    (alloc-other fdefn-widetag fdefn-size result
+                 :init (lambda ()
+                         (storew name result fdefn-name-slot other-pointer-lowtag)))))
 
 (define-allocator (make-closure)
   (:info label length stack-allocate-p)
@@ -1048,10 +1182,11 @@
                 :load-if (not (reg-or-legal-imm32-p value))))
   (:results (result :scs (descriptor-reg) :from :eval))
   (:generator 10
-    (alloc-other value-cell-widetag value-cell-size result nil
-      (lambda ()
-        (storew (encode-value-if-immediate value)
-                result value-cell-value-slot other-pointer-lowtag)))))
+    (alloc-other value-cell-widetag value-cell-size result
+                 :init
+                 (lambda ()
+                   (storew (encode-value-if-immediate value)
+                           result value-cell-value-slot other-pointer-lowtag)))))
 
 ;;;; automatic allocators for primitive objects
 
@@ -1222,6 +1357,7 @@
   (:temporary (:sc unsigned-reg :offset rbx-offset) rbx)
   (:temporary (:sc unsigned-reg :offset rcx-offset) rcx)
   (:temporary (:sc unsigned-reg) header)
+  (:save-p :avx512)
   (:generator 1
     ;; fixedobj_pages alien linkage entry: 1 PTE per page, 12-byte struct
     (inst mov rbx (rip-relative-ea (make-fixup "fixedobj_pages" :foreign-dataref)))
@@ -1237,36 +1373,36 @@
     ;; There is no way to inform GC that we are currently looking at a page
     ;; in anticipation of allocating to it.
     (allocating ()
-       (inst mov :dword rax (ea 4 rax)) ; rax := fixedobj_page_hint[1] (sizeclass=SYMBOL)
-       (inst test :dword rax rax)
-       (inst jmp :z FAIL) ; fail if hint page is 0
-       (inst lea rbx (ea rbx rax 8))  ; rbx := &fixedobj_pages[hint].free_index
-       ;; compute fixedobj_page_address(hint) into RAX
-       (inst mov rcx (rip-relative-ea (make-fixup "FIXEDOBJ_SPACE_START" :foreign-dataref)))
-       (inst shl rax (integer-length (1- immobile-card-bytes)))
-       (inst add rax (ea rcx))
-       ;; load the page's free pointer
-       (inst mov :dword rcx (ea rbx)) ; rcx := fixedobj_pages[hint].free_index
-       ;; fail if allocation would overrun the page
-       (inst cmp :dword rcx (- immobile-card-bytes (* symbol-size n-word-bytes)))
-       (inst jmp :a FAIL)
-       ;; compute address of the allegedly free memory block into RESULT
-       (inst lea result (ea rcx rax)) ; free_index + page_base
-       ;; read the potential symbol header
-       (inst mov rax (ea result))
-       (inst test :dword rax 1)
-       (inst jmp :nz FAIL) ; not a fixnum implies already taken
-       ;; try to claim this word of memory
-       (inst mov header (compute-object-header (1- symbol-size) symbol-widetag))
-       (inst cmpxchg :lock (ea result) header)
-       (inst jmp :ne FAIL) ; already taken
-       ;; compute new free_index = spacing + old header + free_index
-       (inst lea :dword rax (ea (* symbol-size n-word-bytes) rax rcx))
-       (inst mov :dword (ea rbx) rax) ; store new free_index
-       ;; set the low bit of the 'gens' field
-       (inst or :lock :byte (ea 7 rbx) 1) ; 7+rbx = &fixedobj_pages[i].attr.parts.gens_
-       (inst or :byte result other-pointer-lowtag) ; make_lispobj()
-       (inst jmp OUT)
-       FAIL
-       (inst mov result null-tn)
-       OUT)))
+      (inst mov :dword rax (ea 4 rax)) ; rax := fixedobj_page_hint[1] (sizeclass=SYMBOL)
+      (inst test :dword rax rax)
+      (inst jmp :z FAIL)             ; fail if hint page is 0
+      (inst lea rbx (ea rbx rax 8)) ; rbx := &fixedobj_pages[hint].free_index
+      ;; compute fixedobj_page_address(hint) into RAX
+      (inst mov rcx (rip-relative-ea (make-fixup "FIXEDOBJ_SPACE_START" :foreign-dataref)))
+      (inst shl rax (integer-length (1- immobile-card-bytes)))
+      (inst add rax (ea rcx))
+      ;; load the page's free pointer
+      (inst mov :dword rcx (ea rbx)) ; rcx := fixedobj_pages[hint].free_index
+      ;; fail if allocation would overrun the page
+      (inst cmp :dword rcx (- immobile-card-bytes (* symbol-size n-word-bytes)))
+      (inst jmp :a FAIL)
+      ;; compute address of the allegedly free memory block into RESULT
+      (inst lea result (ea rcx rax))    ; free_index + page_base
+      ;; read the potential symbol header
+      (inst mov rax (ea result))
+      (inst test :dword rax 1)
+      (inst jmp :nz FAIL)         ; not a fixnum implies already taken
+      ;; try to claim this word of memory
+      (inst mov header (compute-object-header (1- symbol-size) symbol-widetag))
+      (inst cmpxchg :lock (ea result) header)
+      (inst jmp :ne FAIL)               ; already taken
+      ;; compute new free_index = spacing + old header + free_index
+      (inst lea :dword rax (ea (* symbol-size n-word-bytes) rax rcx))
+      (inst mov :dword (ea rbx) rax)    ; store new free_index
+      ;; set the low bit of the 'gens' field
+      (inst or :lock :byte (ea 7 rbx) 1) ; 7+rbx = &fixedobj_pages[i].attr.parts.gens_
+      (inst or :byte result other-pointer-lowtag) ; make_lispobj()
+      (inst jmp OUT)
+      FAIL
+      (inst mov result null-tn)
+      OUT)))

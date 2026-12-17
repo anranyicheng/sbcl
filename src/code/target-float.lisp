@@ -7,7 +7,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -78,52 +78,50 @@
 ;;;   <http://modular.fas.harvard.edu/edu/Fall2001/124/lectures/lecture17/lecture18/>
 
 (defun rationalize (x)
-  "Converts any REAL to a RATIONAL.  Floats are converted to a simple rational
-  representation exploiting the assumption that floats are only accurate to
-  their precision.  RATIONALIZE (and also RATIONAL) preserve the invariant:
+  "Convert X (a REAL) to a RATIONAL. Floats are converted to a simple
+  rational representation exploiting the assumption that floats are
+  only accurate to their precision. RATIONALIZE (and also RATIONAL)
+  preserves the invariant:
+
       (= x (float (rationalize x) x))"
   (declare (explicit-check))
   (number-dispatch ((x real))
     (((foreach single-float double-float #+long-float long-float))
-     ;; This is a fairly straigtforward implementation of the
+     ;; This is a fairly straightforward implementation of the
      ;; iterative algorithm above.
      (multiple-value-bind (frac expo sign)
          (integer-decode-float x)
-       ;; Normalize the significand if it's denormal
-       (let* ((shift (- (float-digits x) (integer-length frac)))
-              (frac (truly-the double-float-significand (ash frac shift)))
-              (expo (truly-the double-float-exponent (- expo shift))))
-         (cond ((or (zerop frac) (>= expo 0))
-                (if (minusp sign)
-                    (- (ash frac expo))
-                    (ash frac expo)))
-               (t
-                ;; expo < 0 and (2*m-1) and (2*m+1) are coprime to 2^(1-e),
-                ;; so build the fraction up immediately, without having to do
-                ;; a gcd.
-                (let ((a (build-ratio (- (* 2 frac) 1) (ash 1 (- 1 expo))))
-                      (b (build-ratio (+ (* 2 frac) 1) (ash 1 (- 1 expo))))
-                      (p0 0)
-                      (q0 1)
-                      (p1 1)
-                      (q1 0))
-                  (do ((c (ceiling a) (ceiling a)))
-                      ((< c b)
-                       (let ((top (+ (* c p1) p0))
-                             (bot (+ (* c q1) q0)))
-                         (build-ratio (if (minusp sign)
-                                          (- top)
-                                          top)
-                                      bot)))
-                    (let* ((k (- c 1))
-                           (p2 (+ (* k p1) p0))
-                           (q2 (+ (* k q1) q0)))
-                      (psetf a (/ (- b k))
-                             b (/ (- a k)))
-                      (setf p0 p1
-                            q0 q1
-                            p1 p2
-                            q1 q2)))))))))
+       (cond ((or (zerop frac) (>= expo 0))
+              (if (minusp sign)
+                  (- (ash frac expo))
+                  (ash frac expo)))
+             (t
+              ;; expo < 0 and (2*m-1) and (2*m+1) are coprime to 2^(1-e),
+              ;; so build the fraction up immediately, without having to do
+              ;; a gcd.
+              (let ((a (build-ratio (- (* 2 frac) 1) (ash 1 (- 1 expo))))
+                    (b (build-ratio (+ (* 2 frac) 1) (ash 1 (- 1 expo))))
+                    (p0 0)
+                    (q0 1)
+                    (p1 1)
+                    (q1 0))
+                (do ((c (ceiling a) (ceiling a)))
+                    ((< c b)
+                     (let ((top (+ (* c p1) p0))
+                           (bot (+ (* c q1) q0)))
+                       (build-ratio (if (minusp sign)
+                                        (- top)
+                                        top)
+                                    bot)))
+                  (let* ((k (- c 1))
+                         (p2 (+ (* k p1) p0))
+                         (q2 (+ (* k q1) q0)))
+                    (psetf a (/ (- b k))
+                           b (/ (- a k)))
+                    (setf p0 p1
+                          q0 q1
+                          p1 p2
+                          q1 q2))))))))
     ((rational) x)))
 
 ;;; Unlike most interpreter stubs the definitions of which can be deferred

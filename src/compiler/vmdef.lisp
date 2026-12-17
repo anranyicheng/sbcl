@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -24,12 +24,25 @@
   (the storage-class
        (or (gethash x *backend-sc-names*)
            (error "~S is not a defined storage class." x))))
+
+#-sb-xc-host
+(define-compiler-macro sc-or-lose (&whole whole x)
+  (or (and (constantp x)
+           (sc-or-lose (constant-form-value x)))
+      whole))
+
 (defun sb-or-lose (x)
   (the storage-base
        (dovector (sb *backend-sbs*
                      (error "~S is not a defined storage base." x))
          (when (eq (sb-name sb) x)
            (return sb)))))
+
+#-sb-xc-host
+(define-compiler-macro sb-or-lose (&whole whole x)
+  (or (and (constantp x)
+           (sb-or-lose (constant-form-value x)))
+      whole))
 
 (defun sc-number-or-lose (x)
   (the sc-number (sc-number (sc-or-lose x))))
@@ -70,18 +83,17 @@
        (or (gethash name *backend-primitive-type-names*)
            (error "~S is not a defined primitive type." name))))
 
+#-sb-xc-host
+(define-compiler-macro primitive-type-or-lose (&whole whole x)
+  (or (and (constantp x)
+           (primitive-type-or-lose (constant-form-value x)))
+      whole))
+
 ;;; Return true if SC is either one of PTYPE's SC's, or one of those
 ;;; SC's alternate or constant SCs.
 (defun sc-allowed-by-primitive-type (sc ptype)
   (declare (type storage-class sc) (type primitive-type ptype))
-  (let ((scn (sc-number sc)))
-    (dolist (allowed (primitive-type-scs ptype) nil)
-      (when (eql allowed scn)
-        (return t))
-      (let ((allowed-sc (svref *backend-sc-numbers* allowed)))
-        (when (or (member sc (sc-alternate-scs allowed-sc))
-                  (member sc (sc-constant-scs allowed-sc)))
-          (return t))))))
+  (logbitp (sc-number sc) (primitive-type-allowed-scs-mask ptype)))
 
 ;;;; generation of emit functions
 
@@ -195,7 +207,7 @@
                                    :key #'template-name))
                      #'string<
                      :key #'template-name)
-               #'<=
+               #'<
                :key #'template-cost))
 
 ;;; Return a function type specifier describing TEMPLATE's type computed

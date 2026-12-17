@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -13,36 +13,34 @@
 
 ;;;; unary operations
 
-(define-vop (fast-safe-arith-op)
-  (:policy :fast-safe))
 
-(define-vop (fixnum-unop fast-safe-arith-op)
+(define-vop (fixnum-unop)
   (:args (x :scs (any-reg) :target res))
   (:results (res :scs (any-reg)))
   (:note "inline fixnum arithmetic")
   (:arg-types tagged-num)
   (:result-types tagged-num))
 
-(define-vop (signed-unop fast-safe-arith-op)
+(define-vop (signed-unop)
   (:args (x :scs (signed-reg) :target res))
   (:results (res :scs (signed-reg)))
   (:note "inline (signed-byte 32) arithmetic")
   (:arg-types signed-num)
   (:result-types signed-num))
 
-(define-vop (fast-negate/fixnum fixnum-unop)
+(define-vop (negate/fixnum fixnum-unop)
   (:translate %negate)
   (:generator 1
     (move res x)
     (inst neg res)))
 
-(define-vop (fast-negate/signed signed-unop)
+(define-vop (negate/signed signed-unop)
   (:translate %negate)
   (:generator 2
     (move res x)
     (inst neg res)))
 
-(define-vop (fast-negate/unsigned signed-unop)
+(define-vop (negate/unsigned signed-unop)
   (:args (x :scs (unsigned-reg) :target res))
   (:arg-types unsigned-num)
   (:translate %negate)
@@ -50,7 +48,7 @@
     (move res x)
     (inst neg res)))
 
-(define-vop (fast-negate/signed-unsigned signed-unop)
+(define-vop (negate/signed-unsigned signed-unop)
   (:results (res :scs (unsigned-reg)))
   (:result-types unsigned-num)
   (:translate %negate)
@@ -58,13 +56,13 @@
     (move res x)
     (inst neg res)))
 
-(define-vop (fast-lognot/fixnum fixnum-unop)
+(define-vop (lognot/fixnum fixnum-unop)
   (:translate lognot)
   (:generator 1
     (move res x)
     (inst xor res (fixnumize -1))))
 
-(define-vop (fast-lognot/signed signed-unop)
+(define-vop (lognot/signed signed-unop)
   (:translate lognot)
   (:generator 2
     (move res x)
@@ -74,7 +72,7 @@
 
 ;;; Assume that any constant operand is the second arg...
 
-(define-vop (fast-fixnum-binop fast-safe-arith-op)
+(define-vop (fixnum-binop)
   (:args (x :target r :scs (any-reg)
             :load-if (not (and (sc-is x control-stack)
                                (sc-is y any-reg)
@@ -90,7 +88,7 @@
   (:result-types tagged-num)
   (:note "inline fixnum arithmetic"))
 
-(define-vop (fast-unsigned-binop fast-safe-arith-op)
+(define-vop (unsigned-binop)
   (:args (x :target r :scs (unsigned-reg)
             :load-if (not (and (sc-is x unsigned-stack)
                                (sc-is y unsigned-reg)
@@ -106,7 +104,7 @@
   (:result-types unsigned-num)
   (:note "inline (unsigned-byte 32) arithmetic"))
 
-(define-vop (fast-signed-binop fast-safe-arith-op)
+(define-vop (signed-binop)
   (:args (x :target r :scs (signed-reg)
             :load-if (not (and (sc-is x signed-stack)
                                (sc-is y signed-reg)
@@ -122,7 +120,7 @@
   (:result-types signed-num)
   (:note "inline (signed-byte 32) arithmetic"))
 
-(define-vop (fast-fixnum-binop-c fast-safe-arith-op)
+(define-vop (fixnum-binop-c)
   (:args (x :target r :scs (any-reg control-stack)))
   (:info y)
   (:arg-types tagged-num (:constant (signed-byte 30)))
@@ -131,7 +129,7 @@
   (:result-types tagged-num)
   (:note "inline fixnum arithmetic"))
 
-(define-vop (fast-unsigned-binop-c fast-safe-arith-op)
+(define-vop (unsigned-binop-c)
   (:args (x :target r :scs (unsigned-reg unsigned-stack)))
   (:info y)
   (:arg-types unsigned-num (:constant (unsigned-byte 32)))
@@ -140,7 +138,7 @@
   (:result-types unsigned-num)
   (:note "inline (unsigned-byte 32) arithmetic"))
 
-(define-vop (fast-signed-binop-c fast-safe-arith-op)
+(define-vop (signed-binop-c)
   (:args (x :target r :scs (signed-reg signed-stack)))
   (:info y)
   (:arg-types signed-num (:constant (signed-byte 32)))
@@ -151,42 +149,42 @@
 
 (macrolet ((define-binop (translate untagged-penalty op)
              `(progn
-                (define-vop (,(symbolicate "FAST-" translate "/FIXNUM=>FIXNUM")
-                             fast-fixnum-binop)
+                (define-vop (,(symbolicate translate "/FIXNUM=>FIXNUM")
+                             fixnum-binop)
                   (:translate ,translate)
                   (:generator 2
                               (move r x)
                               (inst ,op r y)))
-                (define-vop (,(symbolicate 'fast- translate '-c/fixnum=>fixnum)
-                             fast-fixnum-binop-c)
+                (define-vop (,(symbolicate translate '-c/fixnum=>fixnum)
+                             fixnum-binop-c)
                   (:translate ,translate)
                   (:generator 1
                   (move r x)
                   (inst ,op r (fixnumize y))))
-                (define-vop (,(symbolicate "FAST-" translate "/SIGNED=>SIGNED")
-                             fast-signed-binop)
+                (define-vop (,(symbolicate translate "/SIGNED=>SIGNED")
+                             signed-binop)
                   (:translate ,translate)
                   (:generator ,(1+ untagged-penalty)
                   (move r x)
                   (inst ,op r y)))
-                (define-vop (,(symbolicate 'fast- translate '-c/signed=>signed)
-                             fast-signed-binop-c)
+                (define-vop (,(symbolicate translate '-c/signed=>signed)
+                             signed-binop-c)
                   (:translate ,translate)
                   (:generator ,untagged-penalty
                   (move r x)
                   (inst ,op r y)))
-                (define-vop (,(symbolicate "FAST-"
+                (define-vop (,(symbolicate ""
                                            translate
                                            "/UNSIGNED=>UNSIGNED")
-                fast-unsigned-binop)
+                unsigned-binop)
                   (:translate ,translate)
                   (:generator ,(1+ untagged-penalty)
                   (move r x)
                   (inst ,op r y)))
-                (define-vop (,(symbolicate 'fast-
+                (define-vop (,(symbolicate
                                            translate
                                            '-c/unsigned=>unsigned)
-                             fast-unsigned-binop-c)
+                             unsigned-binop-c)
                   (:translate ,translate)
                   (:generator ,untagged-penalty
                   (move r x)
@@ -205,7 +203,7 @@
   (define-binop logior 2 or)
   (define-binop logxor 2 xor))
 
-(define-vop (fast-logior-unsigned-signed=>signed fast-safe-arith-op)
+(define-vop (logior-unsigned-signed=>signed)
   (:args (x :scs (unsigned-reg) :to (:result 1))
          (y :target r :scs (signed-reg)))
   (:arg-types unsigned-num signed-num)
@@ -217,7 +215,7 @@
     (move r y)
     (inst or r x)))
 
-(define-vop (fast-logior-signed-unsigned=>signed fast-safe-arith-op)
+(define-vop (logior-signed-unsigned=>signed)
   (:args (x :target r :scs (signed-reg))
          (y :scs (unsigned-reg)))
   (:arg-types signed-num unsigned-num)
@@ -231,7 +229,7 @@
 
 ;;; Special handling of add on the x86; can use lea to avoid a
 ;;; register load, otherwise it uses add.
-(define-vop (fast-+/fixnum=>fixnum fast-safe-arith-op)
+(define-vop (+/fixnum=>fixnum)
   (:translate +)
   (:args (x :scs (any-reg) :target r
             :load-if (not (and (sc-is x control-stack)
@@ -255,7 +253,7 @@
            (move r x)
            (inst add r y)))))
 
-(define-vop (fast-+-c/fixnum=>fixnum fast-safe-arith-op)
+(define-vop (+-c/fixnum=>fixnum)
   (:translate +)
   (:args (x :target r :scs (any-reg control-stack)))
   (:info y)
@@ -271,7 +269,7 @@
            (move r x)
            (inst add r (fixnumize y))))))
 
-(define-vop (fast-+/signed=>signed fast-safe-arith-op)
+(define-vop (+/signed=>signed)
   (:translate +)
   (:args (x :scs (signed-reg) :target r
             :load-if (not (and (sc-is x signed-stack)
@@ -296,8 +294,8 @@
 
 ;;;; Special logand cases: (logand signed unsigned) => unsigned
 
-(define-vop (fast-logand/signed-unsigned=>unsigned
-             fast-logand/unsigned=>unsigned)
+(define-vop (logand/signed-unsigned=>unsigned
+             logand/unsigned=>unsigned)
   (:args (x :target r :scs (signed-reg)
             :load-if (not (and (sc-is x signed-stack)
                                (sc-is y unsigned-reg)
@@ -306,13 +304,13 @@
          (y :scs (unsigned-reg unsigned-stack)))
   (:arg-types signed-num unsigned-num))
 
-(define-vop (fast-logand-c/signed-unsigned=>unsigned
-             fast-logand-c/unsigned=>unsigned)
+(define-vop (logand-c/signed-unsigned=>unsigned
+             logand-c/unsigned=>unsigned)
   (:args (x :target r :scs (signed-reg signed-stack)))
   (:arg-types signed-num (:constant (unsigned-byte 32))))
 
-(define-vop (fast-logand/unsigned-signed=>unsigned
-             fast-logand/unsigned=>unsigned)
+(define-vop (logand/unsigned-signed=>unsigned
+             logand/unsigned=>unsigned)
   (:args (x :target r :scs (unsigned-reg)
             :load-if (not (and (sc-is x unsigned-stack)
                                (sc-is y signed-reg)
@@ -321,9 +319,36 @@
          (y :scs (signed-reg signed-stack)))
   (:arg-types unsigned-num signed-num))
 
-(define-vop (mask-signed-field-fixnum)
+(define-vop (mask-signed-field-word/c)
   (:translate sb-c::mask-signed-field)
   (:policy :fast-safe)
+  (:args (x :scs (signed-reg unsigned-reg) :target r))
+  (:arg-types (:constant (integer 0 32)) untagged-num)
+  (:results (r :scs (signed-reg)))
+  (:result-types signed-num)
+  (:info width)
+  (:generator 3
+    (cond ((zerop width)
+           (inst xor r r))
+          ((= width 32)
+           (move r x))
+          ((block nil
+             (inst movsx r
+                   (case width
+                     (16 (make-random-tn (load-time-value (sc-or-lose 'word-reg)) (tn-offset x)))
+                     (8 (if (member (tn-offset x) *byte-regs*)
+                            (make-random-tn (load-time-value (sc-or-lose 'byte-reg)) (tn-offset x))
+                            (return)))
+                     (t (return))))
+             t))
+          (t
+           (move r x)
+           (let ((delta (- n-word-bits width)))
+             (inst shl r delta)
+             (inst sar r delta))))))
+
+(define-vop (mask-signed-field-fixnum)
+  (:translate sb-c::mask-signed-field)
   (:args (x :scs (descriptor-reg) :target r))
   (:arg-types (:constant (eql #.n-fixnum-bits)) t)
   (:results (r :scs (any-reg)))
@@ -340,13 +365,12 @@
 
 (define-vop (logand-word-mask)
   (:translate logand)
-  (:policy :fast-safe)
   (:args (x :scs (descriptor-reg)))
   (:arg-types t (:constant word))
   (:results (r :scs (unsigned-reg)))
   (:info mask)
   (:result-types unsigned-num)
-  (:generator 10
+  (:generator 5
     (move r x)
     (generate-fixnum-test r)
     (inst jmp :nz BIGNUM)
@@ -355,11 +379,23 @@
     BIGNUM
     (loadw r x bignum-digits-offset other-pointer-lowtag)
     DONE
-    (unless (= mask most-positive-word)
+    (unless (eql mask most-positive-word)
       (inst and r mask))))
+
+(define-vop (logand-word-mask/integer-unsigned logand-word-mask)
+  (:args (x :scs (descriptor-reg))
+         (mask :scs (unsigned-reg) :to :save))
+  (:info)
+  (:arg-types t unsigned-num)
+  (:variant-cost 6))
+
+(define-vop (logand-word-mask/unsigned-integer logand-word-mask/integer-unsigned)
+  (:args (mask :scs (unsigned-reg) :to :save)
+         (x :scs (descriptor-reg)))
+  (:arg-types unsigned-num t))
 
 
-(define-vop (fast-+-c/signed=>signed fast-safe-arith-op)
+(define-vop (+-c/signed=>signed)
   (:translate +)
   (:args (x :target r :scs (signed-reg signed-stack)))
   (:info y)
@@ -376,9 +412,9 @@
            (move r x)
            (if (= y 1)
                (inst inc r)
-             (inst add r y))))))
+               (inst add r y))))))
 
-(define-vop (fast-+/unsigned=>unsigned fast-safe-arith-op)
+(define-vop (+/unsigned=>unsigned)
   (:translate +)
   (:args (x :scs (unsigned-reg) :target r
             :load-if (not (and (sc-is x unsigned-stack)
@@ -402,7 +438,7 @@
            (move r x)
            (inst add r y)))))
 
-(define-vop (fast-+-c/unsigned=>unsigned fast-safe-arith-op)
+(define-vop (+-c/unsigned=>unsigned)
   (:translate +)
   (:args (x :target r :scs (unsigned-reg unsigned-stack)))
   (:info y)
@@ -423,7 +459,7 @@
 
 ;;;; multiplication and division
 
-(define-vop (fast-*/fixnum=>fixnum fast-safe-arith-op)
+(define-vop (*/fixnum=>fixnum)
   (:translate *)
   ;; We need different loading characteristics.
   (:args (x :scs (any-reg) :target r)
@@ -437,7 +473,7 @@
     (inst sar r n-fixnum-tag-bits)
     (inst imul r y)))
 
-(define-vop (fast-*-c/fixnum=>fixnum fast-safe-arith-op)
+(define-vop (*-c/fixnum=>fixnum)
   (:translate *)
   ;; We need different loading characteristics.
   (:args (x :scs (any-reg control-stack)))
@@ -449,7 +485,7 @@
   (:generator 3
     (inst imul r x y)))
 
-(define-vop (fast-*/signed=>signed fast-safe-arith-op)
+(define-vop (*/signed=>signed)
   (:translate *)
   ;; We need different loading characteristics.
   (:args (x :scs (signed-reg) :target r)
@@ -462,7 +498,7 @@
     (move r x)
     (inst imul r y)))
 
-(define-vop (fast-*-c/signed=>signed fast-safe-arith-op)
+(define-vop (*-c/signed=>signed)
   (:translate *)
   ;; We need different loading characteristics.
   (:args (x :scs (signed-reg signed-stack)))
@@ -474,7 +510,7 @@
   (:generator 4
     (inst imul r x y)))
 
-(define-vop (fast-*/unsigned=>unsigned fast-safe-arith-op)
+(define-vop (*/unsigned=>unsigned)
   (:translate *)
   (:args (x :scs (unsigned-reg) :target eax)
          (y :scs (unsigned-reg unsigned-stack)))
@@ -494,7 +530,7 @@
     (move r eax)))
 
 
-(define-vop (fast-truncate/fixnum=>fixnum fast-safe-arith-op)
+(define-vop (truncate/fixnum=>fixnum)
   (:translate truncate)
   (:args (x :scs (any-reg) :target eax)
          (y :scs (any-reg control-stack)))
@@ -524,7 +560,7 @@
                                :scale (ash 1 n-fixnum-tag-bits))))
     (move rem edx)))
 
-(define-vop (fast-truncate-c/fixnum=>fixnum fast-safe-arith-op)
+(define-vop (truncate-c/fixnum=>fixnum)
   (:translate truncate)
   (:args (x :scs (any-reg) :target eax))
   (:info y)
@@ -550,7 +586,7 @@
                                :scale (ash 1 n-fixnum-tag-bits))))
     (move rem edx)))
 
-(define-vop (fast-truncate/unsigned=>unsigned fast-safe-arith-op)
+(define-vop (truncate/unsigned=>unsigned)
   (:translate truncate)
   (:args (x :scs (unsigned-reg) :target eax)
          (y :scs (unsigned-reg signed-stack)))
@@ -577,7 +613,7 @@
     (move quo eax)
     (move rem edx)))
 
-(define-vop (fast-truncate-c/unsigned=>unsigned fast-safe-arith-op)
+(define-vop (truncate-c/unsigned=>unsigned)
   (:translate truncate)
   (:args (x :scs (unsigned-reg) :target eax))
   (:info y)
@@ -600,7 +636,7 @@
     (move quo eax)
     (move rem edx)))
 
-(define-vop (fast-truncate/signed=>signed fast-safe-arith-op)
+(define-vop (truncate/signed=>signed)
   (:translate truncate)
   (:args (x :scs (signed-reg) :target eax)
          (y :scs (signed-reg signed-stack)))
@@ -627,7 +663,7 @@
     (move quo eax)
     (move rem edx)))
 
-(define-vop (fast-truncate-c/signed=>signed fast-safe-arith-op)
+(define-vop (truncate-c/signed=>signed)
   (:translate truncate)
   (:args (x :scs (signed-reg) :target eax))
   (:info y)
@@ -653,9 +689,8 @@
 
 
 ;;;; Shifting
-(define-vop (fast-ash-c/fixnum=>fixnum)
+(define-vop (ash-c/fixnum=>fixnum)
   (:translate ash)
-  (:policy :fast-safe)
   (:args (number :scs (any-reg) :target result
                  :load-if (not (and (sc-is number any-reg control-stack)
                                     (sc-is result any-reg control-stack)
@@ -692,7 +727,7 @@
                  (t (inst sar result 31)
                     (inst and result (lognot fixnum-tag-mask))))))))
 
-(define-vop (fast-ash-left/fixnum=>fixnum)
+(define-vop (ash-left/fixnum=>fixnum)
   (:translate ash)
   (:args (number :scs (any-reg) :target result
                  :load-if (not (and (sc-is number control-stack)
@@ -706,7 +741,6 @@
                                        (sc-is result control-stack)
                                        (location= number result)))))
   (:result-types tagged-num)
-  (:policy :fast-safe)
   (:note "inline ASH")
   (:generator 3
     (move result number)
@@ -714,9 +748,8 @@
     ;; The result-type ensures us that this shift will not overflow.
     (inst shl result :cl)))
 
-(define-vop (fast-ash-c/signed=>signed)
+(define-vop (ash-c/signed=>signed)
   (:translate ash)
-  (:policy :fast-safe)
   (:args (number :scs (signed-reg) :target result
                  :load-if (not (and (sc-is number signed-stack)
                                     (sc-is result signed-stack)
@@ -738,12 +771,16 @@
            (inst lea result (make-ea :dword :index number :scale 8)))
           (t
            (move result number)
-           (cond ((plusp amount) (inst shl result amount))
+           (cond ((> amount 31)
+                   (if (sc-is result signed-reg)
+                       (inst xor result result)
+                       (inst mov result 0)))
+                 ((plusp amount)
+                  (inst shl result amount))
                  (t (inst sar result (min 31 (- amount)))))))))
 
-(define-vop (fast-ash-c/unsigned=>unsigned)
+(define-vop (ash-c/unsigned=>unsigned)
   (:translate ash)
-  (:policy :fast-safe)
   (:args (number :scs (unsigned-reg) :target result
                  :load-if (not (and (sc-is number unsigned-stack)
                                     (sc-is result unsigned-stack)
@@ -775,7 +812,7 @@
                         (inst xor result result)
                         (inst mov result 0))))))))
 
-(define-vop (fast-ash-left/signed=>signed)
+(define-vop (ash-left/signed=>signed)
   (:translate ash)
   (:args (number :scs (signed-reg) :target result
                  :load-if (not (and (sc-is number signed-stack)
@@ -789,14 +826,13 @@
                                        (sc-is result signed-stack)
                                        (location= number result)))))
   (:result-types signed-num)
-  (:policy :fast-safe)
   (:note "inline ASH")
   (:generator 4
     (move result number)
     (move ecx amount)
     (inst shl result :cl)))
 
-(define-vop (fast-ash-left/unsigned=>unsigned)
+(define-vop (ash-left/unsigned=>unsigned)
   (:translate ash)
   (:args (number :scs (unsigned-reg) :target result
                  :load-if (not (and (sc-is number unsigned-stack)
@@ -810,16 +846,14 @@
                                        (sc-is result unsigned-stack)
                                        (location= number result)))))
   (:result-types unsigned-num)
-  (:policy :fast-safe)
   (:note "inline ASH")
   (:generator 4
     (move result number)
     (move ecx amount)
     (inst shl result :cl)))
 
-(define-vop (fast-ash/signed=>signed)
+(define-vop (ash/signed=>signed)
   (:translate ash)
-  (:policy :fast-safe)
   (:args (number :scs (signed-reg) :target result)
          (amount :scs (signed-reg) :target ecx))
   (:arg-types signed-num signed-num)
@@ -846,9 +880,8 @@
 
     DONE))
 
-(define-vop (fast-ash/unsigned=>unsigned)
+(define-vop (ash/unsigned=>unsigned)
   (:translate ash)
-  (:policy :fast-safe)
   (:args (number :scs (unsigned-reg) :target result)
          (amount :scs (signed-reg) :target ecx))
   (:arg-types unsigned-num signed-num)
@@ -876,9 +909,8 @@
 
     DONE))
 
-(define-vop (fast-%ash/right/unsigned)
+(define-vop (%ash/right/unsigned)
   (:translate %ash/right)
-  (:policy :fast-safe)
   (:args (number :scs (unsigned-reg) :target result)
          (amount :scs (unsigned-reg) :target ecx))
   (:arg-types unsigned-num unsigned-num)
@@ -890,9 +922,8 @@
     (move ecx amount)
     (inst shr result :cl)))
 
-(define-vop (fast-%ash/right/signed)
+(define-vop (%ash/right/signed)
   (:translate %ash/right)
-  (:policy :fast-safe)
   (:args (number :scs (signed-reg) :target result)
          (amount :scs (unsigned-reg) :target ecx))
   (:arg-types signed-num unsigned-num)
@@ -904,9 +935,8 @@
     (move ecx amount)
     (inst sar result :cl)))
 
-(define-vop (fast-%ash/right/fixnum)
+(define-vop (%ash/right/fixnum)
   (:translate %ash/right)
-  (:policy :fast-safe)
   (:args (number :scs (any-reg) :target result)
          (amount :scs (unsigned-reg) :target ecx))
   (:arg-types tagged-num unsigned-num)
@@ -921,7 +951,6 @@
 
 (define-vop (fastrem-32)
   (:translate fastrem-32)
-  (:policy :fast-safe)
   (:args (dividend :scs (unsigned-reg) :target eax)
          (c :scs (unsigned-reg))
          (divisor :scs (unsigned-reg)))
@@ -970,7 +999,6 @@
 
 (define-vop (%lea/unsigned=>unsigned)
   (:translate %lea)
-  (:policy :fast-safe)
   (:args (base :scs (unsigned-reg))
          (index :scs (unsigned-reg)))
   (:info scale disp)
@@ -985,7 +1013,6 @@
 
 (define-vop (%lea/signed=>signed)
   (:translate %lea)
-  (:policy :fast-safe)
   (:args (base :scs (signed-reg))
          (index :scs (signed-reg)))
   (:info scale disp)
@@ -1000,7 +1027,6 @@
 
 (define-vop (%lea/fixnum=>fixnum)
   (:translate %lea)
-  (:policy :fast-safe)
   (:args (base :scs (any-reg))
          (index :scs (any-reg)))
   (:info scale disp)
@@ -1017,9 +1043,8 @@
 ;;; fixed so that it's actually _faster_ than the non-CMOV version; at
 ;;; least on my Celeron-XXX laptop, this version is marginally slower
 ;;; than the above version with branches.  -- CSR, 2003-09-04
-(define-vop (fast-cmov-ash/unsigned=>unsigned)
+(define-vop (cmov-ash/unsigned=>unsigned)
   (:translate ash)
-  (:policy :fast-safe)
   (:args (number :scs (unsigned-reg) :target result)
          (amount :scs (signed-reg) :target ecx))
   (:arg-types unsigned-num signed-num)
@@ -1050,7 +1075,6 @@
 (define-vop (signed-byte-32-len)
   (:translate integer-length)
   (:note "inline (signed-byte 32) integer-length")
-  (:policy :fast-safe)
   (:args (arg :scs (signed-reg) :target res))
   (:arg-types signed-num)
   (:results (res :scs (unsigned-reg)))
@@ -1074,7 +1098,6 @@
 (define-vop (unsigned-byte-32-len)
   (:translate integer-length)
   (:note "inline (unsigned-byte 32) integer-length")
-  (:policy :fast-safe)
   (:args (arg :scs (unsigned-reg)))
   (:arg-types unsigned-num)
   (:results (res :scs (unsigned-reg)))
@@ -1091,7 +1114,6 @@
 (define-vop (unsigned-byte-32-count)
   (:translate logcount)
   (:note "inline (unsigned-byte 32) logcount")
-  (:policy :fast-safe)
   (:args (arg :scs (unsigned-reg) :target result))
   (:arg-types unsigned-num)
   (:results (result :scs (unsigned-reg)))
@@ -1142,11 +1164,10 @@
 
 ;;;; binary conditional VOPs
 
-(define-vop (fast-conditional)
-  (:conditional :e)
-  (:policy :fast-safe))
+(define-vop (conditional)
+  (:conditional :e))
 
-(define-vop (fast-conditional/fixnum fast-conditional)
+(define-vop (conditional/fixnum conditional)
   (:args (x :scs (any-reg)
             :load-if (not (and (sc-is x control-stack)
                                (sc-is y any-reg))))
@@ -1154,12 +1175,12 @@
   (:arg-types tagged-num tagged-num)
   (:note "inline fixnum comparison"))
 
-(define-vop (fast-conditional-c/fixnum fast-conditional/fixnum)
+(define-vop (conditional-c/fixnum conditional/fixnum)
   (:args (x :scs (any-reg control-stack)))
   (:arg-types tagged-num (:constant (signed-byte 30)))
   (:info y))
 
-(define-vop (fast-conditional/signed fast-conditional)
+(define-vop (conditional/signed conditional)
   (:args (x :scs (signed-reg)
             :load-if (not (and (sc-is x signed-stack)
                                (sc-is y signed-reg))))
@@ -1167,12 +1188,12 @@
   (:arg-types signed-num signed-num)
   (:note "inline (signed-byte 32) comparison"))
 
-(define-vop (fast-conditional-c/signed fast-conditional/signed)
+(define-vop (conditional-c/signed conditional/signed)
   (:args (x :scs (signed-reg signed-stack)))
   (:arg-types signed-num (:constant (signed-byte 32)))
   (:info y))
 
-(define-vop (fast-conditional/unsigned fast-conditional)
+(define-vop (conditional/unsigned conditional)
   (:args (x :scs (unsigned-reg)
             :load-if (not (and (sc-is x unsigned-stack)
                                (sc-is y unsigned-reg))))
@@ -1180,7 +1201,7 @@
   (:arg-types unsigned-num unsigned-num)
   (:note "inline (unsigned-byte 32) comparison"))
 
-(define-vop (fast-conditional-c/unsigned fast-conditional/unsigned)
+(define-vop (conditional-c/unsigned conditional/unsigned)
   (:args (x :scs (unsigned-reg unsigned-stack)))
   (:arg-types unsigned-num (:constant (unsigned-byte 32)))
   (:info y))
@@ -1197,8 +1218,8 @@
                                         /unsigned -c/unsigned)
                         for cost in '(4 3 6 5 6 5)
                         collect
-                        `(define-vop (,(symbolicate "FAST-LOGTEST" suffix)
-                                      ,(symbolicate "FAST-CONDITIONAL" suffix))
+                        `(define-vop (,(symbolicate "LOGTEST" suffix)
+                                      ,(symbolicate "CONDITIONAL" suffix))
                            (:translate logtest)
                            (:conditional :ne)
                            (:generator ,cost
@@ -1213,14 +1234,14 @@
   t)
 
 ;;; too much work to do the non-constant case (maybe?)
-(define-vop (fast-logbitp-c/fixnum fast-conditional-c/fixnum)
+(define-vop (logbitp-c/fixnum conditional-c/fixnum)
   (:translate logbitp)
   (:conditional :c)
   (:arg-types (:constant (integer 0 29)) tagged-num)
   (:generator 4
     (inst bt x (+ y n-fixnum-tag-bits))))
 
-(define-vop (fast-logbitp/signed fast-conditional/signed)
+(define-vop (logbitp/signed conditional/signed)
   (:args (y :scs (signed-reg))
          (x :scs (signed-reg signed-stack)))
   (:translate logbitp)
@@ -1228,14 +1249,14 @@
   (:generator 6
     (inst bt x y)))
 
-(define-vop (fast-logbitp-c/signed fast-conditional-c/signed)
+(define-vop (logbitp-c/signed conditional-c/signed)
   (:translate logbitp)
   (:conditional :c)
   (:arg-types (:constant (integer 0 31)) signed-num)
   (:generator 5
     (inst bt x y)))
 
-(define-vop (fast-logbitp/unsigned fast-conditional/unsigned)
+(define-vop (logbitp/unsigned conditional/unsigned)
   (:args (y :scs (unsigned-reg))
          (x :scs (unsigned-reg unsigned-stack)))
   (:translate logbitp)
@@ -1243,7 +1264,7 @@
   (:generator 6
     (inst bt x y)))
 
-(define-vop (fast-logbitp-c/unsigned fast-conditional-c/unsigned)
+(define-vop (logbitp-c/unsigned conditional-c/unsigned)
   (:translate logbitp)
   (:conditional :c)
   (:arg-types (:constant (integer 0 31)) unsigned-num)
@@ -1256,10 +1277,10 @@
                    (lambda (suffix cost signed)
                      `(define-vop (;; FIXME: These could be done more
                                    ;; cleanly with SYMBOLICATE.
-                                   ,(intern (format nil "~:@(FAST-IF-~A~A~)"
+                                   ,(intern (format nil "~:@(IF-~A~A~)"
                                                     tran suffix))
                                    ,(intern
-                                     (format nil "~:@(FAST-CONDITIONAL~A~)"
+                                     (format nil "~:@(CONDITIONAL~A~)"
                                              suffix)))
                         (:translate ,tran)
                         (:conditional ,(if signed
@@ -1281,12 +1302,12 @@
   (define-conditional-vop < :l :b)
   (define-conditional-vop > :g :a))
 
-(define-vop (fast-if-eql/signed fast-conditional/signed)
+(define-vop (if-eql/signed conditional/signed)
   (:translate eql)
   (:generator 6
     (inst cmp x y)))
 
-(define-vop (fast-if-eql-c/signed fast-conditional-c/signed)
+(define-vop (if-eql-c/signed conditional-c/signed)
   (:translate eql)
   (:generator 5
     (cond ((and (sc-is x signed-reg) (zerop y))
@@ -1294,12 +1315,12 @@
           (t
            (inst cmp x y)))))
 
-(define-vop (fast-if-eql/unsigned fast-conditional/unsigned)
+(define-vop (if-eql/unsigned conditional/unsigned)
   (:translate eql)
   (:generator 6
     (inst cmp x y)))
 
-(define-vop (fast-if-eql-c/unsigned fast-conditional-c/unsigned)
+(define-vop (if-eql-c/unsigned conditional-c/unsigned)
   (:translate eql)
   (:generator 5
     (cond ((and (sc-is x unsigned-reg) (zerop y))
@@ -1316,7 +1337,7 @@
 ;;; fixnum specific operations from being used on word integers, spuriously
 ;;; consing the argument.
 
-(define-vop (fast-eql/fixnum fast-conditional)
+(define-vop (eql/fixnum conditional)
   (:args (x :scs (any-reg)
             :load-if (not (and (sc-is x control-stack)
                                (sc-is y any-reg))))
@@ -1326,7 +1347,7 @@
   (:translate eql)
   (:generator 4
     (inst cmp x y)))
-(define-vop (generic-eql/fixnum fast-eql/fixnum)
+(define-vop (generic-eql/fixnum eql/fixnum)
   (:args (x :scs (any-reg descriptor-reg)
             :load-if (not (and (sc-is x control-stack)
                                (sc-is y any-reg))))
@@ -1334,7 +1355,7 @@
   (:arg-types * tagged-num)
   (:variant-cost 7))
 
-(define-vop (fast-eql-c/fixnum fast-conditional/fixnum)
+(define-vop (eql-c/fixnum conditional/fixnum)
   (:args (x :scs (any-reg control-stack)))
   (:arg-types tagged-num (:constant (signed-byte 30)))
   (:info y)
@@ -1344,7 +1365,7 @@
            (inst test x x))  ; smaller instruction
           (t
            (inst cmp x (fixnumize y))))))
-(define-vop (generic-eql-c/fixnum fast-eql-c/fixnum)
+(define-vop (generic-eql-c/fixnum eql-c/fixnum)
   (:args (x :scs (any-reg descriptor-reg control-stack)))
   (:arg-types * (:constant (signed-byte 30)))
   (:variant-cost 6))
@@ -1356,7 +1377,6 @@
              `(define-vop ()
                 (:translate ,translate)
                 (:note ,(string translate))
-                (:policy :fast-safe)
                 (:args (num :scs (unsigned-reg) :target r)
                        (amount :scs (signed-reg) :target ecx))
                 (:arg-types unsigned-num tagged-num)
@@ -1415,16 +1435,16 @@
 (macrolet ((def (name -c-p)
              (let ((fun32   (symbolicate name "-MOD32"))
                    (funfx   (symbolicate name "-MODFX"))
-                   (vopu    (symbolicate "FAST-" name "/UNSIGNED=>UNSIGNED"))
-                   (vopcu   (symbolicate "FAST-" name "-C/UNSIGNED=>UNSIGNED"))
-                   (vopf    (symbolicate "FAST-" name "/FIXNUM=>FIXNUM"))
-                   (vopcf   (symbolicate "FAST-" name "-C/FIXNUM=>FIXNUM"))
-                   (vop32u  (symbolicate "FAST-" name "-MOD32/WORD=>UNSIGNED"))
-                   (vop32f  (symbolicate "FAST-" name "-MOD32/FIXNUM=>FIXNUM"))
-                   (vop32cu (symbolicate "FAST-" name "-MOD32-C/WORD=>UNSIGNED"))
-                   (vop32cf (symbolicate "FAST-" name "-MOD32-C/FIXNUM=>FIXNUM"))
-                   (vopfxf  (symbolicate "FAST-" name "-MODFX/FIXNUM=>FIXNUM"))
-                   (vopfxcf (symbolicate "FAST-" name "-MODFX-C/FIXNUM=>FIXNUM")))
+                   (vopu    (symbolicate name "/UNSIGNED=>UNSIGNED"))
+                   (vopcu   (symbolicate name "-C/UNSIGNED=>UNSIGNED"))
+                   (vopf    (symbolicate name "/FIXNUM=>FIXNUM"))
+                   (vopcf   (symbolicate name "-C/FIXNUM=>FIXNUM"))
+                   (vop32u  (symbolicate name "-MOD32/WORD=>UNSIGNED"))
+                   (vop32f  (symbolicate name "-MOD32/FIXNUM=>FIXNUM"))
+                   (vop32cu (symbolicate name "-MOD32-C/WORD=>UNSIGNED"))
+                   (vop32cf (symbolicate name "-MOD32-C/FIXNUM=>FIXNUM"))
+                   (vopfxf  (symbolicate name "-MODFX/FIXNUM=>FIXNUM"))
+                   (vopfxcf (symbolicate name "-MODFX-C/FIXNUM=>FIXNUM")))
                (declare (ignore vop32cf)) ; maybe someone will want it some day
                `(progn
                   (define-modular-fun ,fun32 (x y) ,name :untagged nil 32)
@@ -1444,7 +1464,6 @@
 (define-modular-fun %negate-mod32 (x) %negate :untagged nil 32)
 (define-vop (%negate-mod32)
   (:translate %negate-mod32)
-  (:policy :fast-safe)
   (:args (x :scs (unsigned-reg) :target r))
   (:arg-types unsigned-num)
   (:results (r :scs (unsigned-reg)))
@@ -1455,32 +1474,32 @@
 
 (define-modular-fun %negate-modfx (x) %negate :tagged t #.(- n-word-bits
                                                              n-fixnum-tag-bits))
-(define-vop (%negate-modfx fast-negate/fixnum)
+(define-vop (%negate-modfx negate/fixnum)
   (:translate %negate-modfx))
 
-(define-vop (fast-ash-left-mod32-c/unsigned=>unsigned
-             fast-ash-c/unsigned=>unsigned)
+(define-vop (ash-left-mod32-c/unsigned=>unsigned
+             ash-c/unsigned=>unsigned)
   (:translate ash-left-mod32))
 
-(define-vop (fast-ash-left-mod32/unsigned=>unsigned
-             fast-ash-left/unsigned=>unsigned))
+(define-vop (ash-left-mod32/unsigned=>unsigned
+             ash-left/unsigned=>unsigned))
 (deftransform ash-left-mod32 ((integer count)
                               ((unsigned-byte 32) (unsigned-byte 5)))
   (when (sb-c:constant-lvar-p count)
     (sb-c::give-up-ir1-transform))
-  '(%primitive fast-ash-left-mod32/unsigned=>unsigned integer count))
+  '(%primitive ash-left-mod32/unsigned=>unsigned integer count))
 
-(define-vop (fast-ash-left-modfx-c/fixnum=>fixnum
-             fast-ash-c/fixnum=>fixnum)
+(define-vop (ash-left-modfx-c/fixnum=>fixnum
+             ash-c/fixnum=>fixnum)
   (:translate ash-left-modfx))
 
-(define-vop (fast-ash-left-modfx/fixnum=>fixnum
-             fast-ash-left/fixnum=>fixnum))
+(define-vop (ash-left-modfx/fixnum=>fixnum
+             ash-left/fixnum=>fixnum))
 (deftransform ash-left-modfx ((integer count)
                               (fixnum (unsigned-byte 5)))
   (when (sb-c:constant-lvar-p count)
     (sb-c::give-up-ir1-transform))
-  '(%primitive fast-ash-left-modfx/fixnum=>fixnum integer count))
+  '(%primitive ash-left-modfx/fixnum=>fixnum integer count))
 
 (in-package "SB-C")
 
@@ -1556,7 +1575,6 @@
                                   (sc-is r unsigned-stack)
                                   (location= x r)))))
   (:result-types unsigned-num)
-  (:policy :fast-safe)
   (:generator 1
     (move r x)
     (inst not r)))
@@ -1579,12 +1597,10 @@
 ;;;; bignum stuff
 
 (define-vop (bignum-length get-header-data)
-  (:translate sb-bignum:%bignum-length)
-  (:policy :fast-safe))
+  (:translate sb-bignum:%bignum-length))
 
 (define-vop (bignum-set-length set-header-data)
-  (:translate sb-bignum:%bignum-set-length)
-  (:policy :fast-safe))
+  (:translate sb-bignum:%bignum-set-length))
 
 #-bignum-assertions ; %BIGNUM-ref is an inline function if compiling with assertions
 (define-full-reffer bignum-ref * bignum-digits-offset other-pointer-lowtag
@@ -1600,7 +1616,6 @@
 
 (define-vop (digit-0-or-plus)
   (:translate sb-bignum:%digit-0-or-plusp)
-  (:policy :fast-safe)
   (:args (digit :scs (unsigned-reg)))
   (:arg-types unsigned-num)
   (:conditional :ns)
@@ -1613,7 +1628,6 @@
 ;;; This is easy to deal with and may save a fixnum-word conversion.
 (define-vop (add-w/carry)
   (:translate sb-bignum:%add-with-carry)
-  (:policy :fast-safe)
   (:args (a :scs (unsigned-reg) :target result)
          (b :scs (unsigned-reg unsigned-stack) :to :eval)
          (c :scs (any-reg unsigned-reg control-stack) :target temp))
@@ -1636,7 +1650,6 @@
 ;;; of the x86 convention.
 (define-vop (sub-w/borrow)
   (:translate sb-bignum:%subtract-with-borrow)
-  (:policy :fast-safe)
   (:args (a :scs (unsigned-reg) :to :eval :target result)
          (b :scs (unsigned-reg unsigned-stack) :to :result)
          (c :scs (any-reg unsigned-reg control-stack)))
@@ -1654,7 +1667,6 @@
 
 (define-vop (bignum-mult-and-add-3-arg)
   (:translate sb-bignum:%multiply-and-add)
-  (:policy :fast-safe)
   (:args (x :scs (unsigned-reg) :target eax)
          (y :scs (unsigned-reg unsigned-stack))
          (carry-in :scs (unsigned-reg unsigned-stack)))
@@ -1676,7 +1688,6 @@
 
 (define-vop (bignum-mult-and-add-4-arg)
   (:translate sb-bignum:%multiply-and-add)
-  (:policy :fast-safe)
   (:args (x :scs (unsigned-reg) :target eax)
          (y :scs (unsigned-reg unsigned-stack))
          (prev :scs (unsigned-reg unsigned-stack))
@@ -1702,7 +1713,6 @@
 
 (define-vop (bignum-mult)
   (:translate sb-bignum:%multiply)
-  (:policy :fast-safe)
   (:args (x :scs (unsigned-reg) :target eax)
          (y :scs (unsigned-reg unsigned-stack)))
   (:arg-types unsigned-num unsigned-num)
@@ -1721,7 +1731,6 @@
 
 (define-vop (mulhi)
   (:translate %multiply-high)
-  (:policy :fast-safe)
   (:args (x :scs (unsigned-reg) :target eax)
          (y :scs (unsigned-reg unsigned-stack)))
   (:arg-types unsigned-num unsigned-num)
@@ -1738,7 +1747,6 @@
 
 (define-vop (mulhi/fx)
   (:translate %multiply-high)
-  (:policy :fast-safe)
   (:args (x :scs (any-reg) :target eax)
          (y :scs (unsigned-reg unsigned-stack)))
   (:arg-types positive-fixnum unsigned-num)
@@ -1755,7 +1763,6 @@
 
 (define-vop (bignum-floor)
   (:translate sb-bignum:%bigfloor)
-  (:policy :fast-safe)
   (:args (div-high :scs (unsigned-reg) :target edx)
          (div-low :scs (unsigned-reg) :target eax)
          (divisor :scs (unsigned-reg unsigned-stack)))
@@ -1776,7 +1783,6 @@
 
 (define-vop (signify-digit)
   (:translate sb-bignum:%fixnum-digit-with-correct-sign)
-  (:policy :fast-safe)
   (:args (digit :scs (unsigned-reg unsigned-stack) :target res))
   (:arg-types unsigned-num)
   (:results (res :scs (any-reg signed-reg)
@@ -1791,7 +1797,6 @@
 
 (define-vop (digit-ashr)
   (:translate sb-bignum:%ashr)
-  (:policy :fast-safe)
   (:args (digit :scs (unsigned-reg unsigned-stack) :target result)
          (count :scs (unsigned-reg) :target ecx))
   (:arg-types unsigned-num positive-fixnum)
@@ -1807,7 +1812,6 @@
 
 (define-vop (digit-ashr/c)
   (:translate sb-bignum:%ashr)
-  (:policy :fast-safe)
   (:args (digit :scs (unsigned-reg unsigned-stack) :target result))
   (:arg-types unsigned-num (:constant (integer 0 31)))
   (:info count)
@@ -1917,7 +1921,7 @@
 
 (defun *-transformer (class width y &optional (fun '%lea))
   (cond
-    ((= y (ash 1 (integer-length y)))
+    ((= (logcount y) 1)
      ;; there's a generic transform for y = 2^k
      (give-up-ir1-transform))
     ((member y '(3 5 9))
@@ -1978,7 +1982,6 @@
                       (:temporary (:sc signed-reg) temp)
                       (:conditional :be)
                       (:vop-var vop)
-                      (:policy :fast-safe)
                       (:generator 2
                         (let ((lo (+ lo ,@(and excl-low
                                                '(1))))
@@ -2030,7 +2033,6 @@
                   (:temporary (:sc signed-reg) temp)
                   (:conditional)
                   (:vop-var vop)
-                  (:policy :fast-safe)
                   (:generator 5
                     (let ((lo (fixnumize (+ lo ,@(and excl-low
                                                       '(1)))))

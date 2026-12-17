@@ -83,20 +83,23 @@ program being accidentally processed by SBCL.
 Supported runtime options are
 .TP 3
 .B \-\-core <corefilename>
-Use the specified Lisp core file instead of the default. (See the FILES
-section for the standard core, or the system documentation for
-\f(CRSB\-EXT:SAVE\-LISP\-AND\-DIE\fR for information about how to create a 
-custom core.) Note that if the Lisp core file is a user-created core
-file, it may run a nonstandard toplevel which does not recognize the
-standard toplevel options.
+Use the specified Lisp core file instead of the default. (See the
+FILES section for the standard core or the system documentation for
+\f(CRSB\-EXT:SAVE\-LISP\-AND\-DIE\fR for information about how to
+create a custom core.) Note that if the Lisp core file is a
+user-created core file, it may run a nonstandard toplevel which does
+not recognize the standard toplevel options.
 .TP 3
-.B \-\-dynamic-space-size <megabytes>
-Size of the dynamic space reserved on startup in megabytes. Default value
-is platform dependent.
+.B \-\-dynamic-space-size <size>
+Size of the dynamic space reserved on startup. The default value is
+platform-dependent. The units supported are 'kb' (or 'KiB'), 'MB' (or
+'MiB'), 'GB' (or 'GiB'), and 'TB' (or 'TiB'). The names are compared
+case-insensitively, and the default unit is megabytes. Thus, '8',
+'8mb', and '8mib' all mean 8 * 2^20 bytes.
 .TP 3
-.B \-\-control-stack-size <megabytes>
-Size of control stack reserved for each thread in megabytes. Default value
-is 2.
+.B \-\-control-stack-size <size>
+Size of control stack reserved for each thread. The '<size>' argument
+has the same format as in '--dynamic-space-size'. The default is 2MB.
 .TP 3
 .B \-\-tls-limit <positive integer>
 Maximum number of thread-local symbols in threaded builds. Default
@@ -130,7 +133,7 @@ When platform support is present, provide hints to the operating
 system that identical pages may be shared between processes until they
 are written to. This can be useful to reduce the memory usage on
 systems with multiple SBCL processes started from similar but
-differently\-named core files, or from compressed cores. Without
+differently\-named core files or from compressed cores. Without
 platform support, do nothing. By default only compressed cores trigger
 hinting.
 .TP 3
@@ -250,7 +253,7 @@ chance to see it.
 
 .SH OVERVIEW
 
-SBCL is derived from the CMU CL. (The name is intended to acknowledge
+SBCL is derived from the CMUCL. (The name is intended to acknowledge
 the connection: steel and banking are the industries where Carnegie
 and Mellon made the big bucks.)
 
@@ -279,7 +282,7 @@ For more information, see the User Manual.
 
 .SH THE COMPILER
 
-SBCL inherits from CMU CL the "Python" native code compiler. (Though
+SBCL inherits from CMUCL the "Python" native code compiler. (Though
 we often avoid that name in order to avoid confusion with the
 scripting language also called Python.) This compiler is very clever
 about understanding the type system of Common Lisp and using it to
@@ -375,28 +378,28 @@ execute \f(CR(TAN LEAST\-NEGATIVE\-SINGLE\-FLOAT)\fR interactively on
 sbcl-1.2.3 on my Linux 4.5 X86 box, I get an \f(CRUNBOUND\-VARIABLE\fR
 error."
 
-.SH DIFFERENCES FROM CMU CL
+.SH DIFFERENCES FROM CMUCL
 
 SBCL can be built from scratch using a plain vanilla ANSI Common Lisp
 system and a C compiler, and all of its properties are specified by
 the version of the source code that it was created from. This clean
 bootstrappability was the immediate motivation for forking off of the
-CMU CL development tree. A variety of implementation differences are
+CMUCL development tree. A variety of implementation differences are
 motivated by this design goal.
 
 Maintenance work in SBCL since the fork has diverged somewhat from the
-maintenance work in CMU CL. Many but not all bug fixes and
+maintenance work in CMUCL. Many but not all bug fixes and
 improvements have been shared between the two projects, and sometimes
 the two projects disagree about what would be an improvement.
 
-Most extensions supported by CMU CL have been unbundled from SBCL,
+Most extensions supported by CMUCL have been unbundled from SBCL,
 including Motif support, the Hemlock editor, search paths, the WIRE
 protocol, various user-level macros and functions (\fIe.g.\fR
 \f(CRLETF\fR, \f(CRITERATE\fR, \f(CRMEMQ\fR, \f(CRREQUIRED\-ARGUMENT\fR),
 and many others.
 
 (Why doesn't SBCL support more extensions natively? Why drop all those
-nice extensions from CMU CL when the code already exists? This is a
+nice extensions from CMUCL when the code already exists? This is a
 frequently asked question on the mailing list. There are two principal
 reasons. First, it's a design philosophy issue: arguably SBCL has done
 its job by supplying a stable FFI, and the right design decision is to
@@ -416,18 +419,19 @@ place to look for support.
 .SH AUTHORS
 
 Dozens of people have made substantial contributions to SBCL and its
-subsystems, and to the CMU CL system on which it was based, over the
+subsystems, and to the CMUCL system on which it was based, over the
 years. See the CREDITS file in the distribution for more information.
 
 .SH ENVIRONMENT
 
-.TP 10n
-.BR SBCL_HOME
-This variable controls where files like "sbclrc", "sbcl.core", and the
-add-on "contrib" systems are searched for. If it is not set, then sbcl
-looks in \fB../lib/sbcl/\fR relative to the location of the executable,
-or in the current directory. If your executable is in the default
-location \fB/usr/local/bin/\fR then it will look in
+.TP
+.B SBCL_HOME
+This variable is the first stop where files like "sbclrc",
+"sbcl.core", and the add-on "contrib" systems are searched for. After
+this, SBCL looks in the current directory, the directory of the
+executable, and finally in \fB../lib/sbcl/\fR relative to the location
+of the executable. For example, if your executable is in the default
+location \fB/usr/local/bin/\fR, then this last rule will look in
 \fB/usr/local/lib/sbcl/\fR.
 
 .SH FILES
@@ -439,17 +443,23 @@ a loader, used to read sbcl.core
 .TP
 .I sbcl.core
 dumped memory image containing most of SBCL, to be loaded by
-the `sbcl' executable.  Looked for in \fB$SBCL_HOME\fR,
-unless overridden by the \f(CR\-\-core\fR option.
+the 'sbcl' executable. Looked for according to the algorithm described
+in \fB$SBCL_HOME\fR and unless overridden by the \f(CR\-\-core\fR
+option.
+.TP
+.I contrib/
+directory contained the fasl files for contrib modules. Looked for
+similarly to the algorithm described in \fB$SBCL_HOME\fR. See "Finding
+Parts of SBCL" in the user manual for the details.
 .TP
 .I sbclrc
-optional system-wide startup script, looked for in \fB$SBCL_HOME\fR
-then \fB/etc\fR, unless overridden by the \f(CR\-\-sysinit\fR command line
-option.
+optional system-wide startup script. Looked for wherever
+the 'contrib/' was found, then in \fB/etc\fR, unless overridden by the
+\f(CR\-\-sysinit\fR) or \f(CR\-\-no\-sysinit\fR command line options.
 .TP
 .I .sbclrc
 optional per-user customizable startup script (in user's home
-directory, or as specified by  \f(CR\-\-userinit\fR)
+directory or as specified by \f(CR\-\-userinit\fR)
 
 .SH SEE ALSO
 

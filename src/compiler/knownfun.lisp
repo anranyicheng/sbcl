@@ -6,7 +6,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -75,7 +75,7 @@
          (info (fun-info-or-lose name))
          (transforms (fun-info-transforms info))
          (old (find-if (lambda (transform)
-                         (and (case important (eq important :vop)
+                         (and (case important
                                     (:vop
                                      (typep transform 'vop-transform))
                                     (:before-vop
@@ -150,6 +150,9 @@
               ;;    ; Now the DEFTRANSFORM doesn't exist in the target Lisp.
               ;; However, it's continuable because it might be useful to do
               ;; it when testing new optimization stuff interactively.
+              #+sb-devel
+              (setf inherit t)
+              #-sb-devel
               (restart-case
                   (cerror "Go ahead, overwrite it."
                           "~@<overwriting old FUN-INFO ~2I~_~S ~I~_for ~S~:>"
@@ -207,7 +210,7 @@
   (when (member 'unsafe attributes)
     (style-warn "Ignoring legacy attribute UNSAFE. Replaced by its inverse: DX-SAFE.")
     (setf attributes (remove 'unsafe attributes)))
-  (when (and (intersection attributes '(any call unwind))
+  (when (and (intersection attributes '(any unwind))
              (intersection attributes '(movable)))
     (error "function cannot have both good and bad attributes: ~S" attributes))
 
@@ -272,11 +275,14 @@
               key-annotation
               return-annotation
               (read-only 0))
-          (labels ((annotation-p (x)
-                     (or (typep x '(or (cons (member function function-designator modifying
-                                              inhibit-flushing))
-                                    (member type-specifier proper-sequence proper-list
-                                     proper-or-dotted-list proper-or-circular-list)))
+          (labels ((annotation-p (x &optional fun-type)
+                     (or (if fun-type
+                             (typep x '(or (cons (member modifying inhibit-flushing))
+                                        #1=(member type-specifier proper-sequence proper-list
+                                            proper-or-dotted-list proper-or-circular-list)))
+                             (typep x '(or (cons (member function function-designator modifying
+                                                  inhibit-flushing))
+                                        #1#)))
                          (when (and foldable-call
                                     (member x '(function-designator function)))
                            (error "Missing function annotation for a foldable function: ~a" name))))
@@ -316,7 +322,7 @@
                            (t
                             type)))
                    (process-return (type)
-                     (cond ((annotation-p type)
+                     (cond ((annotation-p type t)
                             (setf return-annotation (ensure-list type))
                             (strip-annotation type))
                            (t
@@ -458,11 +464,11 @@
       (when (and lvar (constant-lvar-p lvar))
         (careful-specifier-type (lvar-value lvar))))))
 
-(defun creation-result-type-specifier-nth-arg (n &optional nil-nil)
+(defun creation-result-type-specifier-nth-arg (n &optional nil-nil strip-list-dimensions)
   (lambda (call)
     (let ((lvar (nth n (basic-combination-args call))))
       (when lvar
-        (creation-result-type-specifier lvar nil-nil)))))
+        (creation-result-type-specifier lvar nil-nil strip-list-dimensions)))))
 
 (defun read-elt-type-deriver (skip-arg-p element-type-spec no-hang)
   (lambda (call)
@@ -488,11 +494,13 @@
 
 ;;; Return MAX MIN
 (defun sequence-lvar-dimensions (lvar)
-  (cond ((constant-lvar-p lvar)
-         (let ((value (lvar-value lvar)))
-           (and (proper-sequence-p value)
-                (let ((length (length value)))
-                  (values length length)))))
+  (cond ((not lvar)
+         (values nil nil))
+        ((constant-lvar-p lvar)
+            (let ((value (lvar-value lvar)))
+              (and (proper-sequence-p value)
+                   (let ((length (length value)))
+                     (values length length)))))
         ((csubtypep (lvar-type lvar) (specifier-type 'cons))
          (values nil 1))
         (t

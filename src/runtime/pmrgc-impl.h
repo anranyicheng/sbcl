@@ -2,7 +2,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -218,13 +218,13 @@ enum {
  */
 struct generation {
     /* the bytes allocated to this generation */
-    _Atomic(os_vm_size_t) bytes_allocated;
+    _Atomic(size_t) bytes_allocated;
 
     /* the number of bytes at which to trigger a GC */
-    os_vm_size_t gc_trigger;
+    size_t gc_trigger;
 
     /* to calculate a new level for gc_trigger */
-    os_vm_size_t bytes_consed_between_gc;
+    size_t bytes_consed_between_gc;
 
     /* the number of GCs since the last raise */
     int num_gc;
@@ -238,7 +238,7 @@ struct generation {
      * objects are added from a GC of a younger generation. Dividing by
      * the bytes_allocated will give the average age of the memory in
      * this generation since its last GC. */
-    os_vm_size_t cum_sum_bytes_allocated;
+    size_t cum_sum_bytes_allocated;
 
     /* a minimum average memory age before a GC will occur helps
      * prevent a GC when a large number of new live objects have been
@@ -460,8 +460,6 @@ void add_to_weak_vector_list(lispobj* vector, lispobj header);
 
 extern void heap_scavenge(lispobj *start, lispobj *limit);
 extern sword_t scavenge(lispobj *start, sword_t n_words);
-extern void scav_binding_stack(lispobj*, lispobj*, void(*)(lispobj));
-extern void scan_binding_stack(void);
 extern void scan_finalizers();
 extern void cull_weak_hash_tables(int (*[4])(lispobj,lispobj));
 extern void smash_weak_pointers(void);
@@ -579,7 +577,6 @@ static inline os_vm_size_t npage_bytes(page_index_t npages)
     gc_assert(npages>=0);
     return ((os_vm_size_t)npages)*GENCGC_PAGE_BYTES;
 }
-extern os_vm_size_t auto_gc_trigger;
 
 typedef unsigned int page_bytes_t;
 #define page_words_used(index) page_table[index].words_used_
@@ -667,8 +664,6 @@ addr_diff(void *x, void *y)
     gc_assert(x >= y);
     return (uintptr_t)x - (uintptr_t)y;
 }
-
-extern os_vm_size_t bytes_allocated;
 
 extern void reset_page_flags(page_index_t page);
 

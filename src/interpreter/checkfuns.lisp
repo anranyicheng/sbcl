@@ -1,7 +1,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -58,7 +58,8 @@
            ((or named-type numeric-union-type member-type classoid
                 character-set-type unknown-type hairy-type
                 alien-type-type #+sb-simd-pack simd-pack-type
-                                #+sb-simd-pack-256 simd-pack-256-type)
+                                #+sb-simd-pack-256 simd-pack-256-type
+                                #+sb-simd-pack-512 simd-pack-512-type)
             type)
            (fun-designator-type (specifier-type '(or function symbol)))
            (fun-type (specifier-type 'function))

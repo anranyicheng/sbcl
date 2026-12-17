@@ -13,7 +13,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -62,7 +62,7 @@
 
 ;;; a map of strings, each of which is a local nickname of some package,
 ;;; to small integers. For a constant string name, it is faster to search
-;;; package local nicknames by the integer ID.
+;;; package-local nicknames by the integer ID.
 ;;; Keys are never deleted from this table.
 (define-load-time-global *package-nickname-ids* nil)
 (declaim (type (cons info-hashtable fixnum) *package-nickname-ids*))
@@ -581,7 +581,7 @@ of :INHERITED :EXTERNAL :INTERNAL."
                               (stored (aref psp-vector index)))
                      (setq max (max stored max))
                      (unless (= stored actual-psp)
-                       (error "Messup @ ~A: ~D ~D~%" symbol actual-psp stored)))))))
+                       (error "Messup @ ~A: ~D ~D" symbol actual-psp stored)))))))
       (let ((old (symtbl-cells table)))
         (dovector (sym old)
           (when (pkg-symbol-valid-p sym)
@@ -612,13 +612,13 @@ of :INHERITED :EXTERNAL :INTERNAL."
 ;;;; package locking operations, built unconditionally now
 
 (defun package-locked-p (package)
-  "Returns T when PACKAGE is locked, NIL otherwise. Signals an error
+  "Return T when PACKAGE is locked, NIL otherwise. Signals an error
 if PACKAGE doesn't designate a valid package."
   (package-lock (find-undeleted-package-or-lose package)))
 
 (defun lock-package (package)
-  "Locks PACKAGE and returns T. Has no effect if PACKAGE was already
-locked. Signals an error if PACKAGE is not a valid package designator"
+  "Lock PACKAGE and return T. Has no effect if PACKAGE was already
+locked. Signals an error if PACKAGE is not a valid package designator."
   (flet ((unoptimize (table)
            (dovector (x (symtbl-cells table))
              ;; By some small miracle this was mostly correct for NIL
@@ -635,18 +635,18 @@ locked. Signals an error if PACKAGE is not a valid package designator"
   t)
 
 (defun unlock-package (package)
-  "Unlocks PACKAGE and returns T. Has no effect if PACKAGE was already
+  "Unlock PACKAGE and return T. Has no effect if PACKAGE was already
 unlocked. Signals an error if PACKAGE is not a valid package designator."
   (setf (package-lock (find-undeleted-package-or-lose package)) nil)
   t)
 
 (defun package-implemented-by-list (package)
-  "Returns a list containing the implementation packages of
+  "Return a list containing the implementation packages of
 PACKAGE. Signals an error if PACKAGE is not a valid package designator."
   (package-%implementation-packages (find-undeleted-package-or-lose package)))
 
 (defun package-implements-list (package)
-  "Returns the packages that PACKAGE is an implementation package
+  "Return the packages that PACKAGE is an implementation package
 of. Signals an error if PACKAGE is not a valid package designator."
   (let ((package (find-undeleted-package-or-lose package)))
     (loop for x in (list-all-packages)
@@ -655,7 +655,7 @@ of. Signals an error if PACKAGE is not a valid package designator."
 
 (defun add-implementation-package (packages-to-add
                                    &optional (package *package*))
-  "Adds PACKAGES-TO-ADD as implementation packages of PACKAGE. Signals
+  "Add PACKAGES-TO-ADD as implementation packages of PACKAGE. Signals
 an error if PACKAGE or any of the PACKAGES-TO-ADD is not a valid
 package designator."
   (let ((package (find-undeleted-package-or-lose package))
@@ -666,7 +666,7 @@ package designator."
 
 (defun remove-implementation-package (packages-to-remove
                                       &optional (package *package*))
-  "Removes PACKAGES-TO-REMOVE from the implementation packages of
+  "Remove PACKAGES-TO-REMOVE from the implementation packages of
 PACKAGE. Signals an error if PACKAGE or any of the PACKAGES-TO-REMOVE
 is not a valid package designator."
   (let ((package (find-undeleted-package-or-lose package))
@@ -677,7 +677,7 @@ is not a valid package designator."
            (mapcar #'find-undeleted-package-or-lose packages-to-remove)))))
 
 (defmacro with-unlocked-packages ((&rest packages) &body forms)
-  "Unlocks PACKAGES for the dynamic scope of the body. Signals an
+  "Unlock PACKAGES for the dynamic scope of the body. Signals an
 error if any of PACKAGES is not a valid package designator."
   (with-unique-names (unlocked-packages)
     `(let (,unlocked-packages)
@@ -692,7 +692,7 @@ error if any of PACKAGES is not a valid package designator."
           (when (find-package p)
             (lock-package p)))))))
 
-(defun package-lock-violation (package &key (symbol nil symbol-p)
+(defun %package-lock-violation (package &key (symbol nil symbol-p)
                                format-control format-arguments)
   (let* ((restart :continue)
          (cl-violation-p (eq package *cl-package*))
@@ -761,9 +761,9 @@ error if any of PACKAGES is not a valid package designator."
 (defun assert-package-unlocked (package &optional format-control
                                 &rest format-arguments)
   (when (package-lock-violation-p package)
-    (package-lock-violation package
-                            :format-control format-control
-                            :format-arguments format-arguments))
+    (%package-lock-violation package
+                             :format-control format-control
+                             :format-arguments format-arguments))
   package)
 
 ;;; Must be used inside the dynamic contour established by
@@ -792,10 +792,10 @@ error if any of PACKAGES is not a valid package designator."
                         name))))
            (package (sb-xc:symbol-package symbol)))
       (when (package-lock-violation-p package symbol)
-        (package-lock-violation package
-                                :symbol symbol
-                                :format-control format-control
-                                :format-arguments (cons name format-arguments)))))
+        (%package-lock-violation package
+                                 :symbol symbol
+                                 :format-control format-control
+                                 :format-arguments (cons name format-arguments)))))
   name)
 
 
@@ -919,20 +919,17 @@ REMOVE-PACKAGE-LOCAL-NICKNAME, and the DEFPACKAGE option :LOCAL-NICKNAMES."
   (def package-shadowing-symbols package-%shadowing-symbols))
 
 (defun package-local-nicknames (package-designator)
-  "Returns an alist of \(local-nickname . actual-package) describing the
+  "Return an alist of `(LOCAL-NICKNAME . ACTUAL-PACKAGE)` describing the
 nicknames local to the designated package.
 
-When in the designated package, calls to FIND-PACKAGE with the any of the
+When in the designated package, calls to FIND-PACKAGE with any of the
 local-nicknames will return the corresponding actual-package instead. This
 also affects all implied calls to FIND-PACKAGE, including those performed by
 the reader.
 
-When printing a package prefix for a symbol with a package local nickname, the
-local nickname is used instead of the real name in order to preserve
-print-read consistency.
-
-See also: ADD-PACKAGE-LOCAL-NICKNAME, PACKAGE-LOCALLY-NICKNAMED-BY-LIST,
-REMOVE-PACKAGE-LOCAL-NICKNAME, and the DEFPACKAGE option :LOCAL-NICKNAMES.
+When printing a package prefix for a symbol with a package-local
+nickname, the local nickname is used instead of the real name in order
+to preserve print-read consistency.
 
 Experimental: interface subject to change."
   (package-local-nickname-alist
@@ -954,11 +951,8 @@ Experimental: interface subject to change."
           :format-arguments format-args))
 
 (defun package-locally-nicknamed-by-list (package-designator)
-  "Returns a list of packages which have a local nickname for the designated
+  "Return a list of packages which have a local nickname for the designated
 package.
-
-See also: ADD-PACKAGE-LOCAL-NICKNAME, PACKAGE-LOCAL-NICKNAMES,
-REMOVE-PACKAGE-LOCAL-NICKNAME, and the DEFPACKAGE option :LOCAL-NICKNAMES.
 
 Experimental: interface subject to change."
   (let ((designee (find-undeleted-package-or-lose package-designator))
@@ -973,28 +967,26 @@ Experimental: interface subject to change."
 
 (defun add-package-local-nickname (local-nickname actual-package
                                    &optional (package-designator (sane-package)))
-  "Adds LOCAL-NICKNAME for ACTUAL-PACKAGE in the designated package, defaulting
+  "Add LOCAL-NICKNAME for ACTUAL-PACKAGE in the designated package, defaulting
 to current package. LOCAL-NICKNAME must be a string designator, and
 ACTUAL-PACKAGE must be a package designator.
 
 Returns the designated package.
 
-Signals a continuable error if LOCAL-NICKNAME is already a package local
-nickname for a different package, or if LOCAL-NICKNAME is one of \"CL\",
-\"COMMON-LISP\", or, \"KEYWORD\", or if LOCAL-NICKNAME is a global name or
-nickname for the package to which the nickname would be added.
+Signals a continuable error if LOCAL-NICKNAME is already a
+package-local nickname for a different package, or if LOCAL-NICKNAME
+is one of `\"CL\"`, `\"COMMON-LISP\"`, `\"KEYWORD\"`, or if
+LOCAL-NICKNAME is a global name or nickname for the package to which
+the nickname would be added.
 
 When in the designated package, calls to FIND-PACKAGE with the LOCAL-NICKNAME
 will return the package the designated ACTUAL-PACKAGE instead. This also
 affects all implied calls to FIND-PACKAGE, including those performed by the
 reader.
 
-When printing a package prefix for a symbol with a package local nickname,
-local nickname is used instead of the real name in order to preserve
-print-read consistency.
-
-See also: PACKAGE-LOCAL-NICKNAMES, PACKAGE-LOCALLY-NICKNAMED-BY-LIST,
-REMOVE-PACKAGE-LOCAL-NICKNAME, and the DEFPACKAGE option :LOCAL-NICKNAMES.
+When printing a package prefix for a symbol with a package-local
+nickname, local nickname is used instead of the real name in order to
+preserve print-read consistency.
 
 Experimental: interface subject to change."
   (let ((package (find-undeleted-package-or-lose package-designator)))
@@ -1026,20 +1018,20 @@ Experimental: interface subject to change."
       (signal-package-cerror
        actual
        "Continue, use it as local nickname anyways."
-       "Attempt to use ~A as a package local nickname (for ~A)."
+       "Attempt to use ~A as a package-local nickname (for ~A)."
        nick (package-name actual)))
     (when (string= nick (package-name package))
       (signal-package-cerror
        package
        "Continue, use it as a local nickname anyways."
-       "Attempt to use ~A as a package local nickname (for ~A) in ~
+       "Attempt to use ~A as a package-local nickname (for ~A) in ~
         package named globally ~A."
        nick (package-name actual) nick))
     (when (member nick (package-nicknames package) :test #'string=)
       (signal-package-cerror
        package
        "Continue, use it as a local nickname anyways."
-       "Attempt to use ~A as a package local nickname (for ~A) in ~
+       "Attempt to use ~A as a package-local nickname (for ~A) in ~
         package nicknamed globally ~A."
        nick (package-name actual) nick))
     (let ((old-actual (pkgnick-search-by-name nick package)))
@@ -1064,11 +1056,8 @@ Experimental: interface subject to change."
 (defun remove-package-local-nickname (old-nickname
                                       &optional (package-designator (sane-package)))
   "If the designated package had OLD-NICKNAME as a local nickname for
-another package, it is removed. Returns true if the nickname existed and was
+another package, remove it. Returns true if the nickname existed and was
 removed, and NIL otherwise.
-
-See also: ADD-PACKAGE-LOCAL-NICKNAME, PACKAGE-LOCAL-NICKNAMES,
-PACKAGE-LOCALLY-NICKNAMED-BY-LIST, and the DEFPACKAGE option :LOCAL-NICKNAMES.
 
 Experimental: interface subject to change."
   (let* ((nick (string old-nickname))
@@ -1151,6 +1140,7 @@ Experimental: interface subject to change."
                (new-length (min (+ current-length 10) +package-id-overflow+))
                (new-vector (make-array new-length :initial-element nil)))
           (replace new-vector vector)
+          (sb-thread:barrier (:write))
           (setf *id->package* new-vector)
           (setf new-id current-length
                 vector new-vector)))
@@ -1170,10 +1160,12 @@ Experimental: interface subject to change."
           for hash in new-hashes
           do (setf (aref new-keys i) name)
              (setf (aref new-keys (1+ i)) hash))
+    (sb-thread:barrier (:write))
     (when namelist
       (let* ((old-table *all-packages*)
              (new-table (pkgtable-insert old-table package new-keys)))
         (unless (eq old-table new-table)
+          (sb-thread:barrier (:write))
           (setq *all-packages* new-table))
         ;; Do these assignments only when NAMELIST is non-nil - i.e. if not deleting
         ;; the package - so that we don't see a nameless package in the table.
@@ -1253,6 +1245,7 @@ Experimental: interface subject to change."
                (len (length vec)))
           (when (functionp magic)
             (let ((perfect-hash (funcall magic name-hash)))
+              (declare (type fixnum perfect-hash))
               (when (< perfect-hash len)
                 (let ((symbol (truly-the symbol (svref vec perfect-hash))))
                   (when (and (eql (symbol-name-hash symbol) name-hash)
@@ -1507,9 +1500,19 @@ Experimental: interface subject to change."
              (name-conflict-function c)
              (name-conflict-datum c)
              (package-error-package c)
-             (name-conflict-symbols c)))))
+             (name-conflict-symbols c))))
+  (:documentation "Signaled when USE-PACKAGE, IMPORT, or EXPORT is about
+to make a symbol accessible in a package where another symbol is
+already accessible under the same name. The package is available via
+PACKAGE-ERROR-PACKAGE."))
 
-(defun name-conflict (package function datum &rest symbols)
+(setf (documentation 'name-conflict-datum 'function)
+      "Return the symbol that caused the NAME-CONFLICT."
+      (documentation 'name-conflict-symbols 'function)
+      "Return the list of symbols in NAME-CONFLICT, including
+NAME-CONFLICT-DATUM.")
+
+(defun %name-conflict (package function datum &rest symbols)
   (flet ((import1p (c)
            (declare (ignore c))
            (and (eq 'import function)
@@ -1548,15 +1551,32 @@ Experimental: interface subject to change."
           :report (lambda (s)
                     (ecase function
                       (export
-                       (format s "Make ~S accessible in ~A (uninterning ~S)."
+                       (format s "Make ~S accessible in ~A (uninterning or shadowing ~S)."
                                datum pname (old-symbol)))
                       (use-package
-                       (format s "Make ~S accessible in ~A (uninterning ~S)."
+                       (format s "Make ~S accessible in ~A (uninterning or shadowing ~S)."
                                (car datum) pname (old-symbol)))))
           :test use1-or-export-p
           (dolist (s symbols)
-            (when (eq s (find-symbol (symbol-name s) package))
-              (unintern s package))))
+            (multiple-value-bind (accessible-symbol status)
+                (find-symbol (symbol-name s) package)
+              (cond ((and (eq accessible-symbol s)
+                          (member status '(:internal :external)))
+                     ;; The symbol S is present in PACKAGE.  Unintern
+                     ;; to resolve the conflict.
+                     (unintern s package))
+                    ((eq status :inherited)
+                     ;; Two symbols with the same symbol name would be
+                     ;; inherited from different packages.  This case
+                     ;; happens when S is the "old" symbol which is
+                     ;; currently inherited.  Shadowing-import the
+                     ;; "new" symbol to resolve the conflict.
+                     (shadowing-import s package)
+                     ;; Stop the iteration so that the "new" symbol
+                     ;; which is now present in PACKAGE does not get
+                     ;; uninterned again by the other case in the next
+                     ;; iteration.
+                     (return))))))
         ;; IMPORT with a pair of symbols conflicting.
         (shadowing-import-it ()
           :report (lambda (s)
@@ -1621,7 +1641,7 @@ Experimental: interface subject to change."
 ;;; If we are uninterning a shadowing symbol, then a name conflict can
 ;;; result, otherwise just nuke the symbol.
 (defun unintern (symbol &optional (package (sane-package)))
-  "Makes SYMBOL no longer present in PACKAGE. If SYMBOL was present then T is
+  "Make SYMBOL no longer present in PACKAGE. If SYMBOL was present then T is
 returned, otherwise NIL. If PACKAGE is SYMBOL's home package, then it is made
 uninterned."
   (with-package-graph ()
@@ -1643,7 +1663,7 @@ uninterned."
               (let ((s (find-external-symbol name (symtbl-package tbl))))
                 (unless (eql s 0) (pushnew s cset :test #'eq))))
             (when (cdr cset)
-              (apply #'name-conflict package 'unintern symbol cset)
+              (apply #'%name-conflict package 'unintern symbol cset)
               (return-from unintern t)))
           (setf (package-%shadowing-symbols package)
                 (remove symbol shadowing-symbols))) ; would not DELETE be ok?
@@ -1679,7 +1699,7 @@ uninterned."
   (mapcar #'string (ensure-list thing)))
 
 (defun export (symbols &optional (package (sane-package)))
-  "Exports SYMBOLS from PACKAGE, checking that no name conflicts result."
+  "Export SYMBOLS from PACKAGE, checking that no name conflicts result."
   (with-package-graph ()
     (let ((package (find-undeleted-package-or-lose package))
           (symbols (symbol-listify symbols))
@@ -1704,7 +1724,7 @@ uninterned."
                              (not (member s (package-%shadowing-symbols p))))
                     ;; Beware: the name conflict is in package P, not in
                     ;; PACKAGE.
-                    (name-conflict p 'export sym sym s)))))))
+                    (%name-conflict p 'export sym sym s)))))))
         ;; Check that all symbols are accessible. If not, ask to import them.
         (let ((missing ())
               (imports ()))
@@ -1739,7 +1759,7 @@ uninterned."
 
 ;;; Check that all symbols are accessible, then move from external to internal.
 (defun unexport (symbols &optional (package (sane-package)))
-  "Makes SYMBOLS no longer exported from PACKAGE."
+  "Make SYMBOLS no longer exported from PACKAGE."
   (with-package-graph ()
     (let ((package (find-undeleted-package-or-lose package))
           (symbols (symbol-listify symbols))
@@ -1795,12 +1815,12 @@ the importation, then a correctable error is signalled."
           (multiple-value-bind (s w) (find-symbol n package)
             (cond ((not w)
                    (if (not (null (cdr ss)))
-                       (apply #'name-conflict package 'import ss ss)
+                       (apply #'%name-conflict package 'import ss ss)
                        (push (car ss) syms)))
                   ((and (eql (car ss) s) (null (cdr ss)))
                    (if (eq w :inherited) (push s syms)))
                   (t
-                   (apply #'name-conflict package 'import ss (adjoin s ss))))))
+                   (apply #'%name-conflict package 'import ss (adjoin s ss))))))
         (when (or homeless syms)
           (let ((union (delete-duplicates (append homeless syms))))
             (assert-package-unlocked package "importing symbol~P ~{~A~^, ~}"
@@ -1843,26 +1863,26 @@ the importation, then a correctable error is signalled."
             (pushnew sym (package-%shadowing-symbols package)))))))
   t)
 
-(defun shadow (symbols &optional (package (sane-package)))
+(defun shadow (symbol-names &optional (package (sane-package)))
   "Make an internal symbol in PACKAGE with the same name as each of the
-specified SYMBOLS. If a symbol with the given name is already present in
-PACKAGE, then the existing symbol is placed in the shadowing symbols list if
-it is not already present."
+specified SYMBOL-NAMES. If a symbol with the given name is already
+present in PACKAGE, then the existing symbol is placed in the
+shadowing symbols list if it is not already present."
   (with-package-graph ()
     (let* ((package (find-undeleted-package-or-lose package))
            (internal (package-internal-symbols package))
-           (symbols (string-listify symbols))
+           (symbol-names (string-listify symbol-names))
            (lock-asserted-p nil))
       (flet ((present-p (w)
                (and w (not (eq w :inherited)))))
         (with-single-package-locked-error ()
-          (dolist (name symbols)
+          (dolist (name symbol-names)
             (multiple-value-bind (s w) (find-symbol name package)
               (unless (or lock-asserted-p
                           (and (present-p w)
                                (member s (package-shadowing-symbols package))))
                 (assert-package-unlocked package "shadowing symbol~P ~{~A~^, ~}"
-                                         (length symbols) symbols)
+                                         (length symbol-names) symbol-names)
                 (setf lock-asserted-p t))
               (unless (present-p w)
                 (setq s (%make-symbol 2 name)) ; 2 = random interned symbol
@@ -1910,10 +1930,10 @@ PACKAGE."
             (cond
               ((not w)
                (when (not (null (cdr ss)))
-                 (apply #'name-conflict package 'use-package ss ss)))
+                 (apply #'%name-conflict package 'use-package ss ss)))
               ((and (eql s (car ss)) (null (cdr ss))))
               ((member s shadowing-symbols))
-              (t (apply #'name-conflict package 'use-package ss (adjoin s ss)))))))
+              (t (apply #'%name-conflict package 'use-package ss (adjoin s ss)))))))
 
       (let ((tbls (package-tables package))
             (added-tbls (mapcar #'package-external-symbols packages)))
@@ -2299,6 +2319,27 @@ PACKAGE."
 (deftransform find-symbol ((name package-name) (t (constant-arg string-designator)))
   `(sb-impl::find-symbol2 name ,(find-package-xform package-name)))
 
+(defoptimizers derive-type (intern sb-impl::intern2) ((name &optional package) node)
+  (cond ((and package
+              (constant-lvar-p package)
+              (let ((package (lvar-value package)))
+                (if (packagep package)
+                    (eq package *keyword-package*)
+                    (string= package "KEYWORD"))))
+         (specifier-type '(and symbol keyword (not null))))
+        ((constant-lvar-p name)
+         (unless (equal (lvar-value name) "NIL")
+           (specifier-type '(and symbol (not null)))))))
+
+(defoptimizers derive-type (find-symbol sb-impl::find-symbol2) ((name &optional package) node)
+  (cond ((and package
+              (constant-lvar-p package)
+              (let ((package (lvar-value package)))
+                (if (packagep package)
+                    (eq package *keyword-package*)
+                    (string= package "KEYWORD"))))
+         (values-specifier-type '(values (or keyword null) (member :external nil) &optional)))))
+
 ;;; As for the INTERN transform, you could be screwed if you use any of the
 ;;; standard package names as a local nickname of a random package.
 (deftransform find-package ((name) ((constant-arg string-designator)))
@@ -2306,3 +2347,6 @@ PACKAGE."
     ;; standard packages are effectively constant objects, otherwise
     ;; we have to invoke the find function.
     (if constp form `(sb-impl::cached-find-package ,form))))
+
+(deftransform find-package ((name) (package))
+  'name)

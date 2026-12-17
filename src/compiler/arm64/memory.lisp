@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -53,18 +53,17 @@
   (:args (object :scs (descriptor-reg)))
   (:results (value :scs (descriptor-reg any-reg)))
   (:variant-vars offset lowtag)
-  (:policy :fast-safe)
   (:generator 4
     (loadw value object offset lowtag)))
 
 (define-vop (cell-set)
   (:args (object :scs (descriptor-reg))
-         (value :scs (descriptor-reg any-reg)))
+         (value :scs (descriptor-reg any-reg zero)))
+  (:arg-refs nil value-ref)
   (:variant-vars offset lowtag)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 4
-    (emit-gengc-barrier object nil tmp-tn (vop-nth-arg 1 vop))
+    (emit-gengc-barrier object nil tmp-tn value-ref)
     (storew value object offset lowtag)))
 
 ;;;
@@ -78,7 +77,6 @@
   (:results (result :scs (any-reg descriptor-reg) :from :load))
   (:result-types *)
   (:variant-vars offset lowtag)
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 5
     (cond
@@ -117,7 +115,6 @@
   (:results (result :scs (any-reg descriptor-reg) :from (:argument 2)))
   (:result-types *)
   (:variant-vars offset lowtag)
-  (:policy :fast-safe)
   (:guard (member :arm-v8.1 *backend-subfeatures*))
   (:vop-var vop)
   (:generator 3
@@ -137,7 +134,6 @@
 
 (define-vop (%vector-cas-pair)
   (:translate %vector-cas-pair)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg) :to (:result 0))
          (index :scs (any-reg))
          (old1 :scs (any-reg descriptor-reg))
@@ -154,7 +150,6 @@
   (:results (result1 :scs (any-reg descriptor-reg))
             (result2 :scs (any-reg descriptor-reg)))
   (:result-types * *)
-  (:policy :fast-safe)
   (:generator 3
     (inst add lip object (lsl index (- word-shift n-fixnum-tag-bits)))
     (inst add-sub lip lip (- (* vector-data-offset n-word-bytes) other-pointer-lowtag))

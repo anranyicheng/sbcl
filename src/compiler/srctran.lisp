@@ -5,7 +5,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -30,9 +30,7 @@
 (defoptimizer (complement derive-type) ((fun))
   (let ((type (lvar-fun-type fun)))
     (when (fun-type-p type)
-      (specifier-type
-       (append (butlast (type-specifier type))
-               '(boolean))))))
+      (fun-type-change-return type (values-specifier-type '(values boolean &optional))))))
 
 ;;; If the function has a known number of arguments, then return a
 ;;; lambda with the appropriate fixed number of args. If the
@@ -195,7 +193,7 @@
            (when (and (constant-p (ref-leaf ref))
                       (null (constant-value (ref-leaf ref)))
                       (almost-immediately-used-p lvar ref))
-             (let ((set (node-dest copy-list)))
+             (let ((set (sole-node-dest copy-list)))
                (when (and (set-p set)
                           (eq (set-var set) (lvar-lambda-var tail))
                           (immediately-used-p (node-lvar copy-list) copy-list))
@@ -319,8 +317,8 @@
                 (args (loop for arg in args
                             for transform =
                             (when subseq
-                              (combination-case (arg :cast (specifier-type 'sequence))
-                                ((list vector) *
+                              (cmatch ((lvar-uses arg) :transform nil :unravel-casts nil)
+                                (((:or list vector) &rest args)
                                  (splice-fun-args arg :any nil)
                                  (list* ''sb-impl::%splice
                                         (length args)
@@ -329,19 +327,27 @@
                                               do
                                               (push sym vars)
                                               collect sym)))
-                                ((subseq vector-subseq) *
+                                ((string (:type character))
+                                 (splice-fun-args arg :any nil)
+                                 (list* ''sb-impl::%splice
+                                        1
+                                        (let ((sym (gensym)))
+                                          (push sym vars)
+                                          (list sym))))
+                                (((:or subseq vector-subseq) &rest args)
                                  ;; Nothing should be modifying the original sequence
                                  (when (almost-immediately-used-p arg (lvar-use arg) :flushable t)
                                    (destructuring-bind (sequence start &optional end) args
-                                     (declare (ignorable sequence start))
-                                     (splice-fun-args arg :any (if end 3 2))
-                                     (list ''sb-impl::%subseq
-                                           (car (push (gensym) vars))
-                                           (car (push (gensym) vars))
-                                           (when end
-                                             (car (push (gensym) vars)))))))
-                                (make-array *
-                                 (multiple-value-bind (args unknown) (resolve-key-args args (info :function :type name))
+                                     (declare (ignore start))
+                                     (unless (lvar-dx-uses-p sequence)
+                                       (splice-fun-args arg :any (if end 3 2))
+                                       (list ''sb-impl::%subseq
+                                             (car (push (gensym) vars))
+                                             (car (push (gensym) vars))
+                                             (when end
+                                               (car (push (gensym) vars))))))))
+                                ((make-array &rest args)
+                                 (multiple-value-bind (args unknown) (resolve-key-args args (info :function :type 'make-array))
                                    (unless unknown
                                      (destructuring-bind (length &key element-type initial-element initial-contents
                                                                       fill-pointer adjustable displaced-to displaced-index-offset)
@@ -366,17 +372,16 @@
                                                      (wrap-if element-type
                                                               `(the ,(type-specifier element-type))
                                                               (car (push (gensym) vars))))))))))))
-                                (%make-list *
-                                 (destructuring-bind (length initial-element) args
-                                   (when (splice-fun-args arg :any (lambda (args)
-                                                                     (declare (ignore args))
-                                                                     (if initial-element
-                                                                         (list length initial-element)
-                                                                         length)))
-                                     (list ''sb-impl::%repeat
-                                           (car (push (gensym) vars))
-                                           (and initial-element
-                                                (car (push (gensym) vars)))))))))
+                                ((%make-list length initial-element)
+                                 (when (splice-fun-args arg :any (lambda (args)
+                                                                   (declare (ignore args))
+                                                                   (if initial-element
+                                                                       (list length initial-element)
+                                                                       length)))
+                                   (list ''sb-impl::%repeat
+                                         (car (push (gensym) vars))
+                                         (and initial-element
+                                              (car (push (gensym) vars))))))))
                             if transform
                             append (progn (setf new t
                                                 subseqp t)
@@ -453,30 +458,54 @@
 (defoptimizer (%concatenate-to-vector-subseq externally-checkable-type) ((type &rest args) node lvar)
   (concatenate-subseq-type lvar args))
 
-(defun concatenate-subseq-check-ranges (args node)
-  (loop while args
-        do (let ((arg (pop args)))
-             (when (constant-lvar-p arg)
-               (case (lvar-value arg)
-                 (sb-impl::%subseq
-                  (check-sequence-ranges (pop args) (pop args) (pop args) node))
-                 (sb-impl::%splice
-                  (loop repeat (lvar-value (pop args))
-                        do (pop args)))
-                 (sb-impl::%repeat
-                  (pop args)
-                  (pop args)))))))
+(defun check-concatenate-subseq (type args node)
+  (let* ((result-element-type (and type
+                                   (if (ctype-p type)
+                                       type
+                                       (block nil
+                                         (type-array-element-type (or (careful-specifier-type type)
+                                                                      (return)))))))
+         (result-element-type (unless (or (eq result-element-type *wild-type*)
+                                          (eq result-element-type *universal-type*))
+                                result-element-type)))
+    (loop while args
+          do (let ((arg (pop args)))
+               (when (constant-lvar-p arg)
+                 (case (lvar-value arg)
+                   (sb-impl::%subseq
+                    (let ((sequence (pop args))
+                          (start (pop args))
+                          (end (pop args)))
+                      (check-sequence-ranges sequence start end node)
+                      (check-concatenate-sequence-type type result-element-type sequence node :constants nil)))
+                   (sb-impl::%splice
+                    (loop repeat (lvar-value (pop args))
+                          for elt = (pop args)
+                          do
+                          (check-concatenate-element-type type result-element-type (lvar-type elt) node)))
+                   (sb-impl::%repeat
+                    (pop args)
+                    (let ((elt
+                            (pop args)))
+                      (check-concatenate-element-type type result-element-type (lvar-type elt) node)))
+                   (t
+                    (check-concatenate-sequence-type type result-element-type arg node :constants nil))))))))
 
 (defoptimizer (%concatenate-to-string-subseq ir2-hook) ((&rest args) node)
-  (concatenate-subseq-check-ranges args node))
+  (check-concatenate-subseq 'string args node))
 (defoptimizer (%concatenate-to-base-string-subseq ir2-hook) ((&rest args) node)
-  (concatenate-subseq-check-ranges args node))
+  (check-concatenate-subseq 'base-string args node))
 (defoptimizer (%concatenate-to-list-subseq ir2-hook) ((&rest args) node)
-  (concatenate-subseq-check-ranges args node))
+  (check-concatenate-subseq nil args node))
 (defoptimizer (%concatenate-to-simple-vector-subseq ir2-hook) ((&rest args) node)
-  (concatenate-subseq-check-ranges args node))
-(defoptimizer (%concatenate-to-vector-subseq ir2-hook) ((type &rest args) node)
-  (concatenate-subseq-check-ranges args node))
+  (check-concatenate-subseq nil args node))
+(defoptimizer (%concatenate-to-vector-subseq ir2-hook) ((widetag &rest args) node)
+  (check-concatenate-subseq (and (constant-lvar-p widetag)
+                                 (sb-vm:saetp-ctype
+                                  (find (lvar-value widetag)
+                                        sb-vm:*specialized-array-element-type-properties*
+                                        :key #'sb-vm:saetp-typecode)))
+                            args node))
 
 (defoptimizer (%concatenate-to-list derive-type) ((&rest args))
   (loop for arg in args
@@ -583,48 +612,39 @@
   (deffrob ceiling))
 
 (deftransform logtest ((x y) (t (constant-arg t)) * :node node :before-vop t)
-  (let ((y (lvar-value y)))
-    (block nil
-      (cond ((and (plusp y)
-                  (= (logcount y) 1)
-                  (splice-fun-args x 'lognot 1 nil))
-             `(not (logtest x y)))
-            ;; (evenp (+ x even)) => (evenp x) and so on
-            ((and (= y 1)
-                  (multiple-value-bind (name combination)
-                      (combination-matches* '(+ - *) '(* constant) (lvar-uses x)
-                                            :cast-type (specifier-type 'integer))
-                    (when name
-                      (destructuring-bind (l c) (combination-args combination)
-                        (declare (ignore l))
-                        (let ((c (lvar-value c)))
-                          (when (splice-fun-args x :any #'first nil (specifier-type 'integer))
-                            (return (cond ((and (eq name '*)
-                                                (evenp c))
-                                           nil)
-                                          ((or (eq name '*)
-                                               (evenp c))
-                                           `(logtest x 1))
-                                          (t
-                                           `(not (logtest x 1))))))))))))
-            ;; (logtest (logand x #xFF) 1) => (logtest x 1)
-            ((when (combination-matches 'logand '(* constant) (lvar-uses x))
-               (destructuring-bind (l c) (combination-args (lvar-uses x))
-                 (declare (ignorable l))
-                 (let ((c (lvar-value c)))
-                   (cond ((or
-                           ;; unsigned cut-to-width always recuts to the minimum width
-                           (not (vop-existsp :translate sb-vm::*-modfx))
-                           (= c most-positive-word)
-                           (not (word-sized-lvar-p l)))
-                          ;; cut-to-width will insert these again
-                          nil)
-                         ((= (logand y c) y)
-                          (splice-fun-args x :any #'first)
-                          ;; Don't transform, just need to change the first argument.
-                          nil))))))
-            (t
-             (give-up-ir1-transform))))))
+  (cmatch (node)
+    ((logtest (lognot x) (:constant c (integer 1)))
+     (when (= (logcount c) 1)
+       `(not (logtest x ,c))))
+    ;; (evenp (+ x even)) => (evenp x) and so on
+    ((logtest (+ x (:constant c)) 1)
+     (if (evenp c)
+         `(logtest x 1)
+         `(not (logtest x 1))))
+    ((logtest (- x (:constant c)) 1)
+     (if (evenp c)
+         `(logtest x 1)
+         `(not (logtest x 1))))
+    ((logtest (* x (:constant c)) 1)
+     (if (evenp c)
+         :nil
+         `(logtest x 1)))
+    ;; (logtest (logand x #xFF) 1) => (logtest x 1)
+    ((logtest (logand x (:constant c1)) (:constant c2))
+     (cond ((or
+             ;; unsigned cut-to-width always recuts to the minimum width
+             (not (vop-existsp :translate sb-vm::*-modfx))
+             (= c1 most-positive-word)
+             (if (fixnump (ash most-positive-word -2))
+                 (= c1 (ash most-positive-word -1))
+                 (and (typep c1 'word)
+                      (= (logcount (1+ c1)) 1)
+                      (>= (integer-length c1) sb-vm:n-fixnum-bits)))
+             (not (word-sized-lvar-p x)))
+            ;; cut-to-width will insert these again
+            nil)
+           ((= (logand c1 c2) c2)
+            `(logtest x ,c2))))))
 
 (deftransform logtest ((x y) * * :node node)
   (delay-ir1-transform node :ir1-phases)
@@ -632,7 +652,7 @@
            (if (and (not (word-sized-lvar-p x))
                     (and (csubtypep (lvar-type y) (specifier-type 'fixnum))
                          (not (csubtypep (lvar-type y) (specifier-type 'unsigned-byte)))))
-               ;; Unlike logand, (logtest bignum fixnum) doesn't need
+               ;; Unlike logand, (logtest bignum fixnum) doesn't need to
                ;; bring in the whole bignum for a negative fixnum, the
                ;; extended sign will always match a bignum
                `(if (fixnump ,x-var)
@@ -646,27 +666,14 @@
 
 ;;; (zerop (logand x y)) to (not (logtest x y)) if logtest has a VOP
 (deftransform eq ((x y) (integer (eql 0)) * :node node :important nil)
-  (or (let (cut)
-        (when (or (combination-match x (logand * *)
-                    (vop-transform-applicable-p 'logtest combination))
-                  ;; Will it work if cut-to-width is applied later?
-                  (combination-match x (logand (:type word m) *)
-                    (when (vop-transform-applicable-p 'logtest combination
-                                                      (list (lvar-type m) (specifier-type 'word)))
-                      (setf cut t))))
-          (splice-fun-args x 'logand 2)
-          (if cut
-              (if (lvar-csubtypep x word)
-                  `(lambda (x y z)
-                     (declare (ignore z))
-                     (not (logtest x (logand most-positive-word y))))
-                  `(lambda (x y z)
-                     (declare (ignore z))
-                     (not (logtest (logand most-positive-word x) y))))
-              `(lambda (x y z)
-                 (declare (ignore z))
-                 (not (logtest x y))))))
-      (give-up-ir1-transform)))
+  (cmatch (node)
+    ((eq (logand x y) 0)
+     (cond ((vop-transform-applicable-p 'logtest combination)
+            `(not (logtest x y)))
+           ((and (lvar-subtypep x word)
+                 (vop-transform-applicable-p 'logtest combination
+                                             (list (lvar-type x) (specifier-type 'word))))
+            `(not (logtest x (logand most-positive-word y))))))))
 
 (defoptimizer (logtest derive-type) ((x y))
   (let ((type (two-arg-derive-type x y #'logand-derive-type-aux)))
@@ -697,8 +704,7 @@
 
 (deftransform logbitp ((index integer) * * :node node)
   (let ((integer-type (lvar-type integer)))
-    (cond ((or (csubtypep integer-type (specifier-type 'word))
-               (csubtypep integer-type (specifier-type 'sb-vm:signed-word)))
+    (cond ((double-word-sized-type-p integer-type)
            (delay-ir1-transform node :ir1-phases)
            `(logtest 1 (ash integer (- index))))
           ((csubtypep integer-type (specifier-type 'bignum))
@@ -1023,8 +1029,32 @@
                                                (float-infinity-or-nan-p high))
                                     (floor high))))))))
 
+;;; Constraint propagation asks for the intervals of a few types over
+;;; and over, so they are cached. Callers may modify the intervals
+;;; they get, so they get a copy.
 (defun type-approximate-interval (type &optional integer)
   (declare (type ctype type))
+  (multiple-value-bind (interval complex)
+      (case integer
+        ((nil) (%type-approximate-interval type))
+        ((t) (%type-approximate-integer-interval type))
+        (t (compute-type-approximate-interval type integer)))
+    (values (and interval
+                 (%make-interval (copy-interval-limit (interval-low interval))
+                                 (copy-interval-limit (interval-high interval))))
+            complex)))
+
+(defun-cached (%type-approximate-interval
+               :hash-bits 8 :hash-function #'sb-kernel::type-%bits :values 2)
+    ((type eq))
+  (compute-type-approximate-interval type nil))
+
+(defun-cached (%type-approximate-integer-interval
+               :hash-bits 8 :hash-function #'sb-kernel::type-%bits :values 2)
+    ((type eq))
+  (compute-type-approximate-interval type t))
+
+(defun compute-type-approximate-interval (type integer)
   (let ((types (prepare-arg-for-derive-type type nil))
         (result nil)
         complex)
@@ -1036,7 +1066,7 @@
                     (t
                      type))))
         (unless (numeric-union-type-p type)
-          (return-from type-approximate-interval (values nil nil)))
+          (return-from compute-type-approximate-interval (values nil nil)))
         (let ((interval (numeric-type->interval type integer)))
           (when (eq (numeric-type-complexp type) :complex)
             (setf complex t))
@@ -1211,24 +1241,6 @@
            ;; Interval with no bounds
            t))))
 
-;;; Determine whether two intervals X and Y intersect. Return T if so.
-;;; If CLOSED-INTERVALS-P is T, the treat the intervals as if they
-;;; were closed. Otherwise the intervals are treated as they are.
-;;;
-;;; Thus if X = [0, 1) and Y = (1, 2), then they do not intersect
-;;; because no element in X is in Y. However, if CLOSED-INTERVALS-P
-;;; is T, then they do intersect because we use the closure of X = [0,
-;;; 1] and Y = [1, 2] to determine intersection.
-(defun interval-intersect-p (x y &optional closed-intervals-p)
-  (declare (type interval x y))
-  (and (interval-intersection/difference (if closed-intervals-p
-                                             (interval-closure x)
-                                             x)
-                                         (if closed-intervals-p
-                                             (interval-closure y)
-                                             y))
-       t))
-
 ;;; Are the two intervals adjacent?  That is, is there a number
 ;;; between the two intervals that is not an element of either
 ;;; interval?  If so, they are not adjacent. For example [0, 1) and
@@ -1258,19 +1270,14 @@
 ;;;
 ;;; For example, let X = [1,5] and Y = [-1,3). Then I = [1,3) and D =
 ;;; [-1,1) union [3,5], which is returned as a list of two intervals.
-(defun interval-intersection/difference (x y)
+(defun %interval-intersection (x y)
   (declare (type interval x y))
   (let ((x-lo (interval-low x))
         (x-hi (interval-high x))
         (y-lo (interval-low y))
         (y-hi (interval-high y)))
     (labels
-        ((opposite-bound (p)
-           ;; If p is an open bound, make it closed. If p is a closed
-           ;; bound, make it open.
-           (if (listp p)
-               (first p)
-               (list p)))
+        (
          (test-number (p int bound)
            ;; Test whether P is in the interval.
            (let ((pn (type-bound-number p)))
@@ -1314,24 +1321,70 @@
             (x-hi-in-y (test-upper-bound x-hi y))
             (y-lo-in-x (test-lower-bound y-lo x))
             (y-hi-in-x (test-upper-bound y-hi x)))
-        (cond ((or x-lo-in-y x-hi-in-y y-lo-in-x y-hi-in-x)
-               ;; Intervals intersect. Let's compute the intersection
-               ;; and the difference.
-               (multiple-value-bind (lo left-lo left-hi)
-                   (cond (x-lo-in-y (values x-lo y-lo (opposite-bound x-lo)))
-                         (y-lo-in-x (values y-lo x-lo (opposite-bound y-lo))))
-                 (multiple-value-bind (hi right-lo right-hi)
-                     (cond (x-hi-in-y
-                            (values x-hi (opposite-bound x-hi) y-hi))
+        (values x-lo-in-y x-hi-in-y y-lo-in-x y-hi-in-x
+                x-lo y-lo x-hi y-hi)))))
+
+(defun interval-intersection/difference (x y)
+  (multiple-value-bind (x-lo-in-y x-hi-in-y y-lo-in-x y-hi-in-x
+                        x-lo y-lo x-hi y-hi)
+      (%interval-intersection x y)
+    (flet ((opposite-bound (p)
+             ;; If p is an open bound, make it closed. If p is a closed
+             ;; bound, make it open.
+             (if (listp p)
+                 (first p)
+                 (list p))))
+      (cond ((or x-lo-in-y x-hi-in-y y-lo-in-x y-hi-in-x)
+             ;; Intervals intersect. Let's compute the intersection
+             ;; and the difference.
+             (multiple-value-bind (lo left-lo left-hi)
+                 (cond (x-lo-in-y (values x-lo y-lo (opposite-bound x-lo)))
+                       (y-lo-in-x (values y-lo x-lo (opposite-bound y-lo))))
+               (multiple-value-bind (hi right-lo right-hi)
+                   (cond (x-hi-in-y
+                          (values x-hi (opposite-bound x-hi) y-hi))
+                         (y-hi-in-x
+                          (values y-hi (opposite-bound y-hi) x-hi)))
+                 (values (make-interval :low lo :high hi)
+                         (list (make-interval :low left-lo
+                                              :high left-hi)
+                               (make-interval :low right-lo
+                                              :high right-hi))))))
+            (t
+             (values nil (list x y)))))))
+
+(defun interval-intersection (x y)
+  (multiple-value-bind (x-lo-in-y x-hi-in-y y-lo-in-x y-hi-in-x
+                        x-lo y-lo x-hi y-hi)
+      (%interval-intersection x y)
+    (cond ((or x-lo-in-y x-hi-in-y y-lo-in-x y-hi-in-x)
+           (let ((lo (cond (x-lo-in-y x-lo)
+                           (y-lo-in-x y-lo)))
+                 (hi (cond (x-hi-in-y
+                            x-hi)
                            (y-hi-in-x
-                            (values y-hi (opposite-bound y-hi) x-hi)))
-                   (values (make-interval :low lo :high hi)
-                           (list (make-interval :low left-lo
-                                                :high left-hi)
-                                 (make-interval :low right-lo
-                                                :high right-hi))))))
-              (t
-               (values nil (list x y))))))))
+                            y-hi))))
+             (make-interval :low lo :high hi))))))
+
+;;; Determine whether two intervals X and Y intersect. Return T if so.
+;;; If CLOSED-INTERVALS-P is T, the treat the intervals as if they
+;;; were closed. Otherwise the intervals are treated as they are.
+;;;
+;;; Thus if X = [0, 1) and Y = (1, 2), then they do not intersect
+;;; because no element in X is in Y. However, if CLOSED-INTERVALS-P
+;;; is T, then they do intersect because we use the closure of X = [0,
+;;; 1] and Y = [1, 2] to determine intersection.
+(defun interval-intersect-p (x y &optional closed-intervals-p)
+  (declare (type interval x y))
+  (multiple-value-bind (x-lo-in-y x-hi-in-y y-lo-in-x y-hi-in-x)
+      (%interval-intersection (if closed-intervals-p
+                                  (interval-closure x)
+                                  x)
+                              (if closed-intervals-p
+                                  (interval-closure y)
+                                  y))
+    (and (or x-lo-in-y x-hi-in-y y-lo-in-x y-hi-in-x)
+         t)))
 
 ;;; If intervals X and Y intersect, return a new interval that is the
 ;;; union of the two. If they do not intersect, return NIL.
@@ -1773,7 +1826,10 @@
                 (mapcan #'split (union-type-types arg)))
                (intersection-type
                 (if (find-if #'hairy-type-p (intersection-type-types arg))
-                    (split (find-if-not #'hairy-type-p (intersection-type-types arg)))
+                    (let ((non-hairy (find-if-not #'hairy-type-p (intersection-type-types arg))))
+                      (if non-hairy
+                          (split non-hairy)
+                          (list arg)))
                     (list arg)))
                (list
                 (loop for a in arg
@@ -1904,46 +1960,77 @@
 ;;; really represent the same lvar. This is useful for deriving the
 ;;; type of things like (* x x), which should always be positive. If
 ;;; we didn't do this, we wouldn't be able to tell.
-(defun two-arg-derive-type (arg1 arg2 derive-fun)
+(defun two-arg-derive-type (arg1 arg2 derive-fun &optional split-number values-type-result)
   (%two-arg-derive-type (lvar-type arg1) (lvar-type arg2)
-                        derive-fun (same-leaf-ref-p arg1 arg2)))
+                        derive-fun (same-leaf-ref-p arg1 arg2) split-number values-type-result))
 
-(defun %two-arg-derive-type (arg1-type arg2-type derive-fun &optional same-leaf)
+(defun %two-arg-derive-type (arg1-type arg2-type derive-fun &optional same-leaf split-number
+                                                                      values-type-result)
   (declare (type function derive-fun))
-  (unless (or (and (eq arg1-type (specifier-type 'number))
-                   (or (eq arg2-type (specifier-type 'number))
-                       (eq arg2-type (specifier-type 'real))))
-              (and (eq arg1-type (specifier-type 'real))
-                   (eq arg2-type (specifier-type 'number))))
+  (unless (and (not (and same-leaf split-number))
+               (or (and (eq arg1-type (specifier-type 'number))
+                        (or (eq arg2-type (specifier-type 'number))
+                            (eq arg2-type (specifier-type 'real))))
+                   (and (eq arg1-type (specifier-type 'real))
+                        (eq arg2-type (specifier-type 'number)))))
     (labels ((deriver (x y same-arg)
                (if (and (numeric-type-p x) (numeric-type-p y))
                    (funcall derive-fun x y same-arg)
-                   *universal-type*))
-             (derive (type1 type2 same-arg)
-               (let ((a1 (prepare-arg-for-derive-type type1))
-                     (a2 (prepare-arg-for-derive-type type2)))
-                 (when (and a1 a2)
-                   (let ((results nil))
-                     (if same-arg
-                         ;; Since the args are the same LVARs, just run down the
-                         ;; lists.
-                         (dolist (x a1)
-                           (let ((result (deriver x x same-arg)))
-                             (if (listp result)
-                                 (setf results (append results result))
-                                 (push result results))))
-                         ;; Try all pairwise combinations.
-                         (dolist (x a1)
-                           (dolist (y a2)
-                             (let ((result (or (deriver x y same-arg)
-                                               (numeric-contagion x y))))
-                               (if (listp result)
-                                   (setf results (append results result))
-                                   (push result results))))))
-                     (if (rest results)
-                         (make-derived-union-type results)
-                         (first results)))))))
-      (derive arg1-type arg2-type same-leaf))))
+                   *universal-type*)))
+      (let ((a1 (prepare-arg-for-derive-type arg1-type))
+            (a2 (prepare-arg-for-derive-type arg2-type)))
+        (when (and a1 a2)
+          (let ((results nil))
+            (cond (values-type-result
+                   (if same-leaf
+                       ;; Since the args are the same LVARs, just run down the
+                       ;; lists.
+                       (dolist (x a1)
+                         (let ((result (deriver x x same-leaf)))
+                           (when (eq result *universal-type*)
+                             (return-from %two-arg-derive-type))
+                           (when result
+                             (push result results))))
+                       ;; Try all pairwise combinations.
+                       (dolist (x a1)
+                         (dolist (y a2)
+                           (let ((result (deriver x y same-leaf)))
+                             (when (eq result *universal-type*)
+                               (return-from %two-arg-derive-type))
+                             (if result
+                                 (push result results)
+                                 (return-from %two-arg-derive-type))))))
+                   (let* ((first (first results))
+                          (length (length first)))
+                     (loop for r in (rest results)
+                           do (aver (= (length r) length)))
+                     (make-values-type
+                      (if (rest results)
+                          (loop for i below length
+                                collect
+                                (make-derived-union-type (loop for r in results
+                                                               collect (nth i r))))
+                          first))))
+                  (t
+                   (if same-leaf
+                       ;; Since the args are the same LVARs, just run down the
+                       ;; lists.
+                       (dolist (x a1)
+                         (let ((result (deriver x x same-leaf)))
+                           (if (listp result)
+                               (setf results (append results result))
+                               (push result results))))
+                       ;; Try all pairwise combinations.
+                     (dolist (x a1)
+                       (dolist (y a2)
+                         (let ((result (or (deriver x y same-leaf)
+                                           (numeric-contagion x y))))
+                           (if (listp result)
+                               (setf results (append results result))
+                               (push result results))))))
+                   (if (rest results)
+                       (make-derived-union-type results)
+                       (first results))))))))))
 
 (defun +-derive-type-aux (x y same-arg)
   (cond ((and (integer-type-p x)
@@ -1998,7 +2085,7 @@
               (ratio-type-p x))
          (specifier-type 'ratio))
         ((and same-arg
-              (ratio-type-p x))
+              (complex/rational-type-p x))
          (specifier-type '(integer 0 0)))
         ((and (numeric-type-real-p x)
               (numeric-type-real-p y))
@@ -2008,7 +2095,8 @@
                                 (numeric-type->interval y)))
                 (result
                   ;; (- X X) is always 0.
-                  (if same-arg
+                  (if (and same-arg
+                           (bounded-numeric-type-p x))
                       (make-interval :low 0 :high 0)
                       (interval-sub x-interval y-interval)))
                 (result-type (numeric-contagion x y)))
@@ -2041,12 +2129,31 @@
          (numeric-contagion x y))))
 
 (defoptimizer (- derive-type) ((x y))
-  (two-arg-derive-type x y #'--derive-type-aux))
+  (two-arg-derive-type x y #'--derive-type-aux t))
 
 (defun *-derive-type-aux (x y same-arg)
   (cond ((and same-arg
               (ratio-type-p x))
          (specifier-type '(and ratio (rational 0))))
+        ((or (and (complex/rational-type-p x)
+                  (eq y (specifier-type '(eql 0))))
+             (and (complex/rational-type-p y)
+                  (eq x (specifier-type '(eql 0)))))
+         (specifier-type '(eql 0)))
+        ((and (integer-type-p x)
+              (integer-type-p y)
+              (flet ((try-zero (x y)
+                       (when (and (csubtypep (specifier-type '(eql 0)) x)
+                                  (csubtypep y (specifier-type '(and integer (not (eql 0))))))
+                         (return-from *-derive-type-aux
+                           (let* ((x (type-intersection x (specifier-type '(and integer (not (eql 0))))))
+                                  (result (%two-arg-derive-type x y #'*-derive-type-aux)))
+                             (when result
+                               (type-union result (specifier-type '(eql 0)))))))))
+                ;; If one of the integer arguments is non zero seperate the zero
+                ;; result from the rest of the result range.
+                (try-zero x y)
+                (try-zero y x))))
         ((and (numeric-type-real-p x)
               (numeric-type-real-p y))
          (let* ((x-interval (numeric-type->interval x))
@@ -2098,32 +2205,15 @@
         (t
          (numeric-contagion x y))))
 
-(defoptimizer (* derive-type) ((x y))
-  (let ((x-type (lvar-type x))
-        (y-type (lvar-type y)))
-    (block nil
-      (flet ((try-zero (x y)
-               (when (and (csubtypep x (specifier-type 'integer))
-                          (csubtypep (specifier-type '(eql 0)) x)
-                          (csubtypep y (specifier-type '(and integer (not (eql 0))))))
-                 (return
-                   (let ((result (%two-arg-derive-type (type-intersection x (specifier-type '(and integer (not (eql 0)))))
-                                                       y
-                                                       #'*-derive-type-aux)))
-                     (when result
-                       (type-union result (specifier-type '(eql 0)))))))))
-        ;; If one of the integer arguments is non zero seperate the zero
-        ;; result from the rest of the result range.
-        (try-zero x-type y-type)
-        (try-zero y-type x-type)
-        (two-arg-derive-type x y #'*-derive-type-aux)))))
+(defoptimizer (* derive-type) ((x y) node)
+  (two-arg-derive-type x y #'*-derive-type-aux))
 
 (defoptimizer (%signed-multiply-high derive-type) ((x y))
   (two-arg-derive-type x y
                        (lambda (x y same-arg)
                          (let* ((type (*-derive-type-aux x y same-arg))
-                                (low (numeric-type-low type))
-                                (high (numeric-type-high type)))
+                                (low (numeric-union-type-low type))
+                                (high (numeric-union-type-high type)))
                            (when (and low high)
                              (make-numeric-type 'integer
                                                 (ash low (- sb-vm:n-word-bits))
@@ -2133,11 +2223,18 @@
   (%signed-multiply-high-derive-type-optimizer node))
 
 (defun /-derive-type-aux (x y same-arg)
-  (cond ((and (ratio-type-p x)
-              (cond (same-arg
-                     (specifier-type '(integer 1 1)))
-                    ((integer-type-p y)
-                     (specifier-type 'ratio)))))
+  (cond ((and same-arg
+              (complex/rational-type-p x))
+         (specifier-type '(integer 1 1)))
+        ((and (ratio-type-p x)
+              (integer-type-p y))
+         (specifier-type 'ratio))
+        ((and (eq x (specifier-type '(eql 0)))
+              (complex/rational-type-p y))
+         (specifier-type '(eql 0)))
+        ((and (eq y (specifier-type '(eql 0)))
+              (complex/rational-type-p x))
+         *empty-type*)
         ((and (numeric-type-real-p x)
               (numeric-type-real-p y))
          (let* ((x-interval (numeric-type->interval x))
@@ -2147,13 +2244,10 @@
                 (result-type (numeric-contagion x y))
                 (y-integerp (eq (numeric-type-class y) 'integer))
                 (result
-                  ;; (/ X X) is always 1, except if X can contain 0. In
-                  ;; that case, we shouldn't optimize the division away
-                  ;; because we want 0/0 to signal an error.
-                  (if (and same-arg
-                           (not (interval-contains-p
-                                 0 (interval-closure x-interval))))
-                      (make-interval :low 1 :high 1)
+                  (if same-arg
+                      (if (bounded-numeric-type-p x) ;; no nans
+                          (make-interval :low 1 :high 1)
+                          (make-interval))
                       (interval-div x-interval y-interval
                                     (and (memq (numeric-type-class x) '(integer rational))
                                          y-integerp)))))
@@ -2192,14 +2286,13 @@
          (numeric-contagion x y))))
 
 (defoptimizer (/ derive-type) ((x y) node)
-  (let ((type (two-arg-derive-type x y #'/-derive-type-aux)))
+  (let ((type (two-arg-derive-type x y #'/-derive-type-aux t)))
     (when (eq type *empty-type*)
-      (let ((*compiler-error-context* node))
-        (setf (combination-kind node) :error
-              (combination-info node) (list #'compiler-warn "division by zero"))))
+      (setf (combination-kind node) :error
+            (combination-info node) (list #'compiler-warn "division by zero")))
     type))
 
-(defconstant +left-shift-derive-type-cutoff+ 256)
+(defconstant +left-shift-derive-type-cutoff+ 4096)
 
 (defun ash-derive-type-aux (n-type shift same-arg)
   (declare (ignore same-arg))
@@ -2305,9 +2398,6 @@
 (defun abs-derive-type-aux (type)
   (cond ((ratio-type-p type)
          (specifier-type '(and ratio (rational 0))))
-        ((eq type (specifier-type 'number))
-         (specifier-type '(and (real 0)
-                           (not (member -0f0 -0d0)))))
         ((eq (numeric-type-complexp type) :complex)
          ;; The absolute value of a complex number is always a
          ;; non-negative float.
@@ -2348,9 +2438,9 @@
                (abs (*)
                 (when (or top-level ;; (abs (abs complex))
                           (csubtypep (lvar-type (first args)) (specifier-type 'real)))
-                 (erase-node-type combination *wild-type* nil outer-node)
-                 (transform-call combination `(lambda (x) x) 'remove-abs)
-                 t))
+                  (erase-node-type combination *wild-type* nil outer-node)
+                  (transform-call combination `(lambda (x) x) 'remove-abs)
+                  t))
                ((* / %unary-truncate truncate ftruncate round fround
                    cos sin tan) (* *)
                 (let (did-something)
@@ -2360,17 +2450,40 @@
                   did-something))
                (ash (* (type unsigned-byte))
                 (abs-lvar (first args) (specifier-type 'integer))))))
-    (abs-lvar x top-level)))
+    (abs-lvar x top-level (specifier-type 'number))))
 
 (defoptimizer (abs optimizer) ((x) node)
   (negate-lvar x node :test '%negate :minus-zero-ignored t
                :any-branch t)
   (remove-abs x node))
 
+(deftransform abs ((x) (:or ((word) *)
+                            ((signed-word) *)))
+  '(if (< x 0) (- x) x))
+
+(deftransform abs ((x) * * :node node)
+  (delay-ir1-transform node :ir1-phases)
+  (cmatch (node)
+    :dest
+    (((:or <= < = eql :name fun) (abs a) (:or (abs b) (:type (real 0) b)))
+     (unless (or (double-word-sized-lvar-p a)
+                 (double-word-sized-lvar-p b)
+                 (float-lvar-p a)
+                 (float-lvar-p b))
+       (ecase fun
+         (<
+          `(sb-kernel::abs< a b))
+         (<=
+          `(sb-kernel::abs<= a b))
+         (=
+          `(sb-kernel::abs= a b))
+         (eql
+          `(sb-kernel::abs-eql a b)))))))
+
 (defoptimizer (cos optimizer) ((x) node)
   (when (or ;; can't negate an integer 0 in a complex
-         (not (lvar-intersectp x (complex rational)))
-         (minus-zero-ignored-p node))
+            (not (lvar-intersectp x (complex rational)))
+            (minus-zero-ignored-p node))
     (negate-lvar x node :test '%negate :minus-zero-ignored t
                         :any-branch t))
   (remove-abs x node nil))
@@ -2411,10 +2524,51 @@
 
 (defvar *conservative-quotient-bound* t)
 
+(defun bounded-numeric-type-p (type)
+  (and (numeric-union-type-low type)
+       (numeric-union-type-high type)))
+
+(defun truncate-zero-quot-type (num div &optional float)
+  (when (csubtypep num (specifier-type '(real 0 0)))
+    (if float
+        (and ;; can't return nans
+             (or (and (rational-type-p num)
+                      (rational-type-p div))
+                 (and (bounded-numeric-type-p div)
+                      (not (types-equal-or-intersect div (specifier-type '(real 0 0))))))
+             (make-numeric-type float 0.0 0.0))
+        (specifier-type '(eql 0)))))
+
+(defun truncate-zero-rem-type (num div &optional float)
+  (cond ((not (csubtypep num (specifier-type '(real 0 0))))
+         nil)
+        (float
+         (cond ((and (rational-type-p num)
+                     (rational-type-p div))
+                (specifier-type '(eql 0)))
+               ((and (bounded-numeric-type-p div)
+                     (not (types-equal-or-intersect div (specifier-type '(real 0 0)))))
+                (type-intersection (numeric-contagion num div)
+                                   (specifier-type '(real 0 0))))))
+        ((types-equal-or-intersect num (specifier-type '(member -0f0 -0d0)))
+         (type-intersection
+          (numeric-contagion num div)
+          (specifier-type '(real 0 0))))
+        (t
+         (type-intersection
+          (numeric-contagion num div)
+          (specifier-type '(member 0 0f0 0d0))))))
+
 (defun truncate-derive-type-quot (number-type divisor-type &optional float)
   (let* ((number-interval (numeric-type->interval number-type))
          (divisor-interval (numeric-type->interval divisor-type)))
-    (cond ((and (not float)
+    (cond ((truncate-zero-quot-type number-type divisor-type float))
+          ((and (csubtypep divisor-type (specifier-type '(real 0 0)))
+                (or (not float)
+                    (and (rational-type-p number-type)
+                         (rational-type-p divisor-type))))
+           *empty-type*)
+          ((and (not float)
                 (rational-type-p number-type)
                 (integer-type-p divisor-type))
            (let ((div (interval-div number-interval divisor-interval t)))
@@ -2430,10 +2584,6 @@
                                   (make-quot (second div))))
                      (t
                       (make-quot div))))))
-          ((and float
-                (rational-type-p number-type)
-                (eq divisor-type (specifier-type '(eql 0))))
-           *empty-type*)
           (t
            (multiple-value-bind (quot conservative)
                (if (and (member (interval-high divisor-interval) '(1 1f0 1d0))
@@ -2451,11 +2601,11 @@
                                   (interval-high quot)
                                   nil)))))))
 
-(defun truncate-derive-type-rem (number-type divisor-type)
+(defun truncate-derive-type-rem (number-type divisor-type &optional quotient-type)
   (let* ((rem-type (rem-result-type number-type divisor-type))
          (number-interval (numeric-type->interval number-type))
          (divisor-interval (numeric-type->interval divisor-type))
-         (rem (truncate-rem-bound number-interval divisor-interval)))
+         (rem (truncate-rem-bound number-interval divisor-interval quotient-type)))
     (cond ((and (numberp (interval-low divisor-interval))
                 (numberp (interval-high divisor-interval))
                 (zerop (interval-low divisor-interval))
@@ -2482,37 +2632,46 @@
              (make-numeric-type rem-type low high nil))))))
 
 (defun truncate-derive-type-quot-aux (num div same-arg)
-  (declare (ignore same-arg))
-  (when (and (numeric-type-real-p num)
-             (numeric-type-real-p div))
-    (truncate-derive-type-quot num div)))
+  (cond (same-arg
+         (specifier-type '(eql 1)))
+        ((and (numeric-type-real-p num)
+              (numeric-type-real-p div))
+         (truncate-derive-type-quot num div))))
 
-(defun truncate-derive-type-rem-aux (num div same-arg)
-  (declare (ignore same-arg))
-  (cond ((not (and (numeric-type-real-p num)
+(defun truncate-derive-type-rem-aux (num div same-arg &optional float quotient-type)
+  (cond (same-arg
+         (type-intersection
+          (numeric-contagion num div)
+          (if (and float
+                   (not (or (bounded-numeric-type-p num)
+                            (rational-type-p num))))
+              (specifier-type '(or float (eql 0)))
+              (specifier-type '(member 0d0 0f0 0)))))
+        ((not (and (numeric-type-real-p num)
                    (numeric-type-real-p div)))
          nil)
+        ((truncate-zero-rem-type num div float))
         ;; Floats introduce rounding errors
         ((or (and (memq (numeric-type-class num) '(integer rational))
                   (memq (numeric-type-class div) '(integer rational)))
              (and (eq (numeric-type-class num) 'float)
                   (eq div (specifier-type '(eql 1)))))
-         (truncate-derive-type-rem num div))
+         (truncate-derive-type-rem num div quotient-type))
         (t
          (numeric-contagion num div))))
 
 (defoptimizer (truncate derive-type) ((number divisor) node)
-  (let ((quot (two-arg-derive-type number divisor
-                                   #'truncate-derive-type-quot-aux))
-        (rem (two-arg-derive-type number divisor
-                                  #'truncate-derive-type-rem-aux)))
-    (if (eq quot *empty-type*)
-        (let ((*compiler-error-context* node))
-          (setf (combination-kind node) :error
-                (combination-info node) (list #'compiler-warn "division by zero"))
-          quot)
-        (when (and quot rem)
-          (make-values-type (list quot rem))))))
+  (let ((type (two-arg-derive-type number divisor
+                                   (lambda (num div same)
+                                     (let* ((quot (truncate-derive-type-quot-aux num div same))
+                                            (rem (truncate-derive-type-rem-aux num div same nil quot)))
+                                       (when (and quot rem)
+                                         (list quot rem))))
+                                   nil t)))
+    (when (eq type *empty-type*)
+      (setf (combination-kind node) :error
+            (combination-info node) (list #'compiler-warn "division by zero")))
+    type))
 
 (defun %unary-truncate-derive-type-aux (number)
   (truncate-derive-type-quot number (specifier-type '(integer 1 1))))
@@ -2530,14 +2689,13 @@
                        #'%unary-truncate-derive-type-aux))
 
 (defoptimizer (unary-truncate derive-type) ((number))
-  (let* ((one (specifier-type '(integer 1 1)))
-         (quot (one-arg-derive-type number
-                                    (lambda (x)
-                                      (truncate-derive-type-quot-aux x one nil))))
-         (rem (one-arg-derive-type number
-                                   (lambda (x) (truncate-derive-type-rem-aux x one nil)))))
-    (when (and quot rem)
-      (make-values-type (list quot rem)))))
+  (%two-arg-derive-type (lvar-type number) (specifier-type '(integer 1 1))
+                        (lambda (num div same)
+                          (let* ((quot (truncate-derive-type-quot-aux num div same))
+                                 (rem (truncate-derive-type-rem-aux num div same nil quot)))
+                            (when (and quot rem)
+                              (list quot rem))))
+                        nil nil t))
 
 (deftransform unary-truncate ((number) (integer))
   '(values number 0))
@@ -2551,65 +2709,77 @@
                                 (numeric-contagion number-type divisor-type :float t)))))
 
 (defoptimizer (ftruncate derive-type) ((number &optional divisor) node)
-  (let* ((divisor (if divisor
+  (let* ((same
+           (and divisor
+                (same-leaf-ref-p number divisor)))
+         (divisor (if divisor
                       (lvar-type divisor)
                       (specifier-type '(eql 1))))
-         (number (lvar-type number))
-         (quot (%two-arg-derive-type number divisor #'ftruncate-derive-type-quot-aux))
-         (rem (%two-arg-derive-type number divisor #'truncate-derive-type-rem-aux)))
-    (if (eq quot *empty-type*)
-        (let ((*compiler-error-context* node))
-          (setf (combination-kind node) :error
-                (combination-info node) (list #'compiler-warn "division by zero"))
-          quot)
-        (when (and quot rem)
-          (make-values-type (list quot rem))))))
+         (type (%two-arg-derive-type (lvar-type number) divisor
+                                     (lambda (num div same)
+                                       (let* ((quot (ftruncate-derive-type-quot-aux num div same))
+                                              (rem (truncate-derive-type-rem-aux num div same t)))
+                                         (when (and quot rem)
+                                           (list quot rem))))
+                                     same nil t)))
+    (when (eq type *empty-type*)
+      (setf (combination-kind node) :error
+            (combination-info node) (list #'compiler-warn "division by zero")))
+    type))
 
-(defun fceiling-derive-type-quot-aux (number-type divisor-type same-arg)
-  (declare (ignore same-arg))
+(defun fceiling-derive-type-quot-aux (number-type divisor-type same)
   (when (and (numeric-type-real-p number-type)
              (numeric-type-real-p divisor-type))
     (ceiling-quotient-bound-aux number-type divisor-type
+                                same
                                 (numeric-type-format
                                  (numeric-contagion number-type divisor-type :float t)))))
 
 (defoptimizer (fceiling derive-type) ((number &optional divisor) node)
-  (let* ((divisor (if divisor
+  (let* ((same
+           (and divisor
+                (same-leaf-ref-p number divisor)))
+         (divisor (if divisor
                       (lvar-type divisor)
                       (specifier-type '(eql 1))))
-         (number (lvar-type number))
-         (quot (%two-arg-derive-type number divisor #'fceiling-derive-type-quot-aux))
-         (rem (%two-arg-derive-type number divisor #'ceiling-rem-bound-aux)))
-    (if (eq quot *empty-type*)
-        (let ((*compiler-error-context* node))
-          (setf (combination-kind node) :error
-                (combination-info node) (list #'compiler-warn "division by zero"))
-          quot)
-        (when (and quot rem)
-          (make-values-type (list quot rem))))))
+         (type (%two-arg-derive-type (lvar-type number) divisor
+                                     (lambda (num div same)
+                                       (let* ((quot (fceiling-derive-type-quot-aux num div same))
+                                              (rem (ceiling-rem-bound-aux num div same t)))
+                                         (when (and quot rem)
+                                           (list quot rem))))
+                                     same nil t)))
+    (when (eq type *empty-type*)
+      (setf (combination-kind node) :error
+            (combination-info node) (list #'compiler-warn "division by zero")))
+    type))
 
-(defun ffloor-derive-type-quot-aux (number-type divisor-type same-arg)
-  (declare (ignore same-arg))
+(defun ffloor-derive-type-quot-aux (number-type divisor-type same)
   (when (and (numeric-type-real-p number-type)
              (numeric-type-real-p divisor-type))
     (floor-quotient-bound-aux number-type divisor-type
+                              same
                               (numeric-type-format
                                (numeric-contagion number-type divisor-type :float t)))))
 
 (defoptimizer (ffloor derive-type) ((number &optional divisor) node)
-  (let* ((divisor (if divisor
+  (let* ((same
+           (and divisor
+                (same-leaf-ref-p number divisor)))
+         (divisor (if divisor
                       (lvar-type divisor)
                       (specifier-type '(eql 1))))
-         (number (lvar-type number))
-         (quot (%two-arg-derive-type number divisor #'ffloor-derive-type-quot-aux))
-         (rem (%two-arg-derive-type number divisor #'floor-rem-bound-aux)))
-    (if (eq quot *empty-type*)
-        (let ((*compiler-error-context* node))
-          (setf (combination-kind node) :error
-                (combination-info node) (list #'compiler-warn "division by zero"))
-          quot)
-        (when (and quot rem)
-          (make-values-type (list quot rem))))))
+         (type (%two-arg-derive-type (lvar-type number) divisor
+                                     (lambda (num div same)
+                                       (let* ((quot (ffloor-derive-type-quot-aux num div same))
+                                              (rem (floor-rem-bound-aux num div same t)))
+                                         (when (and quot rem)
+                                           (list quot rem))))
+                                     same nil t)))
+    (when (eq type *empty-type*)
+      (setf (combination-kind node) :error
+            (combination-info node) (list #'compiler-warn "division by zero")))
+    type))
 
 
 (macrolet ((derive (type)
@@ -2656,70 +2826,88 @@
        (let ((q-aux (symbolicate q-name "-AUX"))
              (r-aux (symbolicate r-name "-AUX")))
          `(progn
-           ;; Compute type of quotient (first) result.
-           (defun ,q-aux (number-type divisor-type &optional float)
-             (let* ((number-interval (numeric-type->interval number-type))
-                    (divisor-interval (numeric-type->interval divisor-type))
-                    (div (interval-div number-interval divisor-interval
-                                       (and (rational-type-p number-type)
-                                            (integer-type-p divisor-type)))))
-               (flet ((make-quot (div)
-                        (let ((quot (if float
-                                        (,(symbolicate "F" q-name) div number-interval divisor-interval)
-                                        (,q-name div))))
-                          (make-numeric-type (or float 'integer)
-                                             (interval-low quot)
-                                             (interval-high quot)
-                                             nil))))
-                 (cond ((null div)
-                        *empty-type*)
-                       ((listp div)
-                        (type-union (make-quot (first div))
-                                    (make-quot (second div))))
-                       (t
-                        (make-quot div))))))
-           ;; Compute type of remainder.
-           (defun ,r-aux (number-type divisor-type &optional same)
-             (declare (ignore same))
-             ;; Floats introduce rounding errors
-             (if (or (and (memq (numeric-type-class number-type) '(integer rational))
-                          (memq (numeric-type-class divisor-type) '(integer rational)))
-                     (and (eq (numeric-type-class number-type) 'float)
-                          (eq divisor-type (specifier-type '(eql 1)))))
-                 (let* ((divisor-interval
-                          (numeric-type->interval divisor-type))
-                        (number-interval
-                          (numeric-type->interval number-type))
-                        (rem (,r-name number-interval divisor-interval))
-                        (result-type (rem-result-type number-type divisor-type)))
-                   (when (member result-type '(float single-float double-float
-                                               #+long-float long-float))
-                     ;; Make sure that the limits on the interval have
-                     ;; the right type.
-                     (setf rem (interval-func (lambda (x)
-                                                (coerce-for-bound x result-type))
-                                              rem)))
-                   (make-numeric-type result-type
-                                      (interval-low rem) (interval-high rem)))
-                 (numeric-contagion number-type divisor-type)))
-           ;; the optimizer itself
-           (defoptimizer (,name derive-type) ((number divisor))
-             (flet ((derive-q (n d same-arg)
-                      (declare (ignore same-arg))
-                      (when (and (numeric-type-real-p n)
-                                 (numeric-type-real-p d))
-                        (,q-aux n d)))
-                    (derive-r (num div same-arg)
-                      (declare (ignore same-arg))
-                      (when (and (numeric-type-real-p num)
-                                 (numeric-type-real-p div))
-                        (,r-aux num div))))
-               (let ((quot (two-arg-derive-type
-                            number divisor #'derive-q))
-                     (rem (two-arg-derive-type
-                           number divisor #'derive-r)))
-                 (when (and quot rem)
-                   (make-values-type (list quot rem))))))))))
+            ;; Compute type of quotient (first) result.
+            (defun ,q-aux (number-type divisor-type &optional same float)
+              (cond ((and same
+                          (if float
+                              (and (or (rational-type-p number-type)
+                                       (bounded-numeric-type-p number-type))
+                                   (make-numeric-type float 1 1))
+                              (specifier-type '(eql 1)))))
+                    ((truncate-zero-quot-type number-type divisor-type float))
+                    ((and (csubtypep divisor-type (specifier-type '(real 0 0)))
+                          (or (not float)
+                              (and (rational-type-p number-type)
+                                   (rational-type-p divisor-type))))
+                     *empty-type*)
+                    (t
+                     (let* ((number-interval (numeric-type->interval number-type))
+                            (divisor-interval (numeric-type->interval divisor-type))
+                            (div (interval-div number-interval divisor-interval
+                                               (and (rational-type-p number-type)
+                                                    (integer-type-p divisor-type)))))
+                       (flet ((make-quot (div)
+                                (let ((quot (if float
+                                                (,(symbolicate "F" q-name) div number-interval divisor-interval)
+                                                (,q-name div))))
+                                  (make-numeric-type (or float 'integer)
+                                                     (interval-low quot)
+                                                     (interval-high quot)
+                                                     nil))))
+                         (cond ((null div)
+                                *empty-type*)
+                               ((listp div)
+                                (type-union (make-quot (first div))
+                                            (make-quot (second div))))
+                               (t
+                                (make-quot div))))))))
+            ;; Compute type of remainder.
+            (defun ,r-aux (number-type divisor-type &optional same float quotient-type)
+              (cond ((and same
+                          (or (not float)
+                              (rational-type-p number-type)
+                              (bounded-numeric-type-p number-type))
+                          (type-intersection
+                           (numeric-contagion number-type divisor-type)
+                           (specifier-type '(member 0d0 0f0 0)))))
+                    ((truncate-zero-rem-type number-type divisor-type float))
+                    ;; Floats introduce rounding errors
+                    ((or (and (memq (numeric-type-class number-type) '(integer rational))
+                              (memq (numeric-type-class divisor-type) '(integer rational)))
+                         (and (eq (numeric-type-class number-type) 'float)
+                              (eq divisor-type (specifier-type '(eql 1)))))
+                     (let* ((divisor-interval
+                              (numeric-type->interval divisor-type))
+                            (number-interval
+                              (numeric-type->interval number-type))
+                            (rem (,r-name number-interval divisor-interval quotient-type))
+                            (result-type (rem-result-type number-type divisor-type)))
+                       (when (member result-type '(float single-float double-float
+                                                   #+long-float long-float))
+                         ;; Make sure that the limits on the interval have
+                         ;; the right type.
+                         (setf rem (interval-func (lambda (x)
+                                                    (coerce-for-bound x result-type))
+                                                  rem)))
+                       (make-numeric-type result-type
+                                          (interval-low rem) (interval-high rem))))
+                    (t
+                     (numeric-contagion number-type divisor-type))))
+            ;; the optimizer itself
+            (defoptimizer (,name derive-type) ((number divisor) node)
+              (let ((type (two-arg-derive-type number divisor
+                                               (lambda (num div same)
+                                                 (when (and (numeric-type-real-p num)
+                                                            (numeric-type-real-p div))
+                                                  (let* ((quot (,q-aux num div same))
+                                                         (rem (,r-aux num div same nil quot)))
+                                                    (when (and quot rem)
+                                                      (list quot rem)))))
+                                               nil t)))
+                (when (eq type *empty-type*)
+                  (setf (combination-kind node) :error
+                        (combination-info node) (list #'compiler-warn "division by zero")))
+                type))))))
 
   (def floor floor-quotient-bound floor-rem-bound)
   (def ceiling ceiling-quotient-bound ceiling-rem-bound))
@@ -2812,7 +3000,7 @@
       (make-interval :low (coerce-for-bound new-lo 'float)
                      :high (coerce-for-bound new-hi 'float)))))
 
-(defun floor-rem-bound (num div)
+(defun floor-rem-bound2 (num div)
   (case (interval-range-info div)
     (+
      ;; The divisor is always positive.
@@ -2853,6 +3041,20 @@
                                (list (- limit))
                                limit)
                       :high (list limit))))))
+
+(defun floor-rem-bound (num div &optional quotient-type)
+  (setf (values num div) (interval-contagion num div))
+  (let ((bound (floor-rem-bound2 num div)))
+    (if (and quotient-type
+             (type-singleton-p quotient-type))
+        ;; If the quotient is constant then the remainder won't have the whole range
+        (let ((quotient (numeric-type->interval quotient-type)))
+          (or (interval-intersection
+               bound
+               (interval-sub num (interval-mul quotient div)))
+              bound))
+        bound)))
+
 #| Test cases
 (floor-quotient-bound (make-interval :low 0.3 :high 10.3))
 => #S(INTERVAL :LOW 0 :HIGH 10)
@@ -2961,7 +3163,7 @@
       (make-interval :low (coerce-for-bound new-lo 'float)
                      :high (coerce-for-bound new-hi 'float)))))
 
-(defun ceiling-rem-bound (num div)
+(defun ceiling-rem-bound2 (num div)
   (case (interval-range-info div)
     (+
      ;; Divisor is always positive. The remainder is negative.
@@ -3003,6 +3205,19 @@
                                (list (- limit))
                                limit)
                       :high (list limit))))))
+
+(defun ceiling-rem-bound (num div &optional quotient-type)
+  (setf (values num div) (interval-contagion num div))
+  (let ((bound (ceiling-rem-bound2 num div)))
+    (if (and quotient-type
+             (type-singleton-p quotient-type))
+        ;; If the quotient is constant then the remainder won't have the whole range
+        (let ((quotient (numeric-type->interval quotient-type)))
+          (or (interval-intersection
+               bound
+               (interval-sub num (interval-mul quotient div)))
+              bound))
+        bound)))
 
 #| Test cases
 (ceiling-quotient-bound (make-interval :low 0.3 :high 10.3))
@@ -3074,13 +3289,12 @@
        (interval-merge-pair (fceiling-quotient-bound neg number divisor)
                             (ffloor-quotient-bound pos number divisor))))))
 
-(defun truncate-rem-bound (num div)
+(defun truncate-rem-bound2 (num div)
   ;; This is significantly more complicated than FLOOR or CEILING. We
   ;; need both the number and the divisor to determine the range. The
   ;; basic idea is to split the ranges of NUM and DEN into positive
   ;; and negative pieces and deal with each of the four possibilities
   ;; in turn.
-  (setf (values num div) (interval-contagion num div))
   (let ((zero (intervals-zero num div)))
    (case (interval-range-info num zero)
      (+
@@ -3107,6 +3321,19 @@
       (multiple-value-bind (neg pos) (interval-split zero num t t)
         (interval-merge-pair (truncate-rem-bound neg div)
                              (truncate-rem-bound pos div)))))))
+
+(defun truncate-rem-bound (num div &optional quotient-type)
+  (setf (values num div) (interval-contagion num div))
+  (let ((bound (truncate-rem-bound2 num div)))
+    (if (and quotient-type
+             (type-singleton-p quotient-type))
+        ;; If the quotient is constant then the remainder won't have the whole range
+        (let ((quotient (numeric-type->interval quotient-type)))
+          (or (interval-intersection
+               bound
+               (interval-sub num (interval-mul quotient div)))
+              bound))
+        bound)))
 
 (defun random-derive-type-aux (type)
   (let ((class (numeric-type-class type))
@@ -3159,20 +3386,68 @@
 (when-vop-existsp (:translate count-trailing-zeros)
   (deftransform integer-length ((x) (word) * :important nil :node node)
     (delay-ir1-transform node :ir1-phases)
-    (or
-     (combination-match x
-         (sb-vm::lognot-mod64 (:or
-                               (logior n (:or (sb-vm::%negate-mod64 n)
-                                              (logand (sb-vm::%negate-modfx n) #.most-positive-word)))
-                               (logior (logand n #.most-positive-word)
-                                       (:or (sb-vm::%negate-mod64 (logand n #.most-positive-word))
-                                            (logand (sb-vm::%negate-modfx n) #.most-positive-word)))
-                               (logior (logand (mask-signed-field 63 n) #.most-positive-word)
-                                       (logand (sb-vm::%negate-modfx (mask-signed-field 63 n)) #.most-positive-word))))
+    (cmatch (node)
+      ((integer-length
+        (sb-vm::lognot-mod64 (:or
+                              (logior n (:or (sb-vm::%negate-mod64 n)
+                                             (logand (sb-vm::%negate-modfx n) #.most-positive-word)))
+                              (logior (logand n #.most-positive-word)
+                                      (:or (sb-vm::%negate-mod64 (logand n #.most-positive-word))
+                                           (logand (sb-vm::%negate-modfx n) #.most-positive-word)))
+                              (logior (logand (mask-signed-field 63 n) #.most-positive-word)
+                                      (logand (sb-vm::%negate-modfx (mask-signed-field 63 n)) #.most-positive-word)))))
        (when (word-sized-lvar-p n)
-         (extract-lvar n node)
-         `(count-trailing-zeros x)))
-     (give-up-ir1-transform))))
+         `(count-trailing-zeros n))))))
+
+(deftransform integer-length ((x) (integer) * :node node :important nil)
+  (cmatch (node)
+    ((integer-length (lognot x))
+     `(integer-length x))
+    :dest
+    ((< (integer-length x) (:constant c (integer 0 4096)))
+     (cond ((zerop c)
+            :nil)
+           ((lvar-subtypep x word)
+            `(< x ,(ash 1 (1- c))))
+           (t
+            `(typep x '(signed-byte ,c)))))
+    ((> (integer-length x) (:constant c (integer 0 4096)))
+     (cond ((lvar-subtypep x word)
+            `(not (< x ,(ash 1 c))))
+           ((zerop c)
+            (cond ((word-sized-lvar-p x)
+                   `(>= (logand most-positive-word (+ x 1)) 2))
+                  (t
+                   '(not (or (eq x 0) (eq x -1))))))
+           (t
+            `(not (typep x '(signed-byte ,(1+ c)))))))
+    ((eq (integer-length x) (:constant c (integer 0 4096)))
+     (cond
+       ((zerop c)
+        (cond ((lvar-subtypep x unsigned-byte)
+               `(= x 0))
+              ((word-sized-lvar-p x)
+               `(< (logand most-positive-word (+ x 1)) 2))
+              (t
+               (delay-ir1-transform node :ir1-phases)
+               '(or (eq x 0) (eq x -1)))))
+       ((lvar-subtypep x word)
+        (cond ((= c sb-vm:n-word-bits)
+               `(not (typep x '(unsigned-byte ,(1- sb-vm:n-word-bits)))))
+              ((= c 1)
+               `(= x 1))
+              ((<= c sb-vm:n-word-bits)
+               `(= (ash x ,(- 1 c)) 1))
+              (t
+               :nil)))
+       ((lvar-subtypep x signed-word)
+        (cond ((= c (1- sb-vm:n-word-bits))
+               `(not (typep x '(signed-byte ,(1- sb-vm:n-word-bits)))))
+              ((< c sb-vm:n-word-bits)
+               `(let ((x (logxor x (ash x ,(- 1 sb-vm:n-word-bits)))))
+                  (= (ash x ,(- 1 c)) 1)))
+              (t
+               :nil)))))))
 
 (defoptimizer (%bignum-length derive-type) ((x))
   (one-arg-derive-type
@@ -3240,6 +3515,99 @@
               (when (< hi -1)
                 (specifier-type '(integer 1)))))))))
 
+(deftransform logcount ((x) (integer) * :node node :important nil)
+  (cmatch (node)
+    ((logcount (lognot x))
+     `(logcount x))
+    ((logcount (ash (:type unsigned-byte x) (:type unsigned-byte *)))
+     `(logcount x))
+    ((logcount (* (:type unsigned-byte x) (:constant c unsigned-byte)))
+     (when (= (logcount c) 1)
+       `(logcount x)))
+    ((logcount (* (:type (integer * 0) x) (:constant c (integer * -1))))
+     (when (= (logcount (abs c)) 1)
+       `(logcount (%negate x))))
+
+    :dest
+    ((< (logcount x) (integer-length x))
+     `(not (eq (logcount x) (integer-length x))))
+    ((> (logcount x) (integer-length x))
+     :nil)
+    ((eq (logcount x) 0)
+     (unless (word-sized-lvar-p x)
+       (delay-ir1-transform node :ir1-phases)
+       '(or (eq x 0) (eq x -1))))))
+
+(deftransform logcount ((x) (unsigned-byte) * :node node :important nil)
+  (cmatch (node)
+    :dest
+    ((eq (logcount x) 0)
+     '(eq x 0))))
+
+(sb-xc:deftype double-word ()
+  #-(or x86-64 arm64) 'word
+  #+(or x86-64 arm64) '(unsigned-byte 127))
+
+(sb-xc:deftype signed-double-word ()
+  #-(or x86-64 arm64) 'signed-word
+  #+(or x86-64 arm64) '(signed-byte 128))
+
+(deftransform logcount ((x) (signed-double-word) * :node node :important nil)
+  (delay-ir1-transform node :ir1-phases) ;; unsigned transforms are better
+  (let* ((word-p (word-sized-lvar-p x))
+         (shift (if word-p
+                    (- 1 sb-vm:n-word-bits)
+                    -127)))
+    (cmatch (node)
+      :dest
+      ((eq (logcount x) (integer-length x))
+       (if word-p
+           `(let ((x (logxor x (ash x ,shift))))
+              (not (logtest x (+ x 1))))
+           `(let ((x (logxor x (ash x ,shift))))
+              (not (logtest (lognot x) (ash x -1))))))
+      ((eq (logcount x) 0)
+       (if word-p
+           `(< (logand most-positive-word (+ x 1)) 2)
+           `(= x (ash x -1))))
+      ((eq (logcount x) 1)
+       (if (lvar-intersectp x (integer -1 0))
+           `(let* ((x (logxor x (ash x ,shift)))
+                   (1-x (- x 1)))
+              (> (logxor x 1-x) 1-x))
+           `(let ((x (logxor x (ash x ,shift))))
+              (not (logtest x (- x 1))))))
+      ((< (logcount x) 2)
+       `(let ((x (logxor x (ash x ,shift))))
+          (not (logtest x (- x 1)))))
+      ((> (logcount x) 1)
+       `(let ((x (logxor x (ash x ,shift))))
+          (logtest x (- x 1)))))))
+
+(deftransform logcount ((x) (double-word) * :node node :important nil)
+  (delay-ir1-transform node :constraint)
+  (let ((word-p (word-sized-lvar-p x)))
+    (cmatch (node)
+      :dest
+      (((:or eq eql =) (logcount x) (integer-length x))
+       (if word-p
+           `(not (logtest x (+ x 1)))
+           `(not (logtest (lognot x) (ash x -1)))))
+      ((eq (logcount x) 0)
+       `(eq x 0))
+      ((eq (logcount x) 1)
+       (if (lvar-intersectp x (eql 0))
+           (if word-p
+               `(let ((1-x (logand most-positive-word (- x 1))))
+                  (> (logxor x 1-x) 1-x))
+               `(let ((1-x (- x 1)))
+                  (> (logxor x 1-x) 1-x)))
+           `(not (logtest x (- x 1)))))
+      ((< (logcount x) 2)
+       `(not (logtest x (- x 1))))
+      ((> (logcount x) 1)
+       `(logtest x (- x 1))))))
+
 (defoptimizer (isqrt derive-type) ((x))
   (one-arg-derive-type
    x
@@ -3254,25 +3622,12 @@
        (make-numeric-type 'integer lo-res hi-res)))))
 
 (defoptimizer (char-code derive-type) ((char))
-  (let ((type (type-intersection (lvar-type char) (specifier-type 'character))))
-    (cond ((member-type-p type)
-           (specifier-type
-            `(member
-              ,@(loop for member in (member-type-members type)
-                      when (characterp member)
-                      collect (char-code member)))))
-          ((sb-kernel::character-set-type-p type)
-           (specifier-type
-            `(or
-              ,@(loop for (low . high)
-                      in (character-set-type-pairs type)
-                      collect `(integer ,low ,high)))))
-          ((csubtypep type (specifier-type 'base-char))
-           (specifier-type
-            (make-numeric-type 'mod base-char-code-limit)))
-          (t
-           (specifier-type
-            (make-numeric-type 'mod char-code-limit))))))
+  (let ((type (lvar-type char)))
+    (when (sb-kernel::character-set-type-p type)
+      (specifier-type
+       `(or
+         ,@(loop for (low . high) in (character-set-type-pairs type)
+                 collect `(integer ,low ,high)))))))
 
 (defoptimizer (code-char derive-type) ((code))
   (one-arg-derive-type code
@@ -3322,6 +3677,144 @@
 
 (defoptimizer (values derive-type) ((&rest values))
   (make-values-type (mapcar #'lvar-type values)))
+
+;;; If we see:
+;;;    (values-list (list x y z))
+;;;
+;;; Convert to:
+;;;    (values x y z)
+;;;
+;;; In implementation, this is somewhat similar to
+;;; CONVERT-MV-BIND-TO-LET. We grab the args of LIST and make them
+;;; args of the VALUES-LIST call, flushing the old argument lvar
+;;; (allowing the LIST to be flushed.)
+(defoptimizer (values-list optimizer) ((list) node)
+  (let ((use (lvar-uses list)))
+    (cond ((combination-p use)
+           (let ((name (lvar-fun-name (combination-fun use)))
+                 (args (combination-args use)))
+             ;; Recognizing LIST* seems completely ad-hoc, however, once upon a time
+             ;; (LIST x) was translated to (CONS x NIL), so in order for this optimizer to
+             ;; pick off (VALUES-LIST (LIST x)), it had to instead look for (CONS x NIL).
+             ;; Realistically nobody should hand-write (VALUES-LIST ({CONS | LIST*} x NIL))
+             ;; so it seems very questionable in utility to preserve both spellings.
+             (when (or (eq name 'list)
+                       (and (eq name 'list*)
+                            (let ((cdr (car (last args))))
+                              (and (lvar-value-is cdr nil)
+                                   (progn
+                                     (flush-dest cdr)
+                                     (setf args (butlast args))
+                                     t)))))
+
+               ;; FIXME: VALUES might not satisfy an assertion on NODE-LVAR.
+               (change-ref-leaf (lvar-uses (combination-fun node))
+                                (find-free-fun 'values "VALUES-LIST"))
+               (setf (combination-kind node) :full)
+               (dolist (arg args)
+                 (setf (lvar-dest arg) node))
+               (setf (combination-args use) nil)
+               (flush-dest list)
+               (flush-combination use)
+               (setf (combination-args node) args)
+               t)))
+          ;; Transform (values-list (if x (list 1 2 3)))
+          ;; to
+          ;; (if x (values 1 2 3) (values))
+          ((flet ((use-good-p (use)
+                    (and
+                     (typecase use
+                       (combination
+                        (lvar-fun-is (combination-fun use) '(list)))
+                       (ref
+                        (and (ref-leaf use)
+                             (constant-p (ref-leaf use))
+                             (proper-list-p (constant-value (ref-leaf use))))))
+                     (almost-immediately-used-p list use
+                                                ;; Nothing should be pushed onto the stack in between
+                                                :no-multiple-value-lvars t))))
+             (and (listp use)
+                  (every #'use-good-p use)))
+           (flet ((transform (use)
+                    (cond ((ref-p use)
+                           (delete-ref use)
+                           (replace-node use `(values ,@(loop for v in (constant-value (ref-leaf use))
+                                                              collect (list 'quote v)))))
+                          (t
+                           (change-ref-leaf (lvar-uses (combination-fun use))
+                                            (find-free-fun 'values "VALUES-LIST"))
+                           (setf (combination-kind use) :full)
+                           (setf (node-derived-type use) *wild-type*)))))
+             (mapc #'transform use)
+             (substitute-lvar-uses (node-lvar node) list nil)
+             (unlink-node node)
+             t)))))
+
+(deftransform values-list ((list) * * :node node)
+  (cond ((and (policy node (< safety 3))
+              (lvar-single-value-p (node-lvar node)))
+         `(car list))
+        (t
+         (if-vop-existsp (:named reverse-values-list)
+           (cmatch (node)
+             ((values-list ((:or reverse sb-impl::list-reverse) reverse-list))
+              (when (and (lvar-almost-immediately-used-p list)
+                         ;; Prefer the MV-CALL list transform (e.g., (apply #'append ...))
+                         ;; over REVERSE-VALUES-LIST so we avoid pushing every element onto
+                         ;; the control stack.  Without this guard, IR1 optimization visits
+                         ;; VALUES-LIST before the enclosing MV-COMBINATION and rewrites it
+                         ;; to REVERSE-VALUES-LIST, preventing IR1-OPTIMIZE-MV-CALL-KNOWN-FUN
+                         ;; from matching.
+                         (let ((dest (node-dest node)))
+                           (not (and (mv-combination-p dest)
+                                     (mv-call-list-transform-p dest)))))
+                `(reverse-values-list reverse-list (length (the list reverse-list))))))
+           (give-up-ir1-transform)))))
+
+;;; Fold cases like (let ((xs (list a b))) (apply #'append xs)) back into (append a b).
+(make-defs ((($list-fun $orig)
+             (sb-impl::append-lists append)
+             (sb-impl::nconc-lists nconc)
+             (sb-impl::nconc-lists/unsafe nconc)
+             (sb-vm::apply-vector vector)
+             (sb-kernel::max-list max)
+             (sb-kernel::min-list min)
+             (sb-kernel::+-list +)
+             (sb-kernel::*-list *)
+             (sb-kernel::=-list =)
+             (sb-kernel::<-list <)
+             (sb-kernel::>-list >)
+             (sb-kernel::<=-list <=)
+             (sb-kernel::>=-list >=)))
+  (deftransform $list-fun ((lists) (t) * :important nil)
+    (let* ((args (splice-fun-args lists 'list nil))
+           (vars (make-gensym-list (length args))))
+      `(lambda ,vars ($orig ,@vars)))))
+
+;;; PCL uses apply %listify-rest-args, probably could be changed to
+;;; use m-v-call directly, but figuring the PCL indirections is harder
+;;; than adding this transform.
+(deftransform values-list ((list) (list))
+  (splice-fun-args list '%listify-rest-args 2)
+  `(lambda (more count)
+     (%more-arg-values more 0 count)))
+
+;;; If VALUES appears in a non-MV context, then effectively convert it
+;;; to a PROG1. This allows the computation of the additional values
+;;; to become dead code.
+(deftransform values ((&rest vals) * * :node node)
+  (unless (lvar-single-value-p (node-lvar node))
+    (give-up-ir1-transform))
+  (setf (node-derived-type node)
+        (make-short-values-type (list (single-value-type
+                                       (node-derived-type node)))))
+  (principal-lvar-single-valuify (node-lvar node))
+  (if vals
+      (let ((dummies (make-gensym-list (length (cdr vals)))))
+        `(lambda (val ,@dummies)
+           (declare (ignore ,@dummies))
+           val))
+      nil))
 
 (deftransform digit-char-p ((char &optional (radix 10))
                             ((or base-char
@@ -3455,12 +3948,28 @@
         computed)))
 
 (defoptimizer (%mask-field derive-type) ((size posn num))
-  (let ((size-high (nth-value 1 (integer-type-numeric-bounds (lvar-type size))))
-        (posn-high (nth-value 1 (integer-type-numeric-bounds (lvar-type posn)))))
-    (if (and size-high posn-high
-             (<= (+ size-high posn-high) sb-vm:n-word-bits))
-        (make-numeric-type 'unsigned-byte (+ size-high posn-high))
-        (specifier-type 'unsigned-byte))))
+  ;; (logand num (ash (lognot (ash -1 size)) posn))
+  (let ((computed
+          (let* ((minus-one (specifier-type '(eql -1)))
+                 (mask (two-arg-derive-type size posn
+                                            (lambda (size posn same)
+                                              (declare (ignore same))
+                                              (ash-derive-type-aux
+                                               (lognot-derive-type-aux
+                                                (ash-derive-type-aux minus-one size nil))
+                                               posn nil)))))
+            (when mask
+              (one-arg-derive-type num
+                                   (lambda (num)
+                                     (%two-arg-derive-type num mask #'logand-derive-type-aux))))))
+        ;; Handle (mask-field (byte y (- 64 y)) x)
+        (minuend (related-byte-spec size posn)))
+    (if (and minuend
+             (<= (interval-high minuend)
+                 +left-shift-derive-type-cutoff+))
+        (type-intersection (make-numeric-type 'unsigned-byte (interval-high minuend))
+                           (or computed *universal-type*))
+        computed)))
 
 (defun related-byte-spec (size posn)
   (let ((size-use (principal-lvar-use size))
@@ -3524,8 +4033,10 @@
                     size-interval)
            (type-intersection (make-numeric-type 'integer
                                                  0
-                                                 (max (interval-high int-interval)
-                                                      (1- (ash 1 (interval-high posn-minuend-interval)))))
+                                                 (let ((min-high (interval-high posn-minuend-interval)))
+                                                   (when (<= min-high +left-shift-derive-type-cutoff+)
+                                                     (max (interval-high int-interval)
+                                                          (1- (ash 1 min-high))))))
                               (or computed *universal-type*)))))
      computed)))
 
@@ -3582,8 +4093,7 @@
                    (when minuend
                      (interval-high minuend))))))
     (cond
-      ((or (csubtypep (lvar-type int) (specifier-type 'sb-vm:signed-word))
-           (csubtypep (lvar-type int) (specifier-type 'word)))
+      ((word-sized-lvar-p int)
        `(logandc2 (ash int (- posn))
                   (ash -1 size)))
       ((cond ((not width) nil)
@@ -3600,6 +4110,28 @@
          (progn
            (delay-ir1-transform node :ir1-phases)
            (give-up-ir1-transform "not a word-sized integer")))))))
+
+;;; Avoid shifting the integer right if the destination is ZEROP
+(deftransform %ldb ((size posn integer)
+                    ((constant-arg bit-index) (constant-arg bit-index) integer)
+                    * :before-vop t :node node)
+  (let* ((size (lvar-value size))
+         (posn (lvar-value posn))
+         (mask (mask-field (byte size posn) -1)))
+    (cond ((<= mask most-positive-word)
+           (cmatch (node)
+             :dest
+             (((:or eq > :name name) (%ldb size posn integer) 0)
+              `(,name (logand integer ,mask) 0))))
+          (t
+           (give-up-ir1-transform)))))
+
+;;; Avoid creating bignums
+(deftransform %mask-field ((size posn int) * * :node node)
+  (cmatch (node)
+    :dest
+    (((:or eq = > :name name) (%mask-field size posn int) 0)
+     `(,name (%ldb size posn int) 0))))
 
 (deftransform %mask-field ((size posn int) ((integer 0 #.sb-vm:n-word-bits) fixnum integer) word)
   "convert to inline logical operations"
@@ -3637,15 +4169,25 @@
                                              (* sb-vm:signed-word)) * :node node)
   "convert to inline logical operations"
   (delay-ir1-transform node :ir1-phases)
-  (or (and (constant-lvar-p size)
-           (constant-lvar-p new)
-           (let* ((size (lvar-value size))
-                  (new (ldb (byte size 0) (lvar-value new))))
-             (cond ((zerop new)
-                    `(logandc2 int
-                               (ash (ldb (byte size 0) -1) posn)))
-                   ((= (logcount new) size)
-                    `(logior int (ash ,new posn))))))
+  (or (when (constant-lvar-p new)
+        (let ((new (lvar-value new)))
+          (or
+           (and (constant-lvar-p size)
+                (let* ((size (lvar-value size))
+                       (new (ldb (byte size 0) new)))
+                  (cond ((zerop new)
+                         `(logandc2 int
+                                    (ash (ldb (byte size 0) -1) posn)))
+                        ((= (logcount new) size)
+                         `(logior int (ash ,new posn))))))
+           (and (constant-lvar-p posn)
+                (zerop (lvar-value posn))
+                (zerop new)
+                `(logand (ash -1 size) int))
+           (and (= new -1)
+                `(let ((mask (ldb (byte size 0) -1)))
+                   (logior (ash mask posn)
+                           int))))))
       `(let ((mask (ldb (byte size 0) -1)))
          (logior (ash (logand new mask) posn)
                  (logandc2 int (ash mask posn))))))
@@ -3670,8 +4212,7 @@
 
 (deftransform ash ((integer amount) (integer (constant-arg (integer (#.(- sb-vm:n-word-bits)) -1))) *
                    :node node :important nil)
-  (when (or (csubtypep (lvar-type integer) (specifier-type 'word))
-            (csubtypep (lvar-type integer) (specifier-type 'sb-vm:signed-word)))
+  (when (double-word-sized-lvar-p integer)
     (give-up-ir1-transform))
   (delay-ir1-transform node :ir1-phases)
   `(ash-right integer ,(- (lvar-value amount))))
@@ -3769,7 +4310,8 @@
                               collect
                               (gen type))))
                ((cons (eql :not))
-                `(not ,(gen (cadr type))))
+                `(not (types-equal-or-intersect (lvar-type arg)
+                                                (specifier-type ',(cadr type)))))
                (t
                 `(csubtypep (lvar-type arg) (specifier-type ',type))))))
     `(and (combination-p ,node)
@@ -3799,7 +4341,7 @@
   (deftransform ash ((integer amount) (sb-vm:signed-word (integer * 0)) *
                      :node node
                      :important nil)
-    (when (csubtypep (lvar-type amount) (specifier-type 'sb-vm:signed-word))
+    (when (word-sized-lvar-p amount)
       (give-up-ir1-transform))
     (delay-ir1-transform node :ir1-phases)
     `(ash integer (if (<= amount ,(- sb-vm:n-word-bits))
@@ -3821,14 +4363,13 @@
                (setf truly-type t))
               (t
                (give-up-ir1-transform))))
-      (cond ((combination-typed-p use %negate (:and (:not (integer * 0))
-                                                    (:or word
-                                                         sb-vm:signed-word)))
+      (cond ((combination-typed-p use %negate (:or word
+                                                   sb-vm:signed-word))
              (splice-fun-args amount '%negate 1)
              (wrap-if truly-type
                       `(truly-the word)
                       `(ash-inverted integer amount)))
-            ((combination-typed-p use %negate (:not (integer * 0)))
+            ((combination-typed-p use %negate (:not (integer * -1)))
              (splice-fun-args amount '%negate 1)
              (wrap-if truly-type
                       `(truly-the word)
@@ -3840,7 +4381,8 @@
 
   (deftransform ash ((integer amount) (sb-vm:signed-word t) *
                      :important nil :node node)
-    (when (constant-lvar-p amount)
+    (when (or (constant-lvar-p amount)
+              (lvar-subtypep integer unsigned-byte)) ;; go to the word transform above
       (give-up-ir1-transform))
     (delay-ir1-transform node :ir1-phases)
     (let ((use (lvar-uses amount))
@@ -3848,19 +4390,19 @@
           (dest (node-dest node))
           truly-type)
       (unless (csubtypep result-type (specifier-type 'sb-vm:signed-word))
-        (cond ((or (combination-typed-p dest mask-signed-field (eql #.(1- sb-vm:n-word-bits)))
-                   (combination-typed-p dest logand t word))
-               (setf truly-type t))
+        (cond ((combination-typed-p dest mask-signed-field (eql #.(1- sb-vm:n-word-bits)))
+               (setf truly-type `(truly-the sb-vm:signed-word)))
+              ((combination-typed-p dest logand t word)
+               (setf truly-type `(truly-the sb-vm:signed-word)))
               (t
                (give-up-ir1-transform))))
-      (cond ((combination-typed-p use %negate (:and (:not (integer * 0))
-                                                    (:or word
-                                                         sb-vm:signed-word)))
+      (cond ((combination-typed-p use %negate (:or word
+                                                   sb-vm:signed-word))
              (splice-fun-args amount '%negate 1)
              (wrap-if truly-type
                       `(truly-the sb-vm:signed-word)
                       `(ash-inverted integer amount)))
-            ((combination-typed-p use %negate (:not (integer * 0)))
+            ((combination-typed-p use %negate (:not (integer * -1)))
              (splice-fun-args amount '%negate 1)
              (wrap-if truly-type
                       `(truly-the sb-vm:signed-word)
@@ -3871,27 +4413,24 @@
              (give-up-ir1-transform))))))
 
 ;;; (ash #b1 (+ n 2)) -> (ash #b100 n)
-(deftransform ash ((integer amount) ((constant-arg integer) integer))
-  (or (combination-case (amount :cast (specifier-type 'integer))
-        ((+ -) (* constant)
-         (let ((shift (funcall name (lvar-value (second args)))))
-           (when (and (plusp shift)
-                      (fixnump shift)
-                      (not (and (word-sized-lvar-p amount)
-                                (let ((int-add (type-approximate-interval (lvar-type (first args))))
-                                      (int-amount (type-approximate-interval (lvar-type amount))))
-                                  (and int-add
-                                       ;; Don't won't to transform if
-                                       ;; the shift will go from
-                                       ;; having a known sign to an
-                                       ;; unknown sign.
-                                       (not (interval-range-info int-add))
-                                       (interval-range-info int-amount))))))
-             (let ((shifted (ash (lvar-value integer) shift)))
-               (when (fixnump shifted)
-                 (splice-fun-args amount :any #'first t (specifier-type 'integer))
-                 `(ash ,shifted amount)))))))
-      (give-up-ir1-transform)))
+(deftransform ash ((integer amount) ((constant-arg integer) integer) * :node node)
+  (cmatch (node)
+    ((ash (:constant integer) ((:or + - :name fun) m (:constant c)))
+     (let ((shift (funcall fun c)))
+       (when (and (typep shift '(mod 4096))
+                  (not (and (word-sized-lvar-p amount)
+                            (let ((int-add (type-approximate-interval (lvar-type m)))
+                                  (int-amount (type-approximate-interval (lvar-type amount))))
+                              (and int-add
+                                   ;; Don't want to transform if
+                                   ;; the shift will go from
+                                   ;; having a known sign to an
+                                   ;; unknown sign.
+                                   (not (interval-range-info int-add))
+                                   (interval-range-info int-amount))))))
+         (let ((shifted (ash integer shift)))
+           (when (fixnump shifted)
+             `(ash ,shifted m))))))))
 
 (defoptimizer (ash fold-p) ((integer amount))
   (or (eql integer 0)
@@ -3900,14 +4439,18 @@
 ;; (ash (unsigned-byte 128) -64) produces a word sized result
 (when-vop-existsp (:translate ash-right-two-words)
   (deftransform ash ((integer amount) (t fixnum) signed-word :node node :important nil)
-    (if (or (word-sized-lvar-p integer)
-            (combination-matches 'logand `(* ,most-positive-word) (node-dest node)))
+    (if (or (double-word-sized-lvar-p integer)
+            (cmatch (node :transform nil)
+              ((logand (:this * *) #.most-positive-word)
+               t)))
         (give-up-ir1-transform)
         `(mask-signed-field ,sb-vm:n-word-bits (logand (ash integer amount) ,most-positive-word))))
 
   (deftransform ash ((integer amount) (t fixnum) word :node node :important nil)
-    (if (or (word-sized-lvar-p integer)
-            (combination-matches 'logand `(* ,most-positive-word) (node-dest node)))
+    (if (or (double-word-sized-lvar-p integer)
+            (cmatch (node :transform nil)
+              ((logand (:this * *) #.most-positive-word)
+               t)))
         (give-up-ir1-transform)
         `(logand (ash integer amount) ,most-positive-word)))
 
@@ -4028,92 +4571,39 @@
 ;;;; converting special case multiply/divide to shifts
 
 ;;; If arg is a constant power of two, turn * into a shift.
-(deftransform * ((x y) (integer (constant-arg unsigned-byte)) * :node node)
+(deftransform * ((x y) (integer (constant-arg (integer 2))) * :node node)
   "convert x*2^k to shift"
   ;; Delay to make sure the surrounding casts are apparent.
   (delay-ir1-transform node :ir1-phases)
-  (let* ((type (single-value-type (node-asserted-type node)))
-         (y (lvar-value y))
+  (let* ((y (lvar-value y))
          (len (1- (integer-length y))))
-    (unless (or (not (csubtypep (lvar-type x) (specifier-type '(or word sb-vm:signed-word))))
-                (csubtypep type (specifier-type 'word))
-                (csubtypep type (specifier-type 'sb-vm:signed-word))
-                (>= len sb-vm:n-word-bits))
-      (give-up-ir1-transform))
     (unless (= y (ash 1 len))
       (give-up-ir1-transform))
     `(ash x ,len)))
 
-;;; * deals better with ASH that overflows
-(deftransform ash ((integer amount) ((or word sb-vm:signed-word)
-                                     (constant-arg (integer 1 *))) *
-                   :important nil
-                   :node node)
-  ;; Give modular arithmetic optimizers a chance
-  (delay-ir1-transform node :ir1-phases)
-  (let ((type (single-value-type (node-asserted-type node)))
-        (shift (lvar-value amount)))
-    (when (or (csubtypep type (specifier-type 'word))
-              (csubtypep type (specifier-type 'sb-vm:signed-word))
-              (>= shift sb-vm:n-word-bits))
-      (give-up-ir1-transform))
-    `(* integer ,(ash 1 shift))))
-
 ;;; (+ (ash x 8) (unsigned-byte 8)) can avoid allocating two bignums
-(when-vop-existsp (:translate ash-left-add)
-  (deftransform + ((a b) (integer integer) * :node node :important nil)
-    (or (unless (word-sized-result-p node t)
-          (flet ((try (a b ll)
-                   (combination-case a
-                     ((ash *) (* constant)
-                      (let* ((m (lvar-value (second args)))
-                             (shift (if (eq name 'ash)
-                                        m
-                                        (and (plusp m)
-                                             (= (logcount m) 1)
-                                             (1- (integer-length m))))))
-                        (when (and shift
-                                   (<= shift sb-vm:n-word-bits)
-                                   (csubtypep (lvar-type b)
-                                              (make-numeric-type 'unsigned-byte shift)))
-                          (delay-ir1-transform node :ir1-phases)
-                          (splice-fun-args a name #'first)
-                          `(lambda ,ll
-                             (ash-left-add int ,shift add))))))))
-            (or (try a b '(int add))
-                (try b a '(add int)))))
-        (give-up-ir1-transform)))
-
-  (deftransform ash-left-add ((integer count add) (t (eql #.sb-vm:n-word-bits) t))
-    `(ash-left-word-add integer add)))
-
-(defun cast-or-check-bound-type (node &optional type fixnum)
-  (unless (and type
-               (csubtypep (single-value-type (node-derived-type node)) type))
-    (multiple-value-bind (dest dest-lvar) (immediately-used-let-dest node t)
-      (let ((cast-type (cond ((cast-p dest)
-                              (and (cast-type-check dest)
-                                   (single-value-type (cast-type-to-check dest))))
-                             ((and (combination-p dest)
-                                   (member (combination-fun-debug-name dest) '((transform-for check-bound) %check-bound)
-                                           :test #'equal)
-                                   (eq (third (combination-args dest)) dest-lvar))
-                              (if fixnum
-                                  (specifier-type 'index)
-                                  (specifier-type 'sb-vm:signed-word))))))
-        (when cast-type
-          (let ((result-type (type-intersection cast-type (single-value-type (node-derived-type node)))))
-            (when (and (not (eq result-type *empty-type*))
-                       (or (not type)
-                           (csubtypep result-type type)))
-              (values cast-type result-type))))))))
+(deftransform + ((a b) (integer integer) * :node node :important nil)
+  (when (double-word-sized-result-p node t)
+    (give-up-ir1-transform))
+  (delay-ir1-transform node :ir1-phases)
+  (cmatch (node)
+    ((+ ((:or ash * :name name) int (:constant m (integer 1))) add)
+     (let ((shift (if (eq name 'ash)
+                      m
+                      (and (= (logcount m) 1)
+                           (1- (integer-length m))))))
+       (when (and shift
+                  (<= shift sb-vm:n-word-bits)
+                  (csubtypep (lvar-type add)
+                             (make-numeric-type 'unsigned-byte shift)))
+         `(ash-left-add int ,shift add))))))
 
 ;;; (the fixnum (+ x fixnum)) can use inline arithmetic because X can only be a singed word.
 (when-vop-existsp (:translate overflow+)
   (macrolet ((def (name types word-var args vop)
                `(deftransform ,name ((x y) ,types
                                      * :node node :important nil)
-                  (when (csubtypep (lvar-type ,word-var) (specifier-type 'sb-vm:signed-word))
+                  (when (double-word-sized-lvar-p ,word-var)
                     (give-up-ir1-transform))
                   (delay-ir1-transform node :ir1-phases)
                   (let ((cast (cast-or-check-bound-type node (specifier-type 'fixnum))))
@@ -4132,17 +4622,14 @@
     (give-up-ir1-transform))
   (delay-ir1-transform node :ir1-phases)
   (let ((type (single-value-type (node-derived-type node))))
-    (unless (and (or (csubtypep (lvar-type x) (specifier-type 'word))
-                     (csubtypep (lvar-type x) (specifier-type 'sb-vm:signed-word)))
-                 (or (csubtypep (lvar-type y) (specifier-type 'word))
-                     (csubtypep (lvar-type y) (specifier-type 'sb-vm:signed-word))))
+    (unless (and (word-sized-lvar-p x)
+                 (word-sized-lvar-p y))
       (give-up-ir1-transform))
     (multiple-value-bind (cast result-type) (cast-or-check-bound-type node)
       (unless cast
         (give-up-ir1-transform))
       (let* ((vops (fun-info-templates (fun-info-or-lose name)))
-             (wordp (or (csubtypep type (specifier-type 'word))
-                        (csubtypep type (specifier-type 'sb-vm:signed-word)))))
+             (wordp (word-sized-type-p type)))
         (when (if (csubtypep result-type (specifier-type 'fixnum))
                   (or (csubtypep type (specifier-type 'fixnum))
                       (and wordp
@@ -4204,14 +4691,10 @@
   (let ((type (single-value-type (node-derived-type node)))
         (x-type (lvar-type x))
         (y-type (lvar-type y)))
-    (when (or (csubtypep type (specifier-type 'word))
-              (csubtypep type (specifier-type 'sb-vm:signed-word))
+    (when (or (double-word-sized-type-p type)
               (if swap
-                  (or
-                   (csubtypep y-type (specifier-type 'word))
-                   (csubtypep y-type (specifier-type 'sb-vm:signed-word)))
-                  (or (csubtypep x-type (specifier-type 'word))
-                      (csubtypep x-type (specifier-type 'sb-vm:signed-word)))))
+                  (double-word-sized-type-p y-type)
+                  (double-word-sized-type-p x-type)))
       (give-up-ir1-transform))
     (multiple-value-bind (cast result-type) (cast-or-check-bound-type node (specifier-type 'fixnum) t)
       (unless cast
@@ -4291,8 +4774,7 @@
 (when-vop-existsp (:named sb-vm::overflow-ash-t)
   (deftransform ash ((x y) (t word)
                      * :node node :important nil)
-    (or (unless (or (csubtypep (lvar-type x) (specifier-type 'word))
-                    (csubtypep (lvar-type x) (specifier-type 'sb-vm:signed-word)))
+    (or (unless (double-word-sized-lvar-p x)
           (delay-ir1-transform node :ir1-phases)
           (let ((cast (cast-or-check-bound-type node (specifier-type 'fixnum))))
             (when cast
@@ -4329,8 +4811,7 @@
 ;; (the fixnum (ash x -1)) can be inlined
 (deftransform ash ((x shift) (t (constant-arg (integer #.(- 1 sb-vm:n-word-bits) -1)))
                    * :node node :important nil :priority :last)
-  (or (unless (or (csubtypep (lvar-type x) (specifier-type 'word))
-                  (csubtypep (lvar-type x) (specifier-type 'sb-vm:signed-word)))
+  (or (unless (double-word-sized-lvar-p x)
         (multiple-value-bind (cast result-type) (cast-or-check-bound-type node (specifier-type 'fixnum))
           (when cast
             (delay-ir1-transform node :constraint)
@@ -4347,18 +4828,17 @@
 
 ;;; (the fixnum (* x fixnum))
 (defun unknown-*-transform (x y node)
-  (or (unless (or (csubtypep (lvar-type x) (specifier-type 'word))
-                  (csubtypep (lvar-type x) (specifier-type 'sb-vm:signed-word))
-                  (csubtypep (lvar-type x) (specifier-type '(or complex float))))
+  (or (unless (or (double-word-sized-lvar-p x)
+                  (lvar-subtypep x (or complex float)))
         (block nil
           (multiple-value-bind (cast) (cast-or-check-bound-type node (specifier-type 'fixnum))
             (when cast
               (cond ((csubtypep (lvar-type x) (specifier-type 'integer))
                      (delay-ir1-transform node :ir1-phases)
                      (if (and
-                          (not (types-equal-or-intersect (lvar-type y) (specifier-type '(eql 0))))
-                          (or (not (types-equal-or-intersect (lvar-type x) (specifier-type '(eql #.(- most-negative-fixnum)))))
-                              (not (types-equal-or-intersect (lvar-type y) (specifier-type '(eql -1))))))
+                          (not (lvar-intersectp y (eql 0)))
+                          (or (not (lvar-intersectp x (eql #.(- most-negative-fixnum))))
+                              (not (lvar-intersectp y (eql -1)))))
                          `(* (the fixnum x) y)
                          `(if (eq y 0)
                               0
@@ -4379,18 +4859,18 @@
 
 ;; (* (- x) (- y)) => (* x y)
 (defun remove-paired-negate (x y node &optional minus-zero-ignored float-result)
-  (when (or minus-zero-ignored
-            (minus-zero-ignored-p node)
-            (eq (float-contagion-for-negate x y float-result) t))
-    (let ((nx (negate-lvar x node :test t)))
-      (when nx
-        (let ((ny (negate-lvar y node :test t)))
-          (when (and nx ny
-                     (or (eq nx '%negate)
-                         (eq ny '%negate)))
-            (aver (and (negate-lvar x node)
-                       (negate-lvar y node)))
-            t))))))
+  (let ((nx (negate-lvar x node :test t :minus-zero-ignored t)))
+    (when nx
+      (let ((ny (negate-lvar y node :test t :minus-zero-ignored t)))
+        (when (and ny
+                   (or (eq nx '%negate)
+                       (eq ny '%negate))
+                   (or minus-zero-ignored
+                       (eq (float-contagion-for-negate x y float-result) t)
+                       (minus-zero-ignored-p node)))
+          (aver (and (negate-lvar x node :minus-zero-ignored t)
+                     (negate-lvar y node :minus-zero-ignored t)))
+          t)))))
 
 ;;; Remove negate and abs
 (make-defs (($fun / * truncate ftruncate fround round
@@ -4401,29 +4881,27 @@
            (when (and (types-equal-or-intersect (lvar-type y) (specifier-type 'complex))
                       (policy node (plusp float-accuracy)))
              (give-up-ir1-transform)))
-    (or (when ($if (member '$fun '(* /))
-                   t
-                   (or (lvar-single-value-p (node-lvar node))
-                       (mv-bind-unused-p (node-lvar node) 1)))
-          (when (remove-paired-negate x y node
-                                      ($if (member '$fun '(truncate round floor ceiling))
-                                           t
-                                           nil)
-                                      ($if (member '$fun '(ftruncate fround ffloor fceiling))
-                                           t
-                                           nil))
-            ($unless (member '$fun '(* /))
-              (erase-node-type node t 1)))
-          ($unless (member '$fun '(floor ceiling ffloor fceiling))
-           (combination-match (:node node) ($fun (abs (:type real x)) (abs (:type real y)))
-             (extract-lvar-n x 1 node)
-             (extract-lvar-n y 1 node)
-             `(values (abs ($fun x y))
-                      ($unless (member '$fun '(* /))
-                               ,(progn
-                                  (erase-node-type node *wild-type*)
-                                  0))))))
-        (give-up-ir1-transform))))
+    ($unless (member '$fun '(* /))
+             (unless (mv-bind-unused-p (node-lvar node) 1)
+               (give-up-ir1-transform)))
+    (when (remove-paired-negate x y node
+                                ($if (member '$fun '(truncate round floor ceiling))
+                                     t
+                                     nil)
+                                ($if (member '$fun '(ftruncate fround ffloor fceiling))
+                                     t
+                                     nil))
+      ($unless (member '$fun '(* /))
+               (erase-node-type node t 1)))
+    ($if (member '$fun '(floor ceiling ffloor fceiling))
+         (give-up-ir1-transform)
+         (cmatch (node)
+           (($fun (abs (:type real x)) (abs (:type real y)))
+            `(values (abs ($fun x y))
+                     ($unless (member '$fun '(* /))
+                              ,(progn
+                                 (erase-node-type node t 1)
+                                 0))))))))
 
 (deftransform * ((x y) (t t) * :node node :priority :last)
   (or
@@ -4497,28 +4975,15 @@
               `(%primitive sb-vm::overflow-negate-t x ',(type-specifier cast)))))
         (give-up-ir1-transform))))
 
-(defun template-translates (fun-name args result-type)
-  (let ((vops (fun-info-templates (fun-info-or-lose fun-name))))
-    (flet ((subp (lvar type)
-             (cond
-               ((not (constant-type-p type))
-                (csubtypep (lvar-type lvar) type))
-               ((not (constant-lvar-p lvar))
-                nil)
-               (t
-                (let ((value (lvar-value lvar))
-                      (type (type-specifier (constant-type-type type))))
-                  (if (typep type '(cons (eql satisfies)))
-                      (funcall (second type) value)
-                      (sb-xc:typep value type)))))))
-      (loop for vop in vops
-            for params = (fun-type-required (vop-info-type vop))
-            thereis (and (= (length args)
-                            (length params))
-                         (csubtypep result-type (single-value-type (fun-type-returns (vop-info-type vop))))
-                         (loop for param in params
-                               for arg in args
-                               always (subp arg param)))))))
+(when-vop-existsp (:named sb-vm::+/unsigned=>integer)
+  (deftransform + ((a b) (word (constant-arg (integer #.(- most-positive-word) -1))) * :important nil)
+    (if (lvar-subtypep a signed-word)
+        (give-up-ir1-transform)
+        `(- a ,(- (lvar-value b)))))
+  (deftransform - ((a b) (word (constant-arg (integer #.(- most-positive-word) -1))) * :important nil)
+    (if (lvar-subtypep a signed-word)
+        (give-up-ir1-transform)
+        `(+ a ,(- (lvar-value b))))))
 
 (deftransform floor ((number divisor) (integer integer) * :node node)
   (delay-ir1-transform node :constraint)
@@ -4607,20 +5072,17 @@
         (give-up-ir1-transform))))
 
 ;;; (zerop (mod x y)) => (zerop (rem x y))
-(deftransforms (floor ceiling) ((number divisor) (rational rational) * :result result :node node)
-  (let ((rem (and (mv-bind-unused-p result 0)
-                  (mv-bind-dest result 1 t))))
-    (cond ((combination-matches 'eq '(* 0) rem)
-           (erase-node-type node (values-specifier-type '(values integer rational &optional)))
-           `(truncate number divisor))
-          (t
-           (give-up-ir1-transform)))))
+(deftransforms (floor ceiling) ((number divisor) (rational rational) * :node node)
+  (cmatch (node)
+    (((:or eq eql =) (nth-value 1 (:this x y)) 0)
+     `(eq (nth-value 1 (truncate x y)) 0))))
 
-(deftransform ceiling ((number divisor) ((and unsigned-byte fixnum) (and unsigned-byte fixnum)) * :result result)
-  (if (and result
-           (lvar-single-value-p result))
-      `(values (truly-the fixnum (truncate (+ number (1- divisor)) divisor)) 0)
-      (give-up-ir1-transform)))
+(deftransform ceiling ((number divisor) ((and unsigned-byte fixnum) (and unsigned-byte fixnum)) * :node node :result result)
+  (cond ((mv-bind-unused-p result 1)
+         (erase-node-type node t 1)
+         `(values (truly-the fixnum (values (truncate (+ number (1- divisor)) divisor))) 0))
+        (t
+         (give-up-ir1-transform))))
 
 (define-source-transform rem (number divisor)
   `(nth-value 1 (truncate ,number ,divisor)))
@@ -4680,10 +5142,11 @@
           (mask (1- y-abs))
           (delta (* (signum y) (1- y-abs))))
       (cond ((and (plusp y)
-                  (lvar-single-value-p result)
-                  (csubtypep (single-value-type (node-derived-type node)) (specifier-type 'word))
+                  (mv-bind-unused-p result 1)
+                  (csubtypep (single-value-result-type node) (specifier-type 'word))
                   (not (csubtypep (lvar-type x)
                                   (make-numeric-type 'integer 0 (- sb-ext:most-positive-word delta)))))
+             (erase-node-type node t 1)
              ;; Avoid overflowing word-sized arithmetic
              `(if (= x 0)
                   (values 0 0)
@@ -4710,8 +5173,7 @@
 (deftransform truncate ((x y)
                         (:or ((sb-vm:signed-word (constant-arg integer)) sb-vm:signed-word)
                              ((unsigned-byte (constant-arg integer)) *))
-                        *  :result result :node node
-                           :important nil)
+                        * :node node :important nil)
   "convert division by 2^k to shift"
   (let* ((y (lvar-value y))
          (y-abs (abs y))
@@ -4719,29 +5181,25 @@
     (unless (and (> y-abs 0) (= y-abs (ash 1 len)))
       (give-up-ir1-transform))
     (delay-ir1-transform node :ir1-phases)
-    (let* ((rem (mv-bind-dest result 1))
-           (zerop (combination-matches 'eq '(* 0) rem)))
-      (let ((shift (- len))
-            (mask (1- y-abs)))
-        (cond (zerop
-               (erase-node-type node (values-specifier-type '(values integer unsigned-byte &optional)) 1)
-               `(values
-                 (values (truncate x y))
-                 (logand x ,mask)))
-              ((when-vop-existsp (:named sb-vm::truncate/signed-power-of-two)
-                 (and (csubtypep (lvar-type x) (specifier-type 'sb-vm:signed-word))
-                      (not (csubtypep (lvar-type x) (specifier-type 'word)))))
-               (give-up-ir1-transform))
-              (t
-               `(if (minusp x)
-                    (values ,(if (minusp y)
-                                 `(ash (- x) ,shift)
-                                 `(- (ash (- x) ,shift)))
-                            (- (logand (- x) ,mask)))
-                    (values ,(if (minusp y)
-                                 `(- (ash x ,shift))
-                                 `(ash x ,shift))
-                            (logand x ,mask)))))))))
+    (let ((shift (- len))
+          (mask (1- y-abs)))
+      (cmatch (node)
+        (((:or eq eql =) (nth-value 1 (:this x *)) 0)
+         `(not (logtest x ,mask)))
+        (t
+         (when-vop-existsp (:named sb-vm::truncate/signed-power-of-two)
+           (when (and (lvar-subtypep  x signed-word)
+                      (not (lvar-subtypep x word)))
+             (give-up-ir1-transform)))
+         `(if (minusp x)
+              (values ,(if (minusp y)
+                           `(ash (- x) ,shift)
+                           `(- (ash (- x) ,shift)))
+                      (- (logand (- x) ,mask)))
+              (values ,(if (minusp y)
+                           `(- (ash x ,shift))
+                           `(ash x ,shift))
+                      (logand x ,mask))))))))
 
 ;;; Floats could be transformed if we had some declaration to ignore NaNs
 (deftransform truncate ((x y) (rational (or (rational (0) *)
@@ -4776,7 +5234,7 @@
 
 ;;; (the fixnum (truncate integer 2)) can work with a signed-word X.
 (make-defs (($fun truncate floor ceiling))
-  (deftransform $fun ((x y) (integer fixnum) * :node node)
+  (deftransform $fun ((x y) (integer fixnum) * :node node :important nil)
     (or (unless (or (csubtypep (lvar-type x) (specifier-type 'word))
                     (csubtypep (lvar-type x) (specifier-type 'sb-vm:signed-word))
                     (eq (lvar-type y) (specifier-type '(eql 0))))
@@ -4798,33 +5256,27 @@
 
 (make-defs (($fun truncate floor ceiling))
   (deftransform $fun ((x y) (integer ratio) * :result result :node node :important nil)
-    (unless (lvar-single-value-p result)
+    (unless (mv-bind-unused-p result 1)
       (give-up-ir1-transform))
     (erase-node-type node t 1)
     `($fun (* x (%denominator y)) (%numerator y))))
 
+;;; (values (floor (/ n d))) => (values (floor n d))
 (make-defs (($fun truncate floor ceiling))
   (deftransform $fun ((x y) (number (eql 1)) * :node node :result result :important nil)
-    (or (and (lvar-single-value-p result)
-             (combination-case (x :cast (specifier-type 'real))
-               (/ (* *)
-                (destructuring-bind (a b) args
-                  ;; truncate wants real numbers, but / can turn some complex numbers into rationals
-                  (when (or (not (types-equal-or-intersect (lvar-type b) (specifier-type '(complex rational))))
-                            (csubtypep (lvar-type a)
-                                       (specifier-type `(or (complex float)
-                                                            (and rational (not (eql 0)))))))
-                   (splice-fun-args x '/ nil t (specifier-type 'real) t)
-                   (erase-node-type node t 1)
-                   `(lambda (a b y)
-                      (declare (ignore y))
-                      ($fun a b)))))))
+    (or (and (mv-bind-unused-p result 1)
+             (cmatch (node)
+               (($fun (/ a b) 1)
+                ;; truncate wants real numbers, but / can turn some complex numbers into rationals
+                (when (or (not (lvar-intersectp b (complex rational)))
+                          (lvar-subtypep a (or (complex float) (and rational (not (eql 0))))))
+                  (erase-node-type node t 1)
+                  `($fun a b)))))
         (give-up-ir1-transform))))
 
 (flet ((single-value-fun (combination name)
          (let ((lvar (node-lvar combination)))
-           (when (or (lvar-single-value-p lvar)
-                     (mv-bind-unused-p lvar 1))
+           (when (mv-bind-unused-p lvar 1)
              (let ((args (combination-args combination)))
                (unless (cdr args)
                  (setf (cdr args)
@@ -4996,7 +5448,6 @@
                          *
                          :policy (and (> speed compilation-speed)
                                       (> speed space))
-                         :result result
                          :node node
                          :important nil)
    "convert integer division to multiplication"
@@ -5023,44 +5474,32 @@
                                                         '(and sb-vm:signed-word
                                                           (not unsigned-byte)))))))
            (give-up-ir1-transform))
-       (let ((rem (and (mv-bind-unused-p result 0)
-                       (mv-bind-dest result 1 t))))
-         (or
-          (when (and rem
-                     (combination-matches 'eq '(* 0) rem))
-            (cond ((oddp y)
+       (cmatch (node)
+         (((:or eq = eql) (nth-value 1 (:this x *)) 0)
+          (cond ((oddp y)
+                 (let* ((max-x most-positive-word)
+                        (inv (mulinv abs-y max-x))
+                        (add (truncate (ash max-x -1) abs-y))
+                        (cmp (ash add 1)))
+                   `(not (> (logand most-positive-word
+                                    (+ (logand most-positive-word (* (logand most-positive-word x) ,inv))
+                                       ,add))
+                            ,cmp))))
+                ((when-vop-existsp (:translate rotate-right-word)
                    (let* ((max-x most-positive-word)
-                          (inv (mulinv abs-y max-x))
-                          (cmp (truncate max-x abs-y)))
-                     (erase-node-type node (values-specifier-type '(values integer boolean &optional)))
-                     (transform-call rem
-                                     `(lambda (x z)
-                                        (declare (ignore z))
-                                        x)
-                                     'truncate)
-                     `(values 0 (not (> (logand most-positive-word
-                                                (+ (logand most-positive-word (* (logand most-positive-word x) ,inv))
-                                                   ,(ash cmp -1)))
-                                        ,cmp)))))
-                  ((when-vop-existsp (:translate rotate-right-word)
-                     (let* ((max-x most-positive-word)
-                            (zeros (count-trailing-zeros (the word abs-y)))
-                            (odd (ash abs-y (- zeros)))
-                            (inv (mulinv odd max-x))
-                            (add (dpb 0 (byte zeros 0)
-                                      (truncate (ash max-x -1) odd)))
-                            (cmp (ash add (- 1 zeros))))
-                       (erase-node-type node (values-specifier-type '(values integer boolean &optional)))
-                       (transform-call rem
-                                       `(lambda (x z)
-                                          (declare (ignore z))
-                                          x)
-                                       'truncate)
-                       `(values 0 (not (> (rotate-right-word (logand most-positive-word
-                                                                     (+ (logand most-positive-word (* (logand most-positive-word x) ,inv))
-                                                                        ,add))
-                                                             ,zeros)
-                                          ,cmp))))))))
+                          (zeros (count-trailing-zeros (the word abs-y)))
+                          (odd (ash abs-y (- zeros)))
+                          (inv (mulinv odd max-x))
+                          (add (dpb 0 (byte zeros 0)
+                                    (truncate (ash max-x -1) odd)))
+                          (cmp (ash add (- 1 zeros))))
+                     `(not (> (rotate-right-word (logand most-positive-word
+                                                         (+ (logand most-positive-word (* (logand most-positive-word x) ,inv))
+                                                            ,add))
+                                                 ,zeros)
+                              ,cmp)))))))
+         (t
+          (delay-ir1-transform node :constraint)
           `(let* ((quot (truly-the
                          (integer ,(- (truncate max-x abs-y)) ,(truncate max-x abs-y))
                          ,(gen-signed-truncate-by-constant-expr y precision)))
@@ -5123,7 +5562,6 @@
                         *
                         :policy (and (> speed compilation-speed)
                                      (> speed space))
-                        :result result
                         :node node
                         :important nil)
   "convert integer division to multiplication"
@@ -5136,58 +5574,44 @@
     ;; Division by zero, one or powers of two is handled elsewhere.
     (when (zerop (logand y (1- y)))
       (give-up-ir1-transform))
-    (let ((rem (and (mv-bind-unused-p result 0)
-                    (mv-bind-dest result 1 t)))
-          plusp)
-      ;; When only a remainder is needed, there are two ways of going about it:
-      ;; * Using the well-entrenched divide-by-multiplying technique, compute the quotient and
-      ;;   then subtract the product of (quotient x divisor) from the original input.
-      ;; * The Lemire et. al. technique avoids subtracting.  It also offers a way to determine
-      ;;   divisibility (0 remainder) with 1 fewer step, though our way is fairly good too.
-      ;; Therefore, if just getting a remainder and neither COMBINATION-MATCHES-P is true,
-      ;; we try the Lemire transform before falling back to the traditional way.
-      (or
-       ;; Choice 1
-       (when (and rem
-                  (or (combination-matches 'eq '(* 0) rem)
-                      (and (combination-matches '> '(* 0) rem)
-                           (setf plusp t))))
+
+    ;; When only a remainder is needed, there are two ways of going about it:
+    ;; * Using the well-entrenched divide-by-multiplying technique, compute the quotient and
+    ;;   then subtract the product of (quotient x divisor) from the original input.
+    ;; * The Lemire et. al. technique avoids subtracting.  It also offers a way to determine
+    ;;   divisibility (0 remainder) with 1 fewer step, though our way is fairly good too.
+    ;; Therefore, if just getting a remainder and neither combination matches,
+    ;; we try the Lemire transform before falling back to the traditional way.
+    (cmatch (node)
+      (((:or eq = eql > :name name) (nth-value 1 (:this x *)) 0)
+       (let ((plusp (eq name '>)))
+         ;; Choice 1
          (cond ((oddp y)
                 (let* ((max-x (1- (ash 1 (integer-length max-x))))
                        (inv (mulinv y max-x)))
-                  (erase-node-type node (values-specifier-type '(values integer boolean &optional)))
-                  (transform-call rem
-                                  `(lambda (x z)
-                                     (declare (ignore z))
-                                     x)
-                                  'truncate)
-                  `(values 0 ,(wrap-if (not plusp) '(not)
-                                       `(> (truly-the word (logand (* x ,inv) ,max-x))
-                                           ,(truncate max-x y))))))
+                  (wrap-if (not plusp) '(not)
+                           `(> (truly-the word (logand (* x ,inv) ,max-x))
+                               ,(truncate max-x y)))))
                ((when-vop-existsp (:translate rotate-right-word)
                   (let* ((max-x most-positive-word)
                          (zeros (count-trailing-zeros (the word y)))
                          (inv (mulinv (ash y (- zeros)) max-x)))
-                    (erase-node-type node (values-specifier-type '(values integer boolean &optional)))
-                    (transform-call rem
-                                    `(lambda (x z)
-                                       (declare (ignore z))
-                                       x)
-                                    'truncate)
-                    `(values 0 ,(wrap-if (not plusp) '(not)
-                                         `(> (rotate-right-word (truly-the word (logand (* x ,inv) ,max-x))
-                                                                ,zeros)
-                                             ,(truncate max-x y)))))))))
-       ;; Choice 2
-       (and rem (binding* ((form (try-fastrem-algorithm (integer-length max-x) y) :exit-if-null))
+                    (wrap-if (not plusp) '(not)
+                             `(> (rotate-right-word (truly-the word (logand (* x ,inv) ,max-x))
+                                                    ,zeros)
+                                 ,(truncate max-x y)))))))))
+      (t
+       (or (and (mv-bind-unused-p (node-lvar node) 0)
+                ;; Choice 2
+                (binding* ((form (try-fastrem-algorithm (integer-length max-x) y) :exit-if-null))
                   (erase-node-type node t 0)
                   form))
-       ;; Choice 3
-       `(let* ((quot (truly-the (integer 0 ,(truncate max-x y))
-                                ,(gen-unsigned-div-by-constant-expr y max-x)))
-               (rem (truly-the (mod ,y)
-                               (- x (* quot ,y)))))
-          (values quot rem))))))
+           ;; Choice 3
+           `(let* ((quot (truly-the (integer 0 ,(truncate max-x y))
+                                    ,(gen-unsigned-div-by-constant-expr y max-x)))
+                   (rem (truly-the (mod ,y)
+                                   (- x (* quot ,y)))))
+              (values quot rem)))))))
 
 (deftransform truncate ((x y) (word (and sb-vm:signed-word (integer * 0))) * :node node :important nil)
   (when (or (csubtypep (lvar-type x) (specifier-type 'sb-vm:signed-word))
@@ -5242,6 +5666,36 @@
                 (internal-type-error-call #1# (type-specifier cast))
                 `(values ,#1# 0))
            (truly-the sb-vm:signed-word ($fun x y))))))
+
+(deftransform truncate ((x y) (integer integer) * :node node :important nil)
+  (when (and (double-word-sized-lvar-p x)
+             (double-word-sized-lvar-p y))
+    (give-up-ir1-transform))
+  (delay-ir1-transform node :ir1-phases)
+  (block nil
+    (cmatch (node)
+      (((:or eq = eql) (nth-value 1 (:this x y)) 0)
+       `(sb-bignum::integer-divisible-p x y))
+      ((> (nth-value 1 (:this x y)) 0)
+       (when (node-subtypep node unsigned-byte :nth-value 1 :asserted t)
+         `(not (sb-bignum::integer-divisible-p x y))))
+      (t
+       (or (multiple-value-bind (dest lvar) (mv-bind-dest (node-lvar node) 1 :single-use t)
+             (when dest
+               (cmatch (dest :transform nil)
+                 (((:or eq = eql) x 0)
+                  (when (eq lvar x)
+                    (erase-node-type node t 1)
+                    (transform-call dest `(lambda (x z) (declare (ignore z)) x)
+                                    'truncate)
+                    `(sb-bignum::integer-truncate-divisible-p x y)))
+                 ((> (:type unsigned-byte x) 0)
+                  (when (eq lvar x)
+                    (erase-node-type node t 1)
+                    (transform-call dest `(lambda (x z) (declare (ignore z)) (not x))
+                                    'truncate)
+                    `(sb-bignum::integer-truncate-divisible-p x y))))))
+           (give-up-ir1-transform))))))
 
 
 ;;;; arithmetic and logical identity operation elimination
@@ -5318,6 +5772,16 @@
     (union-type
      (every #'numeric-type-without-bounds-p (union-type-types type)))))
 
+(defun rational-type-without-bounds-p (type)
+  (typecase type
+    (numeric-type
+     (and (not (eq (numeric-type-class type) 'integer))
+          (not (eq type (specifier-type 'ratio)))
+          (not (numeric-type-low type))
+          (not (numeric-type-high type))))
+    (union-type
+     (every #'rational-type-without-bounds-p (union-type-types type)))))
+
 ;;; Pick off easy association opportunities for constant folding.
 ;;; More complicated stuff that also depends on commutativity
 ;;; (e.g. (f (f x k1) (f y k2)) => (f (f x y) (f k1 k2))) should
@@ -5385,47 +5849,30 @@
        (declare (ignore y))
        (,'* x ,constant))))
 
-(deftransform + ((x z) (rational (constant-arg rational)) * :important nil :node n)
+(deftransform + ((x z) (rational (constant-arg rational)) * :important nil :node node)
   "associate +/(+ -) of constants"
-  (or (combination-case (x :cast #'numeric-type-without-bounds-p)
-        ((- +) (* constant)
-         (let ((constant (funcall name (lvar-value z) (lvar-value (second args)))))
-           (splice-fun-args x name #'first t :any)
-           `(+ x ,constant)))
-        (- (constant *)
-         (let ((constant (+ (lvar-value z) (lvar-value (first args)))))
-           (splice-fun-args x name #'second t :any)
-           `(- ,constant x))))
-      (give-up-ir1-transform)))
+  (cmatch (node)
+    ((+ ((:or - + :name fun) a (:constant c)) (:constant z))
+     `(+ a ,(funcall fun z c)))
+    ((+ (- (:constant c) a) (:constant z))
+     `(- ,(+ c z) a))))
 
-(deftransform - ((x z) (rational (constant-arg rational)) * :important nil :node n)
+(deftransform - ((x z) (rational (constant-arg rational)) * :important nil :node node)
   "associate -/(+ -) of constants"
-  (or (combination-case (x :cast #'numeric-type-without-bounds-p)
-        ((- +) (* constant)
-         (let ((constant (- (funcall name (lvar-value (second args)))
-                            (lvar-value z))))
-           (splice-fun-args x name #'first t :any)
-           `(+ x ,constant)))
-        (- (constant *)
-         (let ((constant (- (lvar-value (first args)) (lvar-value z))))
-           (splice-fun-args x name #'second t :any)
-           `(- ,constant x))))
-      (give-up-ir1-transform)))
+  (cmatch (node)
+    ((- ((:or - + :name fun) a (:constant c)) (:constant z))
+     `(+ a ,(- (funcall fun c)
+               z)))
+    ((- (- (:constant c) a) (:constant z))
+     `(- ,(- c z) a))))
 
-(deftransform - ((z y) ((constant-arg rational) rational) * :important nil :node n)
+(deftransform - ((z y) ((constant-arg rational) rational) * :important nil :node node)
   "associate -/(+ -) of constants"
-  (or (combination-case y
-        ((- +) (* constant)
-         (let ((constant (- (lvar-value z)
-                            (funcall name (lvar-value (second args))))))
-           (splice-fun-args y name #'first)
-           `(- ,constant y)))
-        (- (constant *)
-         (let ((constant (- (lvar-value z) (lvar-value (first args)))))
-           (splice-fun-args y name #'second)
-           `(+ ,constant y))))
-      (give-up-ir1-transform)))
-
+  (cmatch (node)
+    ((- (:constant z) ((:or - + :name fun) a (:constant c)))
+     `(- ,(- z (funcall fun c)) a))
+    ((- (:constant z) (- (:constant c) a))
+     `(+ ,(- z c) a))))
 
 (defun integer-type-sign (type)
   (cond ((csubtypep type (specifier-type '(integer 0)))
@@ -5600,56 +6047,63 @@
 (defun multiply-lvar-constants (lvar constant outer-node &key test)
   (let (*amc-abs*
         abs)
-   (labels ((multiply-lvar (lvar &key test)
-              (unless (eql (abs constant) 1)
-                (let ((uses (lvar-uses lvar)))
-                  (if (listp uses)
-                      (progn)
-                      (multiply-node uses :test test)))))
-            (multiply-node (node &key test)
-              (flet ((multiply-all-args (args)
-                       (when (loop for arg in args
-                                   always (multiply-lvar arg :test t))
+    (labels ((multiply-lvar (lvar &key test)
+               (unless (eql (abs constant) 1)
+                 (let ((uses (lvar-uses lvar)))
+                   (if (listp uses)
+                       (progn)
+                       (multiply-node uses :test test)))))
+             (multiply-node (node &key test)
+               (flet ((multiply-all-args (args)
+                        (when (loop for arg in args
+                                    always (multiply-lvar arg :test t))
+                          (unless test
+                            (loop for arg in args
+                                  do (aver (multiply-lvar arg))))
+                          t))
+                      (multiply-some-args (args)
+                        (loop for arg in args
+                              thereis (multiply-lvar arg :test test))))
+                 (multiple-value-bind (constantp value) (constant-node-p node)
+                   (if constantp
+                       (progn
+                         (when *amc-abs*
+                           (unless abs
+                             (setf abs t
+                                   constant (abs constant))))
                          (unless test
-                           (loop for arg in args
-                                 do (aver (multiply-lvar arg))))
-                         t))
-                     (multiply-some-args (args)
-                       (loop for arg in args
-                             thereis (multiply-lvar arg :test test))))
-                (multiple-value-bind (constantp value) (constant-node-p node)
-                  (if constantp
-                      (progn
-                        (when *amc-abs*
-                          (unless abs
-                            (setf abs t
-                                  constant (abs constant))))
-                        (unless test
-                          (replace-node-with-constant node (* constant value))
-                          (erase-lvar-type (node-lvar node) nil outer-node))
-                        t)
-                      (combination-case (lvar :cast #'numeric-type-without-bounds-p :node node)
-                        ((+ -) *
-                         (multiply-all-args args))
-                        (* *
-                         (multiply-some-args args))
-                        (ash (* constant)
-                         (let ((shift (lvar-value (second args))))
-                           (when (typep shift '(mod 4096))
-                             (unless test
-                               (erase-node-type combination *wild-type* nil outer-node)
-                               (transform-call combination
-                                               `(lambda (x y) (declare (ignore y))
-                                                  (* x ,(* constant (ash 1 shift))))
-                                               'multiply-lvar-constants))
-                             t)))
-                        (ash (* (type unsigned-byte))
-                         (multiply-lvar (first args) :test test))
-                        (abs *
-                         (let ((*amc-abs* t))
-                           (multiply-lvar (first args) :test test)))))))))
-     (values (multiply-lvar lvar :test test)
-             abs))))
+                           (replace-node-with-constant node (* constant value))
+                           (erase-lvar-type (node-lvar node) nil outer-node))
+                         t)
+                       (combination-case (lvar :cast
+                                               (if (integerp constant)
+                                                   #'numeric-type-without-bounds-p
+                                                   ;; could also check if the result is integer
+                                                   #'rational-type-without-bounds-p)
+                                               :node node)
+                         ((+ -) *
+                          (multiply-all-args args))
+                         (* *
+                          (multiply-some-args args))
+                         (ash (* constant)
+                          (when (integerp constant)
+                            (let ((shift (lvar-value (second args))))
+                              (when (typep shift '(mod 4096))
+                                (unless test
+                                  (erase-node-type combination *wild-type* nil outer-node)
+                                  (transform-call combination
+                                                  `(lambda (x y) (declare (ignore y))
+                                                     (* x ,(* constant (ash 1 shift))))
+                                                  'multiply-lvar-constants))
+                                t))))
+                         (ash (* (type unsigned-byte))
+                          (when (integerp constant)
+                            (multiply-lvar (first args) :test test)))
+                         (abs *
+                          (let ((*amc-abs* t))
+                            (multiply-lvar (first args) :test test)))))))))
+      (values (multiply-lvar lvar :test test)
+              abs))))
 
 (deftransform * ((x y) (rational rational) * :important nil :node node)
   "associate * of constants"
@@ -5676,8 +6130,7 @@
  (deftransform $fun ((x c) (rational (constant-arg (and rational (not (integer -1 1)))))
                          * :important nil :node node)
    (let* ((constant (lvar-value c))
-          (single-value (or (lvar-single-value-p (node-lvar node))
-                            (mv-bind-unused-p (node-lvar node) 1)))
+          (single-value (mv-bind-unused-p (node-lvar node) 1))
           (new-c (associate-multiplication-constants x constant node :divide '$fun
                                                                      :single-value-truncate single-value)))
      (cond ((or (not new-c)
@@ -5711,31 +6164,14 @@
 
 ;;; Transform (logior a (- (mask-field (byte 1 n) a)))
 ;;; to (mask-signed-field n a)
-(when-vop-existsp (:translate mask-signed-field)
+(when-vop-existsp (:named sb-vm::mask-signed-field-word/c)
   (deftransform logior ((a b) (integer integer) * :node node)
-    ;; Gotta abstract this
-    (flet ((transform (a b a-var)
-             (let ((%negate (lvar-uses b)))
-               (when (combination-is %negate '(%negate))
-                 (let* ((negate-arg (car (combination-args %negate)))
-                        (logand (lvar-uses negate-arg)))
-                   (when (combination-is logand '(logand))
-                     (let ((logand-args (combination-args logand)))
-                       (when (= (length logand-args) 2)
-                         (destructuring-bind (a2 c) logand-args
-                           (when (constant-lvar-p c)
-                             (let* ((constant (lvar-value c))
-                                    (size (integer-length constant)))
-                               (when (and (= (logcount constant) 1)
-                                          (<= size sb-vm:n-word-bits)
-                                          (csubtypep (lvar-type a) (make-numeric-type 'unsigned-byte size))
-                                          (same-leaf-ref-p a a2))
-                                 `(mask-signed-field ,size ,a-var)))))))))))))
-      (or (transform a b 'a)
-          (transform b a 'b)
-          (progn
-            (delay-ir1-optimizer node :constraint)
-            (give-up-ir1-transform))))))
+    (cmatch (node)
+      ((logior a (- (logand a (:constant c word))))
+       (let ((size (integer-length c)))
+         (when (and (= (logcount c) 1)
+                    (csubtypep (lvar-type a) (make-numeric-type 'unsigned-byte size)))
+           `(mask-signed-field ,size a)))))))
 
 (deftransform * ((x y) (t (constant-arg ratio)))
   (let* ((y (lvar-value y))
@@ -5816,9 +6252,6 @@
 (deftransform - ((x y) ((constant-arg (member 0)) rational))
   "convert (- 0 x) to negate"
   '(%negate y))
-(deftransform * ((x y) (rational (constant-arg (member 0))))
-  "convert (* x 0) to 0"
-  0)
 
 ;;; Can it be detected when NODE returns minus zero?
 ;;; E.g. (+ -0.0 0) is 0.0
@@ -5902,12 +6335,12 @@
 ;; Don't allow mixing integer 0 and float zero, which have different negations
 (defun float-contagion-for-negate (a b &optional no-rational)
   (cond ((and (not no-rational)
-              (lvar-csubtypep a (or rational (complex rational)))
-              (lvar-csubtypep b (or rational (complex rational)))))
-        ((lvar-csubtypep a (and number (not (or (eql 0) (complex rational)))))
-         (or (lvar-csubtypep b (and number (not (or (eql 0) (complex rational)))))
+              (lvar-subtypep a (or rational (complex rational)))
+              (lvar-subtypep b (or rational (complex rational)))))
+        ((lvar-subtypep a (and number (not (or (eql 0) (complex rational)))))
+         (or (lvar-subtypep b (and number (not (or (eql 0) (complex rational)))))
              a))
-        ((lvar-csubtypep b (and number (not (or (eql 0) (complex rational)))))
+        ((lvar-subtypep b (and number (not (or (eql 0) (complex rational)))))
          b)))
 
 (defun negate-lvar (x outer-node &key test minus-zero-ignored
@@ -6006,7 +6439,7 @@
                               (cond ((or (float-safe-p)
                                          (loop for arg in args
                                                do
-                                               (if (lvar-csubtypep arg (and number (not (or (eql 0) (complex rational)))))
+                                               (if (lvar-subtypep arg (and number (not (or (eql 0) (complex rational)))))
                                                    (setf good arg)
                                                    (setf all-good nil))
                                                finally (return all-good)))
@@ -6129,7 +6562,7 @@
                             (negate-truncation combination args 'ffloor t))
                            (sin (*)
                             (when (or (float-safe-p)
-                                      (lvar-csubtypep (first args)
+                                      (lvar-subtypep (first args)
                                                       (and number (not (or (eql 0) (complex rational))))))
                               (negate-lvar (first args) test any-branch)))))))))
         (negate-lvar x test any-branch)))))
@@ -6181,12 +6614,25 @@
             (if (minusp (lvar-value y)) ',minus-result ',result))))
   (def * x (%negate x) number)
   (def / x (%negate x) number)
-  (def expt x (/ 1 x) (or exact-number real))  ;; (expt #c(2d0 2d0) 1) doesn't return #c(2d0 2d0)
   ;; These have to respect the float contagion rules
   (def * x (%negate x) double-float (member 1f0 -1f0 1d0 -1d0))
   (def / x (%negate x) double-float (member 1f0 -1f0 1d0 -1d0))
   (def * x (%negate x) float (member 1f0 -1f0))
   (def / x (%negate x) float (member 1f0 -1f0)))
+
+(deftransform expt ((x y) ((or exact-number ;; (expt #c(2d0 2d0) 1) returns #c(2.0000000000000004d0 2.0d0)
+                               real)
+                           (constant-arg (member 1 -1)))
+                    * :node node)
+  (cond ((minusp (lvar-value y))
+         (unless (or
+                  (policy node (= float-accuracy 0))
+                  (csubtypep (single-value-result-type node t)
+                             (specifier-type '(or rational (complex rational)))))
+           (give-up-ir1-transform))
+         '(/ 1 x))
+        (t
+         'x)))
 
 (deftransform + ((x y) (number number) * :node node)
   (let ((floats (or (policy node (zerop float-accuracy))
@@ -6248,6 +6694,35 @@
       (t
        (give-up-ir1-transform))))))
 
+(deftransform - ((x y) (rational rational) * :node node)
+  (cmatch (node)
+    ((:or (- a (- a b))
+          (- (+ a b) a))
+     'b)
+    ((:or (- (- a b) a)
+          (- a (+ a b))
+          (- (- a) (- b a)))
+     ;; TODO: use negate-lvar
+     '(%negate b))
+    ((:or (- (+ a b) (+ a c))
+          (- (- b a) (- c a)))
+     '(- b c))
+    ((- (- a b) (- a c))
+     '(- c b))
+    ((- (+ a b) (- a c))
+     '(+ b c))
+    ((- (- a b) (+ a c))
+     '(%negate (+ b c)))))
+
+(deftransform + ((x y) (rational rational) * :node node)
+  (cmatch (node)
+    ((+ a (- b a))
+     'b)
+    ((+ (- b a) (- a c))
+     '(- b c))
+    ((+ (+ a b) (- c a))
+     '(+ b c))))
+
 ;;; Fold (expt x n) into multiplications for small integral values of
 ;;; N; convert (expt x 1/2) to sqrt.
 (deftransform expt ((x y) (t (constant-arg real)) * :node node)
@@ -6272,12 +6747,12 @@
                     ;; both parts are float
                     `(1+ (* x ,val)))
                    (t (give-up-ir1-transform)))))
-          ((= val 2) '(* x x))
           ((not (or
                  (policy node (= float-accuracy 0))
-                 (csubtypep (single-value-result-type node t)
-                            (specifier-type '(or rational (complex rational))))))
+                 (node-subtypep node (or rational (complex rational)) :asserted t)))
+           (delay-ir1-transform node :constraint)
            (give-up-ir1-transform))
+          ((= val 2) '(* x x))
           ((= val -2) '(/ (* x x)))
           ((= val 3) '(* x x x))
           ((= val 4) '(let ((m (* x x)))
@@ -6311,9 +6786,9 @@
        (error 'division-by-zero)
        ,else))
 
-(deftransform / ((x y) ((constant-arg (eql 0)) integer) *)
+(deftransform / ((x y) ((constant-arg (eql 0)) rational) *)
   "fold zero arg"
-  (check-div-by-zero x  0))
+  `(check-div-by-zero y 0))
 
 (macrolet ((def (name)
              `(deftransform ,name ((x y) ((constant-arg (integer 0 0)) integer)
@@ -6414,16 +6889,21 @@
 (defun transform-constant-char-equal (a b &optional (op 'char=))
   (let ((char (lvar-value b)))
     (if (both-case-p char)
-        (let ((reverse (if (upper-case-p char)
-                           (char-downcase char)
-                           (char-upcase char))))
+        (let ((reverse (cond ((upper-case-p char)
+                              (char-downcase char))
+                             ((lower-case-p char)
+                              (char-upcase char))
+                             (t
+                              ;; Something like #\LATIN_CAPITAL_LETTER_D_WITH_SMALL_LETTER_Z
+                              (return-from transform-constant-char-equal)))))
           `(or (,op ,a ,char)
                (,op ,a ,reverse)))
         `(,op ,a ,char))))
 
 (deftransform char-equal ((a b) (t (constant-arg character)) *
                           :node node)
-  (transform-constant-char-equal 'a b))
+  (or (transform-constant-char-equal 'a b)
+      (give-up-ir1-transform)))
 
 (defun no-case-character-type-p (type)
   (and (typep type 'character-set-type)
@@ -6498,7 +6978,7 @@
 (defun transform-eq-on-words (fun x y)
   (flet ((try-sword (x y x-v y-v)
            (when (not (or (csubtypep (lvar-type x) (specifier-type 'fixnum))
-                          (csubtypep (lvar-type y) (specifier-type 'word))))
+                          (double-word-sized-lvar-p y)))
              `(if (#+64-bit sb-kernel:signed-byte-64-p
                    #-64-bit sb-kernel:signed-byte-32-p
                    ,y-v)
@@ -6506,7 +6986,7 @@
                   nil)))
          (try-word (x y x-v y-v)
            (when (not (or (csubtypep (lvar-type x) (specifier-type 'fixnum))
-                          (csubtypep (lvar-type y) (specifier-type 'sb-vm:signed-word))))
+                          (double-word-sized-lvar-p y)))
              `(if (#+64-bit sb-kernel:unsigned-byte-64-p
                    #-64-bit sb-kernel:unsigned-byte-32-p
                    ,y-v)
@@ -6521,14 +7001,14 @@
       (cond ((and x-swordp (not y-swordp))
              (try-sword x y 'x 'y))
             ((and y-swordp (not x-swordp))
-             (try-sword y y 'y 'x))
+             (try-sword y x 'y 'x))
             (t
              (let ((x-wordp (csubtypep (lvar-type x) (specifier-type 'word)))
                    (y-wordp (csubtypep (lvar-type y) (specifier-type 'word))))
                (cond ((and x-wordp (not y-wordp))
                       (try-word x y 'x 'y))
                      ((and y-wordp (not x-wordp))
-                      (try-word y y 'y 'x))
+                      (try-word y x 'y 'x))
                      ((eq fun 'eql)
                       (let ((x-dfp (csubtypep (lvar-type x) (specifier-type 'double-float)))
                             (y-dfp (csubtypep (lvar-type y) (specifier-type 'double-float))))
@@ -6595,6 +7075,15 @@
       ((transform-eq-on-words 'eq x y))
       (t (give-up-ir1-transform)))))
 
+(deftransform eq ((x y) (t (constant-arg t)) * :node node :important nil)
+  (cmatch (node)
+    ;; (eq (aref #(:a :b :c) n) :a) => (eq n 0)
+    ((eq (aref (:constant a simple-array) i) (:constant c))
+     (let ((p (position c a :test #'eq)))
+       (when (and p
+                  (not (position c a :start (1+ p) :test #'eq)))
+         `(eq i ,p))))))
+
 ;;; This is similar to SIMPLE-EQUALITY-TRANSFORM, except that we also
 ;;; try to convert to a type-specific predicate or EQ:
 ;;; -- If both args are characters, convert to CHAR=. This is better than
@@ -6623,7 +7112,7 @@
             (csubtypep y-type char-type))
        '(char= x y))
       ((or (eq-comparable-type-p x-type) (eq-comparable-type-p y-type))
-       '(eq y x))
+       '(eq x y))
       ((transform-eq-on-words 'eql x y))
       (t
        (give-up-ir1-transform)))))
@@ -6744,96 +7233,6 @@
                     (type-difference y a-y))))))
     (values x y)))
 
-(defun transform-array-dimensions-equal (x y node &optional equalp)
-  (let ((x-ok (almost-immediately-used-p x nil :flushable t))
-        (y-ok (almost-immediately-used-p y nil :flushable t)))
-    (or (combination-match (:node node)
-            (equal (array-dimensions x) (array-dimensions y))
-          (when (and (or x-ok
-                         (csubtypep (lvar-type x) (specifier-type 'simple-array)))
-                     (or y-ok
-                         (csubtypep (lvar-type y) (specifier-type 'simple-array))))
-            (extract-lvar-n x 1 node)
-            (extract-lvar-n y 1 node)
-            `(array-dimensions-equal x y)))
-        (if equalp
-            (combination-match (:node node)
-                (equal (array-dimensions a) (:constant b))
-              (when (and (proper-list-p b)
-                         (every #'integerp b)
-                         (or x-ok
-                             (csubtypep (lvar-type a) (specifier-type 'simple-array))))
-                (extract-lvar-n a 1 node)
-                `(array-dimensions-equal-list x y)))
-            (combination-match (:node node)
-                (equal (array-dimensions a) *)
-              (when (or (if rotated y-ok x-ok)
-                        (csubtypep (lvar-type a) (specifier-type 'simple-array)))
-                (extract-lvar-n a 1 node)
-                (if rotated
-                    `(array-dimensions-equal-list y x)
-                    `(array-dimensions-equal-list x y))))))))
-
-(deftransform array-dimensions-equal ((array1 array2) (vector vector))
-  `(= (array-total-size array1) (array-total-size array2)))
-
-(deftransform array-dimensions-equal-list ((array list) * * :node node)
-  (or (combination-match (:node node)
-          (array-dimensions-equal-list * (array-dimensions y))
-        (when (or (almost-immediately-used-p list nil :flushable t)
-                  (csubtypep (lvar-type y) (specifier-type 'simple-array)))
-          (extract-lvar-n y 1 node)
-          `(array-dimensions-equal array list)))
-      (when (constant-lvar-p list)
-        (let ((list (lvar-value list)))
-          (when (typep list '(cons integer null))
-            `(and (vectorp array)
-                  (= (array-total-size array) ,(car list))))))
-      (let ((spliced (splice-fun-args list 'list nil)))
-        (when spliced
-          (let* ((rank (length spliced))
-                 (dims (make-gensym-list rank)))
-            `(lambda (array ,@dims)
-               (and (eql (array-rank array) ,rank)
-                    ,@(loop for i from 0
-                            for dim in dims
-                            collect `(eql (array-dimension array ,i) ,dim)))))))
-      (give-up-ir1-transform)))
-
-(defun array-dimensions-equal-deriver (dims1 dims2)
-  (when (and (listp dims1)
-             (listp dims2))
-    (if (= (length dims1)
-           (length dims2))
-        (let ((no* t))
-          (or (loop for dim1 in dims1
-                    for dim2 in dims2
-                    do
-                    (cond ((or (eq dim1 '*)
-                               (eq dim2 '*))
-                           (setf no* nil))
-                          ((/= dim1 dim2)
-                           (return (specifier-type 'null)))))
-              (and no*
-                   (specifier-type 't))))
-        (specifier-type 'null))))
-
-(defoptimizer (array-dimensions-equal derive-type) ((array1 array2) node)
-  (let* ((array1-type (lvar-conservative-type array1))
-         (array2-type (lvar-conservative-type array2))
-         (dims1 (array-type-dimensions-or-give-up array1-type nil))
-         (dims2 (array-type-dimensions-or-give-up array2-type nil)))
-    (array-dimensions-equal-deriver dims1 dims2)))
-
-(defoptimizer (array-dimensions-equal-list derive-type) ((array list) node)
-  (when (constant-lvar-p list)
-    (let ((dims2 (lvar-value list)))
-      (when (and (proper-list-p dims2)
-                 (every #'integerp dims2))
-        (let* ((array-type (lvar-conservative-type array))
-               (dims1 (array-type-dimensions-or-give-up array-type nil)))
-          (array-dimensions-equal-deriver dims1 dims2))))))
-
 ;;; similarly to the EQL transform above, we attempt to constant-fold
 ;;; or convert to a simpler predicate: mostly we have to be careful
 ;;; with strings and bit-vectors.
@@ -6871,7 +7270,6 @@
       (cond ((same-leaf-ref-p x y) t)
             ((array-type-dimensions-mismatch x-type y-type)
              nil)
-            ((transform-array-dimensions-equal x y node))
             ((unroll-constant x 'y))
             ((unroll-constant y 'x))
             ((unroll-list x 'x 'y))
@@ -7003,6 +7401,19 @@
                                              always (equal-comparison-p (pop cdr)))
                                        (equal-comparison-p cdr))))))
                         `(equal x y))))))
+           ;; (equalp (the (array fixnum) x) #(1 t)) => nil
+           (constant-array-mismatch (x-type const)
+             (when (constant-lvar-p const)
+               (let ((et (type-array-element-type (type-intersection x-type
+                                                                     (specifier-type 'array)))))
+                 (unless (or (eq et *wild-type*)
+                             (eq et *universal-type*))
+                   (let ((const (lvar-value const)))
+                     (when (typep const '(and array (not (array nil))))
+                       (loop for i below (if (vectorp const)
+                                             (length const)
+                                             (array-total-size const))
+                             thereis (not (ctypep (row-major-aref const i) et)))))))))
            ;; (equalp x (list y))
            ;; (equalp x (cons car cdr))
            (unroll-list (lvar x y)
@@ -7019,9 +7430,10 @@
       (cond ((same-leaf-ref-p x y) t)
             ((array-type-dimensions-mismatch x-type y-type)
              nil)
-            ((transform-array-dimensions-equal x y node t))
             ((unroll-constant x 'y y-type))
             ((unroll-constant y 'x x-type))
+            ((constant-array-mismatch x-type y)
+             nil)
             ((unroll-list x 'x 'y))
             ((unroll-list y 'y 'x))
             (t
@@ -7446,9 +7858,9 @@
 ;;; Do a check for fixnum and a fixnum comparison if the range is
 ;;; already restricted to a fixnum on one side.
 (macrolet ((def (name x y type-x type-y check-range &optional non-fixnum)
+               (declare (ignorable non-fixnum))
                `(deftransform ,name ((,x ,y) (,type-x ,type-y) * :node node :important nil)
-                  (cond ((or (csubtypep (lvar-type i) (specifier-type 'word))
-                             (csubtypep (lvar-type i) (specifier-type 'sb-vm:signed-word)))
+                  (cond ((double-word-sized-lvar-p i)
                          (give-up-ir1-transform))
                         (t
                          ;; Give the range-transform optimizers a chance to trigger.
@@ -7524,193 +7936,178 @@
 (make-defs ((($fun $offset-x $offset-y)
              (< -1 1)
              (> 1 -1)))
-  (deftransform $fun ((x y) (integer integer) * :important nil)
-    (or
-     (combination-case x
-       ((- +) (* constant)
-        (let ((c (funcall name (lvar-value (second args)))))
-          (when (= c $offset-x)
-            (splice-fun-args x name #'first)
-            `($fun= x y)))))
-     (combination-case y
-       ((- +) (* constant)
-        (let ((c (funcall name (lvar-value (second args)))))
-          (when (= c $offset-y)
-            (splice-fun-args y name #'first)
-            `($fun= x y)))))
-     (give-up-ir1-transform))))
+  (deftransform $fun ((x y) (integer integer) * :node node :important nil)
+    (cmatch (node)
+      ((:* ((:or + - :name fun) x (:constant c)) y)
+       (when (= (funcall fun c) $offset-x)
+         `($fun= x y)))
+      ((:* x ((:or + - :name fun) y (:constant c)))
+       (when (= (funcall fun c) $offset-y)
+         `($fun= x y))))))
 
 ;;; (< (+/- x cosntant1) constant2)
 (make-defs (($fun < > eql))
   (deftransform $fun ((x y) (rational (constant-arg rational)) * :important nil)
-    (or (combination-case x
-          ((- +) (* constant)
-           (let ((constant (- (lvar-value y)
-                              (funcall name (lvar-value (second args))))))
-             (splice-fun-args x name #'first)
-             `($fun x ,constant)))
-          (- (constant *)
-           (let ((constant (- (lvar-value (first args)) (lvar-value y))))
-             (splice-fun-args x name #'second)
-             `($fun ,constant x)))
-          (- (* *)
-           (when (and (zerop (lvar-value y))
-                      (splice-fun-args x name 2 nil))
-             `(lambda (x y c)
-                (declare (ignore c))
-                ($fun x y))))
-          (%negate (*)
-           (let ((constant (- (lvar-value y))))
-             (splice-fun-args x name #'first)
-             `($fun ,constant x)))
-          (/ (* constant)
-           (let* ((y (lvar-value y))
-                  (b (lvar-value (second args)))
-                  (m (* y b)))
-             (when (and (integerp m)
-                        (not (eql b 0)))
-               (aver (splice-fun-args x name #'first nil))
-               (cond ($when
-                      (member '$fun '(< >))
-                      ((minusp b)
-                       `($fun ,m x)))
-                     (t
-                      `($fun x ,m))))))
-          ($when (eq '$fun '<)
-           (/ (* (type (not (eql 0))))
-              (when (zerop (lvar-value y))
-                (destructuring-bind (a b) args
-                  (declare (ignore a))
-                  (cond ((csubtypep (lvar-type b) (specifier-type '(rational 0)))
-                         (aver (splice-fun-args x name #'first nil))
-                         `($fun x 0))
-                        ((csubtypep (lvar-type b) (specifier-type '(rational * 0)))
-                         (aver (splice-fun-args x name #'first nil))
-                         `($fun 0 x)))))))
-          ($when (member '$fun '(> <))
-           (truncate
-            (* constant)
-            (let* ((y (lvar-value y))
-                   (b (lvar-value (second args))))
-              (when (and (integerp y)
-                         (integerp b)
-                         (/= b 0))
-               (multiple-value-bind (op m)
-                   ($if (eq '$fun '>)
-                        (if (>= b 0)
-                            (if (>= y 0)
-                                (values '>= (* b (1+ y)))
-                                (values '> (* b y)))
-                            (if (>= y 0)
-                                (values '<= (* b (1+ y)))
-                                (values '< (* b y))))
-                        (if (> b 0)
-                            (if (<= y 0)
-                                (values '<= (* b (1- y)))
-                                (values '< (* b y)))
-                            (if (<= y 0)
-                                (values '>= (* b (1- y)))
-                                (values '> (* b y)))))
+    (let ((y (lvar-value y)))
+      (or (combination-case x
+            ((- +) (* constant)
+             (let ((constant (- y
+                                (funcall name (lvar-value (second args))))))
+               (splice-fun-args x name #'first)
+               `($fun x ,constant)))
+            (- (constant *)
+             (let ((constant (- (lvar-value (first args)) y)))
+               (splice-fun-args x name #'second)
+               `($fun ,constant x)))
+            (- (* *)
+             (when (and (zerop y)
+                        (splice-fun-args x name 2 nil))
+               `(lambda (x y c)
+                  (declare (ignore c))
+                  ($fun x y))))
+            (%negate (*)
+             (let ((constant (- y)))
+               (splice-fun-args x name #'first)
+               `($fun ,constant x)))
+            (/ (* constant)
+             (let* ((b (lvar-value (second args)))
+                    (m (* y b)))
+               (when (and (integerp m)
+                          (not (eql b 0)))
                  (aver (splice-fun-args x name #'first nil))
-                 `(,op x ,m))))))
-          ((ash *) (* constant)
-           (block nil
-             (let* ((constant (lvar-value (second args)))
-                    (multiplier (if (eq name 'ash)
-                                    (ash 1 (if (typep constant '(mod 4096))
-                                               constant
-                                               (return)))
-                                    constant)))
-               (unless (zerop multiplier)
-                 (let* ((constant (/ (lvar-value y) multiplier))
-                        (arg1 'x)
-                        (arg2 constant))
-                   (when (minusp multiplier)
-                     (rotatef arg1 arg2))
-                   (splice-fun-args x name #'first)
-                   (cond ((or (integerp constant)
-                              (csubtypep (lvar-type x) (specifier-type 'integer)))
-                          `($fun ,arg1 ,arg2))
-                         (t
-                          ;; Do the fixnum case here, (two-arg< fixnum ratio)
-                          ;; is more expensive than an extra multiplication.
-                          `(if (fixnump x)
-                               ($fun ,arg1 ,arg2)
-                               ($fun ,arg1 ,arg2)))))))))
-          ;; (< (* x positive/negative) 0) => (< x 0)
-          (* (* *)
-           (when (zerop (lvar-value y))
-             (flet ((try (a nth)
-                      (cond ((csubtypep (lvar-type a) (specifier-type '(rational (0))))
-                             (aver (splice-fun-args x name nth nil))
-                             `($fun x 0))
-                            ((csubtypep (lvar-type a) (specifier-type '(rational * (0))))
-                             (aver (splice-fun-args x name nth nil))
-                             `($fun 0 x)))))
-               (destructuring-bind (a b) args
-                 (or (try a #'second)
-                     (try b #'first))))))
-          (ash (* (type unsigned-byte))
-           (when (zerop (lvar-value y))
-             (aver (splice-fun-args x name #'first nil))
-             `($fun x 0)))
-          ;; Some operations preserve the sign bit
-          ($when (eq '$fun '<)
-           (ash (* *)
-                ;; Shifting anywhere doesn't change the sign bit
-                (when (zerop (lvar-value y))
-                  (aver (splice-fun-args x name #'first nil))
-                  `($fun x 0)))
-           (floor (* (type (rational (0))))
-                  (when (zerop (lvar-value y))
+                 (cond ($when
+                        (member '$fun '(< >))
+                        ((minusp b)
+                         `($fun ,m x)))
+                       (t
+                        `($fun x ,m))))))
+            ($when (eq '$fun '<)
+             (/ (* (type (not (eql 0))))
+                (when (zerop y)
+                  (destructuring-bind (a b) args
+                    (declare (ignore a))
+                    (cond ((csubtypep (lvar-type b) (specifier-type '(rational 0)))
+                           (aver (splice-fun-args x name #'first nil))
+                           `($fun x 0))
+                          ((csubtypep (lvar-type b) (specifier-type '(rational * 0)))
+                           (aver (splice-fun-args x name #'first nil))
+                           `($fun 0 x)))))))
+            ($when (member '$fun '(> <))
+             (truncate
+              (* constant)
+              (let* ((b (lvar-value (second args))))
+                (when (and (integerp y)
+                           (integerp b)
+                           (/= b 0))
+                  (multiple-value-bind (op m)
+                      ($if (eq '$fun '>)
+                           (if (>= b 0)
+                               (if (>= y 0)
+                                   (values '>= (* b (1+ y)))
+                                   (values '> (* b y)))
+                               (if (>= y 0)
+                                   (values '<= (* b (1+ y)))
+                                   (values '< (* b y))))
+                           (if (> b 0)
+                               (if (<= y 0)
+                                   (values '<= (* b (1- y)))
+                                   (values '< (* b y)))
+                               (if (<= y 0)
+                                   (values '>= (* b (1- y)))
+                                   (values '> (* b y)))))
                     (aver (splice-fun-args x name #'first nil))
-                    `($fun x 0)))))
-        (give-up-ir1-transform))))
+                    `(,op x ,m))))))
+            ((ash *) (* constant)
+             (block nil
+               (let* ((constant (lvar-value (second args)))
+                      (multiplier (if (eq name 'ash)
+                                      (ash 1 (if (typep constant '(mod 4096))
+                                                 constant
+                                                 (return)))
+                                      constant)))
+                 (unless (zerop multiplier)
+                   (let* ((constant (/ y multiplier))
+                          (arg1 'x)
+                          (arg2 constant))
+                     (when (minusp multiplier)
+                       (rotatef arg1 arg2))
+                     (splice-fun-args x name #'first)
+                     (cond ((or (integerp constant)
+                                (csubtypep (lvar-type x) (specifier-type 'integer)))
+                            `($fun ,arg1 ,arg2))
+                           (t
+                            ;; Do the fixnum case here, (two-arg< fixnum ratio)
+                            ;; is more expensive than an extra multiplication.
+                           `(if (fixnump x)
+                                ($fun ,arg1 ,arg2)
+                                ($fun ,arg1 ,arg2)))))))))
+            ;; (< (* x positive/negative) 0) => (< x 0)
+            (* (* *)
+             (when (zerop y)
+               (flet ((try (a nth)
+                        (cond ((csubtypep (lvar-type a) (specifier-type '(rational (0))))
+                               (aver (splice-fun-args x name nth nil))
+                               `($fun x 0))
+                              ((csubtypep (lvar-type a) (specifier-type '(rational * (0))))
+                               (aver (splice-fun-args x name nth nil))
+                               `($fun 0 x)))))
+                 (destructuring-bind (a b) args
+                   (or (try a #'second)
+                       (try b #'first))))))
+            (ash (* (type unsigned-byte))
+             (when (zerop y)
+               (aver (splice-fun-args x name #'first nil))
+               `($fun x 0)))
+            ;; Some operations preserve the sign bit
+            ($when (eq '$fun '<)
+             (ash (* *)
+                  ;; Shifting anywhere doesn't change the sign bit
+                  (when (zerop y)
+                    (aver (splice-fun-args x name #'first nil))
+                    `($fun x 0)))
+             (floor (* (type (rational (0))))
+                    (when (zerop y)
+                      (aver (splice-fun-args x name #'first nil))
+                      `($fun x 0))))
+            ($when (eq '$fun '>)
+             (abs *
+                  (splice-fun-args x name 1)
+                  `(if (> x ,y)
+                       t
+                       (< x ,(- y)))))
+            ($when (eq '$fun '<)
+             (abs *
+                  (splice-fun-args x name 1)
+                  (if (and (= y 1)
+                           (lvar-subtypep x integer))
+                      `(= x 0)
+                      `(if (< x ,y)
+                           (> x ,(- y)))))))
+          (give-up-ir1-transform)))))
 
 (make-defs (($fun = eq eql))
   (deftransform $fun ((x y) (real (constant-arg real)) * :node node :important nil)
-    (or (combination-case x
-          (abs ((type real))
-           (let ((y (lvar-value y)))
-             (cond (($if (eq '$fun '=)
-                         (= y 0)
-                         (eql y 0))
-                    (splice-fun-args x name 1)
-                    nil)
-                   ((and (/= y 0)
-                         (not (or (csubtypep (lvar-type (first args)) (specifier-type 'single-float))
-                                  (csubtypep (lvar-type (first args)) (specifier-type 'double-float))
-                                  (word-sized-lvar-p (first args)))))
-                    (delay-ir1-transform node :ir1-phases)
-                    (splice-fun-args x name 1)
-                    `(if ($fun x ,y)
-                         t
-                         ($fun x ,(- y))))))))
-        (give-up-ir1-transform))))
+    (cmatch (node)
+      (($fun (abs (:type real x)) (:constant y))
+       (cond (($if (eq '$fun '=)
+                   (= y 0)
+                   (eql y 0))
+              `($fun x ,y))
+             ((and (plusp y)
+                   (not (float-lvar-p x)))
+              (unless (lvar-subtypep x rational) ;; undo if there's ever an ABS vop for integers
+                (delay-ir1-transform node :ir1-phases))
+              `(if ($fun x ,y)
+                   t
+                   ($fun x ,(- y)))))))))
 
 (deftransform > ((x y) (real (constant-arg (real 0 0))) * :node node :important nil)
-  (or (unless (and (policy node (plusp float-accuracy))
-                   (types-equal-or-intersect (lvar-type x) (specifier-type 'float)))
-        (combination-case x
-          (abs (*)
-           (splice-fun-args x name 1)
-           `(not (= x ,(lvar-value y))))))
-      (give-up-ir1-transform)))
-
-(defun word-sized-type-p (type)
-  (or (csubtypep type (specifier-type 'word))
-      (csubtypep type (specifier-type 'sb-vm:signed-word))))
-
-(defun word-sized-lvar-p (lvar)
-  (word-sized-type-p (lvar-type lvar)))
-
-(defun single-value-result-type (node &optional asserted)
-  (single-value-type (if asserted
-                         (node-asserted-type node)
-                         (node-derived-type node))))
-
-(defun word-sized-result-p (node &optional asserted)
-  (word-sized-type-p (single-value-result-type node asserted)))
+  (when (and (policy node (plusp float-accuracy))
+             (lvar-intersectp x float))
+    (give-up-ir1-transform))
+  (cmatch (node)
+    ((> (abs x) (:constant c))
+     `(not (= x ,c)))))
 
 (defun word-interval-p (interval)
   (let ((low (interval-low interval))
@@ -7758,7 +8155,7 @@
            (setf mc1 (lvar-value (second args))))
           (ash (* constant)
            (let ((c (lvar-value (second args))))
-             (when (plusp c)
+             (when (typep c `(integer 0 ,+left-shift-derive-type-cutoff+))
                (setf mc1 (ash 1 c))))))
         (or (cond (c1
                    (let* (arg2
@@ -8030,51 +8427,52 @@
          (give-up-ir1-transform))))
 
 (defun derive-gcd (args)
-  (let ((min)
-        (max)
-        (includes-zero t)
-        unbounded
-        primes)
-    (loop for arg in args
-          for type = (lvar-type arg)
-          do (multiple-value-bind (low high) (integer-type-numeric-bounds type)
-               (let ((zero (types-equal-or-intersect type (specifier-type '(eql 0)))))
-                 (unless zero
-                   (setf includes-zero nil))
-                 (cond ((not (and low high))
-                        (setf unbounded t))
-                       ((and (= (abs low) 1)
-                             (= (abs high) 1)
-                             (not zero))
-                        (return-from derive-gcd (specifier-type '(eql 1))))
-                       #-sb-xc-host
-                       ((and (= low high)
-                             (typep (abs low)
-                                    `(integer 0
-                                              ,(min (expt 2 32)
-                                                    most-positive-fixnum)))
-                             ;; Get some extra points
-                             (positive-primep (abs low)))
-                        (pushnew (abs low) primes))))
-               (cond (unbounded)
-                     (min
-                      (setf min (min min low)
-                            max (max max high)))
-                     (t
-                      (setf min low
-                            max high)))))
-    (cond ((not primes)
-           (make-numeric-type 'integer (if includes-zero
-                                           0
-                                           1)
-                              (unless unbounded
-                                (max (abs min)
-                                     (abs max)))))
-          ((cdr primes)
-           (specifier-type '(eql 1)))
-          (t
-           (type-union (specifier-type '(eql 1))
-                       (make-numeric-type 'eql (car primes)))))))
+  (when args
+    (let ((min)
+          (max)
+          (includes-zero t)
+          unbounded
+          primes)
+      (loop for arg in args
+            for type = (lvar-type arg)
+            do (multiple-value-bind (low high) (integer-type-numeric-bounds type)
+                 (let ((zero (types-equal-or-intersect type (specifier-type '(eql 0)))))
+                   (unless zero
+                     (setf includes-zero nil))
+                   (cond ((not (and low high))
+                          (setf unbounded t))
+                         ((and (= (abs low) 1)
+                               (= (abs high) 1)
+                               (not zero))
+                          (return-from derive-gcd (specifier-type '(eql 1))))
+                         #-sb-xc-host
+                         ((and (= low high)
+                               (typep (abs low)
+                                      `(integer 0
+                                                ,(min (expt 2 32)
+                                                      most-positive-fixnum)))
+                               ;; Get some extra points
+                               (positive-primep (abs low)))
+                          (pushnew (abs low) primes))))
+                 (cond (unbounded)
+                       (min
+                        (setf min (min min low)
+                              max (max max high)))
+                       (t
+                        (setf min low
+                              max high)))))
+      (cond ((not primes)
+             (make-numeric-type 'integer (if includes-zero
+                                             0
+                                             1)
+                                (unless unbounded
+                                  (max (abs min)
+                                       (abs max)))))
+            ((cdr primes)
+             (specifier-type '(eql 1)))
+            (t
+             (type-union (specifier-type '(eql 1))
+                         (make-numeric-type 'eql (car primes))))))))
 
 (defoptimizer (gcd derive-type) ((&rest args))
   (derive-gcd args))
@@ -8209,8 +8607,11 @@
                                         (rational x)))
                                     (%rational (bound)
                                       (typecase bound
-                                        (cons (list (%%rational (car bound))))
                                         (null nil)
+                                        (cons
+                                         (let ((bound (%%rational (car bound))))
+                                           (when bound
+                                             (list bound))))
                                         (t (%%rational bound)))))
                              (make-numeric-type
                               'rational
@@ -8225,8 +8626,11 @@
                                         (rationalize x)))
                                     (%rationalize (bound)
                                       (typecase bound
-                                        (cons (list (%%rationalize (car bound))))
                                         (null nil)
+                                        (cons
+                                         (let ((bound (%%rationalize (car bound))))
+                                           (when bound
+                                             (list bound))))
                                         (t (%%rationalize bound)))))
                              (make-numeric-type
                               'rational
@@ -8291,8 +8695,8 @@
                       ;; might modify the list destructively, the using the context
                       ;; isn't good anywhere else either.
                       (lvar-fun-is (combination-fun dest)
-                                   '(%rest-values %rest-ref %rest-length
-                                     %rest-null %rest-true %rest-listify))
+                                   '(%rest-values %rest-ref %rest-kw-arg %rest-length
+                                     %rest-null %rest-true %rest-listify %rest-elt))
                       ;; If the home lambda is different and isn't DX, it might
                       ;; escape -- in which case using the more context isn't safe.
                       (dx-node-p dest))))
@@ -8346,12 +8750,10 @@
         (bug "no &REST context for FAST-REST-NTH"))))
 
 (define-source-transform elt (seq n)
-  (if (policy *lexenv* (= safety 3))
-      (values nil t)
-      (multiple-value-bind (context count) (possible-rest-arg-context seq)
-        (if context
-            `(%rest-ref ,n ,seq ,context ,count)
-            (values nil t)))))
+  (multiple-value-bind (context count) (possible-rest-arg-context seq)
+    (if context
+        `(%rest-elt ,n ,seq ,context ,count)
+        (values nil t))))
 
 ;;; CAxR -> %REST-REF
 (defun source-transform-car (list nth)
@@ -8409,44 +8811,85 @@
                   (type-union list vector)
                   list))))))))
 
-;;; Optimize (zerop (length sequence))
-(defoptimizer (length optimizer) ((sequence) node)
-  (when (and (policy node (< safety 3)) ;; signaling errors for improper lists
-             (csubtypep (lvar-type sequence) (specifier-type '(or vector list)))
-             (not (csubtypep (lvar-type sequence) (specifier-type 'vector))))
-    (let ((dest (node-dest node)))
-      (cond ((and (combination-matches 'eq '(* 0) dest)
-                  (when (splice-fun-args (first (combination-args dest))
-                                         'length 1 nil)
-                    (transform-call dest
-                                    `(lambda (sequence zero)
-                                       (declare (ignore zero))
-                                       (if (listp sequence)
-                                           (eq sequence nil)
-                                           (eq (length (truly-the vector sequence)) 0)))
-                                    'length-optimizer-optimizer)
-                    t)))
-            ((and (combination-matches '> '(* 0) dest)
-                  (when (splice-fun-args (first (combination-args dest))
-                                         'length 1 nil)
-                    (transform-call dest
-                                    `(lambda (sequence zero)
-                                       (declare (ignore zero))
-                                       (if (listp sequence)
-                                           (not (eq sequence nil))
-                                           (> (length (truly-the vector sequence)) 0)))
-                                    'length-optimizer-optimizer)
-                    t)))
-            (t
-             (delay-ir1-optimizer node :constraint))))))
-
 (deftransform length ((sequence) * * :node node)
-  (let ((args (splice-fun-args sequence 'remove-duplicates nil nil)))
-    (cond (args
-           (make-transform-lambda 'sb-impl::length-remove-duplicates args))
-          (t
-           (make-transform-lambda 'sb-impl::length-delete-duplicates
-                                  (splice-fun-args sequence 'delete-duplicates nil))))))
+  (when (and (policy node (< safety 3)) ;; signaling errors for improper lists
+             (lvar-subtypep sequence (or vector list))
+             (not (lvar-subtypep sequence vector)))
+    (cmatch (node)
+      (((:or eq eql =) (:immediately (:this sequence)) 0)
+       `(if (listp sequence)
+            (eq sequence nil)
+            (eq (length (truly-the vector sequence)) 0)))
+      ((> (:immediately (:this sequence)) 0)
+       `(if (listp sequence)
+            (not (eq sequence nil))
+            (> (length (truly-the vector sequence)) 0)))
+      (t nil)))
+  (when (and (policy node (< safety 3))
+             (lvar-subtypep sequence list))
+    (flet ((two-lists (op)
+             `(let ((l1 sequence)
+                    (l2 other))
+                (declare (type list l1 l2))
+                (loop
+                  (when (null l1)
+                    (return ,(ecase op
+                               ((= eql eq >=) '(null l2))
+                               (<= t)
+                               (< '(not (null l2)))
+                               (> nil))))
+                  (when (null l2)
+                    (return ,(ecase op
+                               ((= eql eq < <=) nil)
+                               ((> >=) t))))
+                  (setf l1 (cdr (truly-the cons l1))
+                        l2 (cdr (truly-the cons l2))))))
+           (constant-range (low high)
+             (let ((low (max 0 low))
+                   (limit (cond ((policy node (and (= speed 3) (= space 0)))
+                                 *extreme-nthcdr-open-code-limit*)
+                                ((policy node (or (zerop safety) (> speed space)))
+                                 *default-nthcdr-open-code-limit*)
+                                (t 3))))
+               (when (and high (> high most-positive-fixnum))
+                 (setf high nil))
+               (cond ((or (> low most-positive-fixnum)
+                          (and high (> low high)))
+                      :nil)
+                     ((null high)
+                      (cond ((zerop low) t)
+                            ((<= (1- low) limit)
+                             `(not (endp (nthcdr ,(1- low) sequence))))))
+                     ((zerop low)
+                      (when (<= high limit)
+                        `(endp (nthcdr ,high sequence))))
+                     ((<= low limit)
+                      `(let ((tail (nthcdr ,(1- low) sequence)))
+                         (and (not (endp tail))
+                              (endp (cdr (truly-the cons tail))))))))))
+      (cmatch (node)
+        (((:or = eql eq :name op) (:immediately (:this sequence)) (:immediately (length (:type list other))))
+         (two-lists op))
+        (((:or < <= > >= :name op) (:immediately (:this sequence)) (:immediately (length (:type list other))))
+         (two-lists op))
+        (((:or = eql eq) (:immediately (:this sequence)) (:constant n integer))
+         (constant-range n n))
+        (((:or < <= > >= :name op) (:immediately (:this sequence)) (:constant n integer))
+         (ecase op
+           (<  (constant-range 0 (1- n)))
+           (<= (constant-range 0 n))
+           (>  (constant-range (1+ n) nil))
+           (>= (constant-range n nil))))
+        (t nil))))
+  (delay-ir1-transform node :ir1-phases)
+  (cmatch (node)
+    ((length (:immediately (remove-duplicates &rest args)))
+     `(sb-impl::length-remove-duplicates ,@args))
+    ((length (:immediately (delete-duplicates &rest args)))
+     (delay-ir1-transform node :ir1-phases)
+     `(sb-impl::length-delete-duplicates ,@args))
+    ((length (:immediately (intersection &rest args)))
+     `(sb-impl::length-intersection ,@args))))
 
 ;;; ENDP, NULL and NOT -> %REST-NULL
 ;;;
@@ -8478,6 +8921,18 @@
          `(%more-arg context n))
         (t
          `(and (< (the index n) count) (%more-arg context n)))))
+
+(deftransform %rest-elt ((n list context count &optional length-checked-p))
+  (cond ((not (rest-var-more-context-ok list))
+         `(elt-list list n))
+        ((and length-checked-p
+              (constant-lvar-p length-checked-p)
+              (lvar-value length-checked-p))
+         `(%more-arg context n))
+        (t
+         `(if (< (the index n) count)
+              (%more-arg context n)
+              (sb-impl::signal-index-too-large-error nil n count)))))
 
 (deftransform %rest-length ((list context count))
   (if (rest-var-more-context-ok list)
@@ -8879,10 +9334,26 @@
                        (constant-cons-type (lvar-type type)))
                  (when constant
                    (handle-constant type)))
-               (combination-match type ((:or list list*) (:constant type) &rest *)
-                 (case type
-                   ((array simple-array vector)
-                    (specifier-type type))))
+               (cmatch (type :transform nil)
+                 (((:or list list* :name name)
+                   (:constant type (member array simple-array vector)) * (:constant dims))
+                  (let* ((dims (if (eq name 'list*)
+                                   (when (consp dims)
+                                     (car dims))
+                                   dims))
+                         (dims (if (eq type 'vector)
+                                   (list dims)
+                                   dims)))
+                    (if (and dims
+                             (array-dimensions-specifier-p dims))
+                        (make-array-type dims
+                                         :element-type *wild-type*
+                                         :complexp (unless (eq type 'simple-array)
+                                                     :maybe))
+                        (specifier-type type))))
+                 (((:or list list*)
+                   (:constant type (member array simple-array vector)) &rest)
+                  (specifier-type type)))
                (and (member-type-p (lvar-type type))
                     (let ((types (mapcar #'handle-constant (member-type-members (lvar-type type)))))
                       (unless (member nil types)
@@ -8907,27 +9378,78 @@
                                       (type-union type (specifier-type 'sequence))))
                                  ((not (types-equal-or-intersect type (specifier-type '(or number sequence symbol))))
                                   type))))
-               (cases
-                float (or float (complex float))
-                integer (or integer float (complex float))
-                ratio (or ratio float (complex float))
-                rational (or rational float (complex float))
-                complex complex
-                null (or null (simple-array * (0)) extended-sequence)
-                cons (or cons function (simple-array * (*)) extended-sequence)
-                (and (simple-array * (*)) (not (string 1))) (or (simple-array * (*)) list extended-sequence)
-                (simple-array * (*)) (or (simple-array * (*)) list extended-sequence character)
-                (and vector (not string)) sequence
-                vector (or sequence character)
-                (and array (not vector)) type
-                (and simple-array (not (string 1))) (or simple-array list extended-sequence)
-                simple-array (or simple-array list extended-sequence character)
-                (and array (not string)) (or sequence array)
-                array (or sequence array character)
-                (and symbol (not null)) (or (and symbol (not null)) function character)
-                symbol (or symbol (simple-array * (0)) extended-sequence function character)
-                sequence sequence)))
+               (if (and (array-type-p type)
+                        (not (array-type-complexp type))
+                        (typep (array-type-dimensions type) '(cons fixnum null)))
+                   (let ((length (car (array-type-dimensions type)))
+                         (et (array-type-specialized-element-type type)))
+                     (type-union (specifier-type 'sb-kernel:extended-sequence)
+                                 (cond ((> length 1)
+                                        (specifier-type 'cons))
+                                       ((= length 1)
+                                        (if (or (eq et *wild-type*)
+                                                (csubtypep et (specifier-type 'character)))
+                                            (specifier-type '(or cons character))
+                                            (specifier-type 'cons)))
+                                       (t
+                                        (specifier-type 'list)))
+                                 (make-array-type (array-type-dimensions type)
+                                                  :element-type *wild-type*
+                                                  :complexp nil)))
+                   (cases
+                    float (or float (complex float))
+                    integer (or integer float (complex float))
+                    ratio (or ratio float (complex float))
+                    rational (or rational float (complex float))
+                    complex complex
+                    null (or null (simple-array * (0)) extended-sequence)
+                    cons (or cons function (simple-array * (*)) extended-sequence)
+                    (and (simple-array * (*)) (not (string 1))) (or (simple-array * (*)) list extended-sequence)
+                    (simple-array * (*)) (or (simple-array * (*)) list extended-sequence character)
+                    (and vector (not string)) sequence
+                    vector (or sequence character)
+                    (and array (not vector)) type
+                    (and simple-array (not (string 1))) (or simple-array list extended-sequence)
+                    simple-array (or simple-array list extended-sequence character)
+                    (and array (not string)) (or sequence array)
+                    array (or sequence array character)
+                    (and symbol (not null)) (or (and symbol (not null)) function character)
+                    symbol (or symbol (simple-array * (0)) extended-sequence function character)
+                    sequence sequence))))
            :numeric nil)))
+    ;; Exclude some types if they are excluded from the input value
+    (let ((value (lvar-type value))
+          (exclude nil))
+      (macrolet ((cases (&body cases)
+                   `(progn
+                      ,@(loop for (exclude excluded) on cases by #'cddr
+                              collect `(unless (types-equal-or-intersect (specifier-type ',exclude) value)
+                                         (setf exclude
+                                               (if exclude
+                                                   (type-union exclude (specifier-type ',excluded))
+                                                   (specifier-type ',excluded))))))))
+        (unless (or (eq value *universal-type*)
+                    (opaque-type-p value))
+          (let* ((negated (type-negation value))
+                 (not-rational (type-intersection negated (specifier-type 'rational))))
+            (unless (eq not-rational *empty-type*)
+              (setf exclude not-rational)))
+          (cases
+           number number
+           real real
+           sequence (or list vector)
+           ;; symbol can be coerced to a function which can be an extended sequence
+           (or (and symbol (not null)) sequence) sequence
+           (and array (not vector)) (and array (not vector))
+           array (and array (not vector))
+           (and array (not simple-array)) (and array (not simple-array))
+           (or symbol function sequence) function
+           (or character string (and symbol (not null))) character)
+          (when exclude
+            (setf value-type
+                  (if value-type
+                      (type-difference value-type exclude)
+                      (type-negation exclude)))))))
     (if (and type-type value-type)
         (type-intersection type-type value-type)
         (or type-type value-type))))
@@ -8956,7 +9478,7 @@
                       ((consp element-type)
                        (specifier-type (consify element-type)))
                       (t
-                       (error "can't understand type ~S~%" element-type))))))
+                       (error "can't understand type ~S" element-type))))))
       (labels ((recurse (type)
                   (cond ((array-type-p type)
                          (get-element-type type))
@@ -8972,33 +9494,35 @@
     (flet ((element-type (type)
              (and (array-type-p type)
                   (neq (array-type-specialized-element-type type) *wild-type*)
-                  (type-specifier (array-type-specialized-element-type type)))))
-      (cond ((let ((type (element-type type)))
-               (and type
-                    `',type)))
-            ((union-type-p type)
-             (let (result)
-               (loop for type in (union-type-types type)
-                     for et = (element-type type)
-                     unless (and et
-                                 (if result
-                                     (equal result et)
-                                     (setf result et)))
-                     do (give-up-ir1-transform))
-               `',result))
-            ((intersection-type-p type)
-             (loop for type in (intersection-type-types type)
-                   for et = (element-type type)
-                   when et
-                   return `',et
-                   finally (give-up-ir1-transform)))
-            (t
-             (give-up-ir1-transform))))))
+                  (array-type-specialized-element-type type))))
+      (let* ((et
+               (cond ((let ((type (element-type type)))
+                        type))
+                     ((union-type-p type)
+                      (let (result)
+                        (loop for type in (union-type-types type)
+                              for et = (element-type type)
+                              unless (and et
+                                          (if result
+                                              (equal result et)
+                                              (setf result et)))
+                              do (give-up-ir1-transform))
+                        result))
+                     ((intersection-type-p type)
+                      (loop for type in (intersection-type-types type)
+                            for et = (element-type type)
+                            when et
+                            return et
+                            finally (give-up-ir1-transform)))
+                     (t
+                      (give-up-ir1-transform))))
+             (saetp (find-saetp-by-ctype et)))
+        `',(sb-vm:saetp-specifier saetp)))))
 
 (define-source-transform sb-impl::sort-vector (vector start end predicate key)
-  ;; Like CMU CL, we use HEAPSORT. However, other than that, this code
-  ;; isn't really related to the CMU CL code, since instead of trying
-  ;; to generalize the CMU CL code to allow START and END values, this
+  ;; Like CMUCL, we use HEAPSORT. However, other than that, this code
+  ;; isn't really related to the CMUCL code, since instead of trying
+  ;; to generalize the CMUCL code to allow START and END values, this
   ;; code has been written from scratch following Chapter 7 of
   ;; _Introduction to Algorithms_ by Corman, Rivest, and Shamir.
   `(macrolet ((%index (x) `(truly-the index ,x))
@@ -9080,7 +9604,7 @@
                     ((or null vector) t &rest t) *
                     :policy (= space 0))
   (cond ((eq (array-type-upgraded-element-type (lvar-type vector) :ignore-null t) *wild-type*)
-         (unless (lvar-csubtypep vector null)
+         (unless (lvar-subtypep vector null)
            (give-up-ir1-transform)))
         (t
          (wrap-if
@@ -9350,16 +9874,20 @@
   (delete-lvar-cast-if (specifier-type '(or stream boolean)) stream)
   `(block nil
      (or (and (sb-impl::ansi-stream-p stream)
-              (let* ((buffer (sb-impl::ansi-stream-cin-buffer stream))
-                     (index (ansi-stream-in-index stream)))
+              (let ((buffer (sb-impl::ansi-stream-cin-buffer stream))
+                    (index (ansi-stream-in-index stream)))
                 (if buffer
                     (when (/= index sb-impl::+ansi-stream-in-buffer-length+)
                       (prog1
                           (aref buffer index)
                         (setf (ansi-stream-in-index stream) (1+ index))))
-                    (return (funcall (ansi-stream-in stream) stream ,(if eof-error-p
-                                                                         'eof-error-p
-                                                                         t) eof-value)))))
+                    (return
+                      (values (funcall (ansi-stream-in stream)
+                                       stream
+                                       ,(if eof-error-p
+                                            'eof-error-p
+                                            t)
+                                       eof-value))))))
          (locally (declare (notinline read-char))
            (read-char ,@(loop for (lvar var) on (list stream 'stream
                                                       eof-error-p 'eof-error-p
@@ -9372,20 +9900,23 @@
 (deftransform read-byte ((stream &optional eof-error-p eof-value))
   (delete-lvar-cast-if (specifier-type 'stream) stream)
   `(if (sb-impl::ansi-stream-p stream)
-       (let ((index (ansi-stream-in-index stream)))
-         ;; ANSI stream with no in-buffer must have IN-INDEX = +ANSI-STREAM-IN-BUFFER-LENGTH+
-         (if (/= index sb-impl::+ansi-stream-in-buffer-length+)
-             (prog1 (aref (truly-the vector (ansi-stream-in-buffer stream)) index)
-               (setf (ansi-stream-in-index stream) (1+ index)))
+       (let ((index (ansi-stream-in-index stream))
+             (buffer (ansi-stream-in-buffer stream)))
+         (if buffer
+             (if (/= index sb-impl::+ansi-stream-in-buffer-length+)
+                 (prog1 (aref (truly-the vector (ansi-stream-in-buffer stream)) index)
+                   (setf (ansi-stream-in-index stream) (1+ index)))
+                 (fast-read-byte-refill stream ,(if eof-error-p 'eof-error-p t)
+                                        eof-value))
              (funcall (ansi-stream-bin stream) stream ,(if eof-error-p 'eof-error-p t)
                       eof-value)))
        (locally (declare (notinline read-byte))
-           (read-byte stream
-                      ,@(loop for (lvar var) on (list eof-error-p 'eof-error-p
-                                                      eof-value 'eof-value)
-                              by #'cddr
-                              when lvar
-                              collect var)))))
+         (read-byte stream
+                    ,@(loop for (lvar var) on (list eof-error-p 'eof-error-p
+                                                    eof-value 'eof-value)
+                            by #'cddr
+                            when lvar
+                            collect var)))))
 
 (deftransform peek-char ((&optional peek-type stream eof-error-p eof-value recursive-p)
                          (null &rest t))
@@ -9406,47 +9937,34 @@
                             when lvar
                             collect var)))))
 
-#+sb-thread
-(progn
-  (defoptimizer (sb-thread::call-with-mutex derive-type) ((function mutex))
-    (let ((type (lvar-fun-type function t t)))
-      (when (fun-type-p type)
-        (fun-type-returns type))))
-
-  (defoptimizer (sb-thread::call-with-mutex-timed derive-type) ((function mutex waitp timeout))
-    (let ((type (lvar-fun-type function t t)))
-      (when (fun-type-p type)
-        (let ((null-p (not (and (constant-lvar-p waitp)
-                                (lvar-value waitp)
-                                (lvar-value-is timeout nil)))))
-          (if null-p
-              (values-type-union (fun-type-returns type)
-                                 (values-specifier-type '(values null &optional)))
-              (fun-type-returns type))))))
-
-  (macrolet ((copy (to from)
-               `(setf (fun-info-derive-type (fun-info-or-lose ',to))
-                      (fun-info-derive-type (fun-info-or-lose ',from)))))
-    (copy sb-thread::call-with-recursive-lock-timed sb-thread::call-with-mutex-timed)
-    (copy sb-thread::call-with-recursive-lock sb-thread::call-with-mutex)
-    (copy sb-thread::fast-call-with-mutex sb-thread::call-with-mutex)
-    (copy sb-thread::fast-call-with-recursive-lock sb-thread::call-with-recursive-lock))
-
-  (defoptimizer (sb-thread::call-with-system-mutex derive-type) ((function mutex))
-    (let ((type (lvar-fun-type function t t)))
-      (when (fun-type-p type)
-        (fun-type-returns type))))
-
-  (setf (fun-info-derive-type (fun-info-or-lose 'sb-thread::call-with-system-mutex/allow-with-interrupts))
-        (setf (fun-info-derive-type (fun-info-or-lose 'sb-thread::call-with-system-mutex/without-gcing))
-              (fun-info-derive-type (fun-info-or-lose 'sb-thread::call-with-system-mutex)))))
-
-(defoptimizer (sb-impl::%with-standard-io-syntax derive-type) ((function))
+(defoptimizers derive-type
+    (sb-impl::%with-standard-io-syntax
+     sb-unix::with-deferrable-signals-unblocked
+     .
+     #.(append #+sb-thread
+               '(sb-thread::call-with-mutex sb-thread::call-with-system-mutex
+                 sb-thread::call-with-recursive-lock sb-thread::fast-call-with-mutex
+                 sb-thread::fast-call-with-recursive-lock sb-thread::call-with-system-mutex/allow-with-interrupts
+                 sb-thread::call-with-system-mutex/without-gcing)))
+    ((function &rest args))
   (let ((type (lvar-fun-type function t t)))
     (when (fun-type-p type)
       (fun-type-returns type))))
 
-(defoptimizer (call-with-timing derive-type) ((timer function &rest arguments))
+#+sb-thread
+(defoptimizers derive-type (sb-thread::call-with-mutex-timed
+                            sb-thread::call-with-recursive-lock-timed) ((function mutex waitp timeout))
+  (let ((type (lvar-fun-type function t t)))
+    (when (fun-type-p type)
+      (let ((null-p (not (and (constant-lvar-p waitp)
+                              (lvar-value waitp)
+                              (lvar-value-is timeout nil)))))
+        (if null-p
+            (values-type-union (fun-type-returns type)
+                               (values-specifier-type '(values null &optional)))
+            (fun-type-returns type))))))
+
+(defoptimizer (call-with-timing derive-type) ((x function &rest arguments))
   (let ((type (lvar-fun-type function t t)))
     (when (fun-type-p type)
       (fun-type-returns type))))
@@ -9513,6 +10031,12 @@
 
 (deftransform %coerce-to-policy ((thing) (policy))
   'thing)
+(deftransform %coerce-to-policy ((thing) (lexenv))
+  `(lexenv-policy thing))
+(deftransform %coerce-to-policy ((thing) (node))
+  `(lexenv-policy (node-lexenv thing)))
+(deftransform %coerce-to-policy ((thing) (functional))
+  `(lexenv-policy (functional-lexenv thing)))
 
 
 (defun prev-node (node &key type (cast t))
@@ -9759,10 +10283,13 @@
                              (h (+ (lvar-value h) ,hd))
                              (range-type (make-numeric-type 'integer l h))
                              (intersect (type-intersection type (specifier-type 'fixnum))))
-                        (cond ((eq intersect *empty-type*)
-                               nil)
+                        (cond ((or (eq intersect *empty-type*)
+                                   (not (types-equal-or-intersect range-type type)))
+                                  nil)
                               ((csubtypep intersect range-type)
                                `(fixnump x))
+                              ((= l h)
+                               `(= l x))
                               ((and (< l 0)
                                     (csubtypep intersect
                                                (specifier-type 'unsigned-byte)))
@@ -9774,40 +10301,45 @@
       (def range<<= 1 0)
       (def range<=< 0 -1)))
 
-  (macrolet ((def (name ld hd)
-               `(deftransform ,name ((l x h) ((constant-arg fixnum) integer (constant-arg fixnum)) * :important nil)
-                  (let* ((type (lvar-type x))
-                         (l (+ (lvar-value l) ,ld))
-                         (h (+ (lvar-value h) ,hd))
-                         (range-type (make-numeric-type 'integer l h))
-                         (unsigned-type (type-intersection type (specifier-type 'unsigned-byte)))
-                         (diff (type-difference type range-type)))
-                    (cond ((> l h)
-                           nil)
-                          ((and (numeric-type-p diff)
-                                (integerp (numeric-type-low diff))
-                                (eql (numeric-type-low diff)
-                                     (numeric-type-high diff)))
-                           `(not (eql x ,(numeric-type-low diff))))
-                          ((and (neq unsigned-type *empty-type*)
-                                (csubtypep unsigned-type range-type))
-                           `(>= x ,l))
-                          ((and (< l 0)
-                                (csubtypep type
-                                           (specifier-type 'unsigned-byte)))
-                           `(range<= 0 x ,h))
-                          (t
-                           (give-up-ir1-transform)))))))
-    (def range<= 0 0)
-    (def range< 1 -1)
-    (def range<<= 1 0)
-    (def range<=< 0 -1))
-
   (defoptimizer (check-range<= constraint-propagate-if) ((l x h))
     (let ((l-int (type-approximate-interval (lvar-type l)))
           (h-int (type-approximate-interval (lvar-type h))))
       (values x
               (make-numeric-type 'integer (interval-low l-int) (interval-high h-int))))))
+
+(macrolet ((def (name ld hd)
+             `(deftransform ,name ((l x h) ((constant-arg fixnum) integer (constant-arg fixnum)) * :important nil)
+                (let* ((type (lvar-type x))
+                       (l (+ (lvar-value l) ,ld))
+                       (h (+ (lvar-value h) ,hd))
+                       (range-type (make-numeric-type 'integer l h))
+                       (unsigned-type (type-intersection type (specifier-type 'unsigned-byte)))
+                       (diff (type-difference type range-type)))
+                  (cond ((or (> l h)
+                             (not (types-equal-or-intersect range-type type)))
+                         nil)
+                        ((= l h)
+                         `(= l x))
+                        ((not (lvar-subtypep x integer))
+                         (give-up-ir1-transform))
+                        ((and (numeric-type-p diff)
+                              (integerp (numeric-type-low diff))
+                              (eql (numeric-type-low diff)
+                                   (numeric-type-high diff)))
+                         `(not (eql x ,(numeric-type-low diff))))
+                        ((and (neq unsigned-type *empty-type*)
+                              (csubtypep unsigned-type range-type))
+                         `(>= x ,l))
+                        ((and (< l 0)
+                              (csubtypep type
+                                         (specifier-type 'unsigned-byte)))
+                         `(range<= 0 x ,h))
+                        (t
+                         (give-up-ir1-transform)))))))
+  (def range<= 0 0)
+  (def range< 1 -1)
+  (def range<<= 1 0)
+  (def range<=< 0 -1))
 
 (defun find-or-chains (node op)
   (let ((chains (make-array 1 :adjustable t :fill-pointer 1 :initial-element nil)))
@@ -10201,6 +10733,23 @@
          (lvar (first (combination-args node)))
          (otherwise (and last-if
                          (if-alternative last-if))))
+    (let ((diff (type-difference (lvar-type lvar)
+                                 (specifier-type `(member ,@keys)))))
+      ;; If it's an exhaustive case add the missing case back,
+      ;; that way the hash doesn't need to be checked for collisions.
+      ;; Also the missing case may be needed to meet the threshold
+      ;; minimum number of items to create a jump table.
+      (multiple-value-bind (p value) (type-singleton-p diff)
+        (when (and p
+                   (typecase (car keys)
+                     (sb-xc:fixnum (fixnump value))
+                     (symbol (symbolp value))
+                     (character (characterp value))))
+          (push value keys)
+          (setf targets (append targets (list otherwise))
+                key-lists (append key-lists
+                                  (list (list value)))
+                otherwise nil))))
     (cond ((not (and keys
                      (sb-impl::should-attempt-hash-based-case-dispatch keys)
                      (not (key-lists-for-or-eq-transform-p key-lists))))
@@ -10229,22 +10778,6 @@
                                           (otherwise . ,otherwise)))
                            t))
            t)
-          ((let ((diff (type-difference (lvar-type lvar)
-                                        (specifier-type `(member ,@keys)))))
-             ;; If it's an exhaustive case add the missing case back,
-             ;; that way the hash doesn't need to be checked for collisions.
-             (multiple-value-bind (p value) (type-singleton-p diff)
-               (when (and p
-                          (typecase (car keys)
-                            (sb-xc:fixnum (fixnump value))
-                            (symbol (symbolp value))
-                            (character (characterp value))))
-                 (push value keys)
-                 (setf targets (append targets (list otherwise))
-                       key-lists (append key-lists
-                                         (list (list value)))
-                       otherwise nil)))
-             nil))
           ((or-eq-to-aref keys key-lists targets last-if chains otherwise))
           (t
            (multiple-value-bind (code new-targets)
@@ -10344,15 +10877,8 @@
            (compile-perfect-hash
             `(lambda (,temp) (,phash-lexpr ,object-hash))
             (coerce keys 'vector)))
-         (result-vector
-           (make-array (length (if constants
-                                   keys key-lists))
-                       :initial-element nil))
-         (key-vector (make-array (length keys)
-                                 :element-type
-                                 (cond #+sb-unicode ((every #'base-char-p keys) 'base-char)
-                                       ((every #'characterp keys) 'character)
-                                       (t 't))))
+         (result-vector (when constants (make-array (length keys))))
+         (key-vector (make-array (length keys)))
          (new-targets))
     (loop for key-list in key-lists
           for target = (pop targets)
@@ -10363,13 +10889,11 @@
                  (cond (constants
                         (setf (aref result-vector phash) (aref constants index)))
                        (t
-                        (push (cons phash target) new-targets)
-                        (push phash (aref result-vector index)))))))
-    (when (simple-vector-p keys)
-      (setq keys (coerce-to-smallest-eltype keys)))
-    (let* ((typed-h `(truly-the (mod ,(length (if constants
-                                                  result-vector
-                                                  key-vector))) h))
+                        (push (cons phash target) new-targets))))))
+    (setq key-vector (coerce-to-smallest-eltype key-vector))
+    (when constants
+      (setq result-vector (coerce-to-smallest-eltype result-vector)))
+    (let* ((typed-h `(truly-the (mod ,(length key-vector)) h))
            (first-target (and new-targets
                               (cdar new-targets)))
            (same-targets (and new-targets
@@ -10387,7 +10911,7 @@
                                                 `',(aref result-vector 0)
                                                 `(aref ,result-vector ,typed-h)))
                                          ,default)
-                          `(aref ,result-vector (truly-the (mod ,(length result-vector)) h)))
+                          `(aref ,result-vector ,typed-h))
                       (let ((otherwise (cdr (assoc 'otherwise targets))))
                         (if otherwise
                             `(if-to-blocks
@@ -10455,6 +10979,11 @@
                      (record-late-xref :calls name use)
                      (change-ref-leaf use (find-global-fun name t) :recklessly t))))))))
 
+(defoptimizer (%coerce-callable-for-call derive-type) ((fun) node)
+  (let ((type (lvar-intersection fun (not boolean)))) ;; these symbols won't get fbound
+    (when (fun-type-p type)
+      type)))
+
 (defoptimizer (open derive-type) ((filename
                                    &key
                                    direction
@@ -10478,3 +11007,82 @@
 (deftransform pathname-name ((p) (pathname)) '(sb-impl::%pathname-name p))
 (deftransform pathname-type ((p) (pathname)) '(sb-impl::%pathname-type p))
 (deftransform pathname-version ((p) (pathname)) '(sb-impl::%pathname-version p))
+
+(defoptimizer (find-class derive-type) ((name &optional errorp env))
+  (when (or (not errorp)
+            (not (lvar-intersectp errorp null)))
+    (specifier-type 'class)))
+
+(defoptimizer (parse-integer derive-type) ((string &key start end radix junk-allowed))
+  (parse-integer-deriver string start end
+                         (if radix
+                             (interval-high (type-approximate-interval (lvar-type radix)))
+                             10)
+                         junk-allowed))
+
+(defoptimizer (sb-impl::parse-integer10 derive-type) ((string start end junk-allowed))
+  (parse-integer-deriver string start end 10 junk-allowed))
+
+(defoptimizer (sb-impl::parse-integer16 derive-type) ((string start end junk-allowed))
+  (parse-integer-deriver string start end 16 junk-allowed))
+
+(defun sequence-max-length (sequence start end)
+  (let* ((max (sequence-lvar-dimensions sequence))
+         (start (if start
+                    (interval-low (type-approximate-interval (lvar-type start)))
+                    0))
+         (end (or (and end
+                       (let ((integer (type-intersection (lvar-type end) (specifier-type 'integer))))
+                         (and (not (eq integer *empty-type*))
+                              (let ((high (interval-high
+                                           (type-approximate-interval integer))))
+                                (if (lvar-intersectp end null)
+                                    (and max
+                                         (max max high))
+                                    (if max
+                                        (min max high)
+                                        high))))))
+                  max)))
+    (values (and end
+                 (>= end start)
+                 (- end start))
+            start
+            end)))
+
+(defun parse-integer-deriver (string start end radix junk-allowed)
+  (multiple-value-bind (length start end) (sequence-max-length string start end)
+    (let ((junk-p (not (unsupplied-or-nil junk-allowed))))
+      (or
+       (when length
+         (let ((bound (if (< length 4096)
+                          (let* ((hi (1- (expt radix length)))
+                                 (lo (truncate hi radix))) ;; negative sign
+                            (make-numeric-type 'integer
+                                               (- lo)
+                                               hi))
+                          (specifier-type 'integer))))
+           (make-values-type
+            (if junk-p
+                (list
+                 (type-union bound (specifier-type 'null))
+                 (make-numeric-type 'integer start end))
+                (list bound
+                      (make-numeric-type 'integer (1+ start) end))))))
+       (if junk-p
+           (unless (zerop start)
+             (make-values-type (list (specifier-type '(or integer null))
+                                     (make-numeric-type 'integer start (1- array-dimension-limit)))))
+           (if (zerop start)
+               (values-specifier-type `(values integer (integer 1 (,array-dimension-limit)) &optional))
+               (make-values-type (list (specifier-type 'integer)
+                                       (make-numeric-type 'integer (1+ start) (1- array-dimension-limit))))))))))
+
+(defoptimizers derive-type
+    (parse-native-namestring parse-namestring)
+    ((thing &optional host defaults &key start end junk-allowed &allow-other-keys))
+  (multiple-value-bind (min max)
+      (index-into-sequence-derive-type thing start end)
+    (make-values-type (list (if (unsupplied-or-nil junk-allowed)
+                                (specifier-type 'pathname)
+                                (specifier-type '(or pathname null)))
+                            (make-numeric-type 'integer min max)))))

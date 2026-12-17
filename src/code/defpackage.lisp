@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -108,7 +108,7 @@ implementation it is ~S." *!default-package-use-list*)
 ;;; different package, it is merely the same error as if any already-existing name
 ;;; was given. I see no reason to be more strict than the spec would have it be.
 (defun rename-package (package-designator name &optional (nicknames ()))
-  "Changes the name and nicknames for a package."
+  "Change the name and nicknames of a package."
   ;; CLHS says:
   ;; "The consequences are undefined if new-name or any new-nickname
   ;; conflicts with any existing package names."
@@ -216,22 +216,26 @@ implementation it is ~S." *!default-package-use-list*)
 
 (defmacro defpackage (package &rest options)
   #.(format nil
-     "Defines a new package called PACKAGE. Each of OPTIONS should be one of the
-   following: ~{~&~4T~A~}
-   All options except ~{~A, ~}and :DOCUMENTATION can be used multiple
-   times."
-     '((:use "{package-name}*")
-       (:export "{symbol-name}*")
-       (:import-from "<package-name> {symbol-name}*")
-       (:shadow "{symbol-name}*")
-       (:shadowing-import-from "<package-name> {symbol-name}*")
-       (:local-nicknames "{(local-nickname actual-package-name)}*")
-       (:lock "boolean")
-       (:implement "{package-name}*")
-       (:documentation "doc-string")
-       (:intern "{symbol-name}*")
-       (:size "<integer>")
-       (:nicknames "{package-name}*"))
+     "Define a new package called PACKAGE. Each of OPTIONS should be one of the
+following:~% ~{~%~4T(~S ~A)~}~%
+All options except ~{~S, ~}and :DOCUMENTATION can be used multiple
+times.
+
+For the non-standard options LOCK and IMPLEMENT, see
+SB-MANUAL:@PACKAGE-LOCKS. For LOCAL-NICKNAMES, see
+SB-MANUAL:@PACKAGE-LOCAL-NICKNAMES."
+     '(:use "{package-name}*"
+       :export "{symbol-name}*"
+       :import-from "<package-name> {symbol-name}*"
+       :shadow "{symbol-name}*"
+       :shadowing-import-from "<package-name> {symbol-name}*"
+       :local-nicknames "{(local-nickname actual-package-name)}*"
+       :lock "boolean"
+       :implement "{package-name}*"
+       :documentation "doc-string"
+       :intern "{symbol-name}*"
+       :size "<integer>"
+       :nicknames "{package-name}*")
      '(:size :lock))
   (let ((nicknames nil)
         (local-nicknames nil)
@@ -342,7 +346,8 @@ implementation it is ~S." *!default-package-use-list*)
     (loop
       with x = (car list)
       for y in (rest list)
-      for z = (remove-duplicates (intersection (cdr x)(cdr y) :test #'string=))
+      for z = (remove-duplicates (intersection (cdr x) (cdr y) :test #'string=)
+                                 :test #'string=)
       when z do (%program-error "Parameters ~S and ~S must be disjoint ~
                                  but have common elements ~%   ~S"
                                 (car x) (car y) z))))
@@ -433,7 +438,7 @@ implementation it is ~S." *!default-package-use-list*)
   (setf (package-doc-string package) doc-string)
   ;; Handle packages this is an implementation package of
   (dolist (p implement)
-      (add-implementation-package package p))
+    (add-implementation-package package p))
   ;; Handle lock
   (setf (package-lock package) lock)
   ;; Flush cached FIND-PACKAGE values
@@ -447,21 +452,25 @@ definition is in variance with the current state of the package.
 
 The value should be of the form:
 
-  (:WARN [T | packages-names] :ERROR [T | package-names])
+    (:warn [t | packages-names] :error [t | package-names])
 
-specifying which packages get which behaviour -- with T signifying the default unless
-otherwise specified. If default is not specified, :WARN is used.
+specifying which packages get which behaviour -- with T signifying the
+default unless otherwise specified. If default is not specified, :WARN
+is used.
 
-:WARN keeps as much state as possible and causes SBCL to signal a full warning.
+- :WARN keeps as much state as possible and causes SBCL to signal a
+  full warning.
 
-:ERROR causes SBCL to signal an error when the variant DEFPACKAGE form is executed,
-with restarts provided for user to specify what action should be taken.
+- :ERROR causes SBCL to signal an error when the variant DEFPACKAGE
+  form is executed, with restarts provided for user to specify what
+  action should be taken.
 
 Example:
 
-  (setf *on-package-variance* '(:warn (:swank :swank-backend) :error t))
+    (setf *on-package-variance* '(:warn (:swank :swank-backend) :error t))
 
-specifies to signal a warning if SWANK package is in variance, and an error otherwise.")
+specifies to signal a warning if SWANK package is in variance, and an
+error otherwise.")
 
 (defun note-package-variance (&rest args &key package &allow-other-keys)
   (let ((pname (package-name package)))
@@ -550,7 +559,7 @@ specifies to signal a warning if SWANK package is in variance, and an error othe
           (dolist (p old-implements)
             (remove-implementation-package package p)))
         (keep-them ()
-          :report "Keep exporting them."))))
+          :report "Keep being an implementation package for them."))))
   (update-package package nicknames source-location
                   shadows shadowing-imports
                   use imports interns exports

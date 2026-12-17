@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -143,8 +143,7 @@
 #+sb-thread
 (define-assembly-routine (alloc-tls-index
                           (:translate ensure-symbol-tls-index)
-                          (:result-types positive-fixnum)
-                          (:policy :fast-safe))
+                          (:result-types positive-fixnum))
     ;; The vop result is unsigned-reg because the assembly routine does not
     ;; fixnumize its answer, which is confusing because it looks like a fixnum.
     ;; But the result of the function ENSURE-SYMBOL-TLS-INDEX is a fixnum whose

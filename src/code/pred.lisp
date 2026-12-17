@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -51,7 +51,7 @@
 ;;;; compiler.
 
 (defun not (object)
-  "Return T if X is NIL, otherwise return NIL."
+  "Return T if OBJECT is NIL, otherwise return NIL."
   (not object))
 
 ;;; All the primitive type predicate wrappers share a parallel form.
@@ -60,7 +60,8 @@
 (macrolet ((def-type-predicate-wrapper (pred)
              `(defun ,pred (object)
                 ;; Document the standardized predicates and not the internal ones.
-                ,@(when (eq (sb-xc:symbol-package pred) *cl-package*)
+                ,@(when (or (eq (sb-xc:symbol-package pred) *cl-package*)
+                            (member pred '(weak-pointer-p)))
                     (let* ((name (symbol-name pred))
                            (stem (string-left-trim "%" (string-right-trim "P-" name)))
                            (article (if (position (schar name 0) "AEIOU") "an" "a")))
@@ -118,6 +119,8 @@
   (def-type-predicate-wrapper single-float-p)
   #+sb-simd-pack (def-type-predicate-wrapper simd-pack-p)
   #+sb-simd-pack-256 (def-type-predicate-wrapper simd-pack-256-p)
+  #+sb-simd-pack-512 (def-type-predicate-wrapper simd-pack-512-p)
+  #+sb-simd-pack-512 (def-type-predicate-wrapper simd-pack-512-mask-p)
   (def-type-predicate-wrapper %instancep)
   (def-type-predicate-wrapper funcallable-instance-p)
   (def-type-predicate-wrapper symbolp)
@@ -157,11 +160,6 @@
   (def-type-predicate-wrapper stringp)
   (def-type-predicate-wrapper sb-c::string-designator-p)
   (def-type-predicate-wrapper vectorp))
-
-(sb-c::when-vop-existsp (:translate sb-c::unsigned-byte-x-p)
-  (defun sb-c::unsigned-byte-x-p (x width)
-    (and (typep x 'unsigned-byte)
-         (< x (ash 1 width)))))
 
 (sb-c::when-vop-existsp (:translate car-eq-if-listp)
   (defun car-eq-if-listp (value object)
@@ -211,7 +209,8 @@
                          :complexp (if (typep object 'simple-array) nil :maybe)
                          :element-type etype
                          :specialized-element-type etype))))
-    ((or complex #+sb-simd-pack simd-pack #+sb-simd-pack-256 simd-pack-256)
+    ((or complex #+sb-simd-pack simd-pack #+sb-simd-pack-256 simd-pack-256
+                 #+sb-simd-pack-512 (or simd-pack-512 simd-pack-512-mask))
      (type-specifier (ctype-of object)))
     (simple-fun 'compiled-function)
     (t
@@ -306,8 +305,7 @@
                   (declare (ignore end-y))
                   (loop for x-i fixnum from start-x below end-x
                         for y-i fixnum from start-y
-                        always (or (= (sbit x x-i)
-                                      (sbit y y-i))))))))))
+                        always (= (sbit x x-i) (sbit y y-i)))))))))
 
 (defun equal (x y)
   "Return T if X and Y are EQL or if they are structured components whose

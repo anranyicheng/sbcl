@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -103,8 +103,6 @@
 ;;;; Collisions" (https://zenodo.org/doi/10.5281/zenodo.10991321).
 
 (declaim (inline hash-table-hash-fun-state))
-;; For testing
-(export 'hash-table-hash-fun-state)
 (defun hash-table-hash-fun-state (table)
   (truly-the fixnum (hash-table-%hash-fun-state table)))
 
@@ -352,8 +350,9 @@
            `(let ((address (get-lisp-obj-address (aref kv-vector ,key-index))))
               (setq changed-bits (logior changed-bits
                                          (logxor a-key-address address))))))
-      (loop for key-index upfrom 4 upto 32 by 2 do
-        (note-changed-bits key-index)))
+      (loop for key-index from 4 to (min 32 (* 2 (kv-vector-high-water-mark kv-vector)))
+            by 2
+            do (note-changed-bits key-index)))
     (let ((unchanged-bits (ldb (byte #.sb-vm:n-word-bits 0)
                                (lognot changed-bits))))
       (set-hash-fun
@@ -513,11 +512,6 @@
 ;;;; hash (SXSTATE-LIMIT) and what the likely maximum number of keys
 ;;;; is in any bucket (SXSTATE-MAX-CHAIN-LENGTH).
 
-;;; For testing
-(export '(+sxstate-max-chain-length-bits+ +sxstate-limit-bits+
-          +highest-sxstate-limit+ make-sxstate sxstate-limit
-          sxstate-max-chain-length))
-
 (defconstant +sxstate-max-chain-length-bits+ 4)
 (defconstant +sxstate-limit-bits+
   #-64-bit (- (1- sb-vm:n-fixnum-bits) +sxstate-max-chain-length-bits+)
@@ -598,6 +592,7 @@
                 #+sb-unicode ,sb-vm:complex-character-string-widetag
                 ,sb-vm:bignum-widetag
                 ,sb-vm:ratio-widetag
+                #-64-bit ,sb-vm:single-float-widetag
                 ,sb-vm:double-float-widetag
                 ,sb-vm:complex-rational-widetag
                 ,sb-vm:complex-single-float-widetag
@@ -613,8 +608,6 @@
                       (logbitp bit ,(ldb (byte 32 0) mask))
                       (logbitp (- bit 32) ,(ash mask -32)))))))
 
-;; For testing
-(export 'truncated-hash-p)
 ;;; ADAPTIVE-EQUAL-HASH indicates in the highest bit just above
 ;;; CLIPPED-HASH whether the hash was computed from a truncated
 ;;; version of the key.
@@ -716,8 +709,8 @@
   name)
 
 (defmacro define-hash-table-test (name hash-function)
-  "Defines NAME as a new kind of hash table test for use with the :TEST
-argument to MAKE-HASH-TABLE, and associates a default HASH-FUNCTION with it.
+  "Define NAME as a new kind of hash table test for use with the :TEST
+argument to MAKE-HASH-TABLE, and associate a default HASH-FUNCTION with it.
 
 NAME must be a symbol naming a global two argument equivalence predicate.
 Afterwards both 'NAME and #'NAME can be used with :TEST argument. In both
@@ -729,47 +722,46 @@ environment. The hash function must compute the same hash code for any two
 objects for which NAME returns true, and subsequent calls with already hashed
 objects must always return the same hash code.
 
-Note: The :HASH-FUNCTION keyword argument to MAKE-HASH-TABLE can be used to
-override the specified default hash-function.
+> _Note_: The :HASH-FUNCTION keyword argument to MAKE-HASH-TABLE can
+> be used to override the specified default hash-function.
 
 Attempting to define NAME in a locked package as hash-table test causes a
 package lock violation.
 
 Examples:
 
-  ;;; 1.
+```
+;; We want to use objects of type FOO as keys (by their
+;; names.) EQUALP would work, but would make the names
+;; case-insensitive -- which we don't want.
+(defstruct foo (name nil :type (or null string)))
 
-  ;; We want to use objects of type FOO as keys (by their
-  ;; names.) EQUALP would work, but would make the names
-  ;; case-insensitive -- which we don't want.
-  (defstruct foo (name nil :type (or null string)))
+;; Define an equivalence test function and a hash function.
+(defun foo-name= (f1 f2) (equal (foo-name f1) (foo-name f2)))
+(defun sxhash-foo-name (f) (sxhash (foo-name f)))
 
-  ;; Define an equivalence test function and a hash function.
-  (defun foo-name= (f1 f2) (equal (foo-name f1) (foo-name f2)))
-  (defun sxhash-foo-name (f) (sxhash (foo-name f)))
+(define-hash-table-test foo-name= sxhash-foo-name)
 
-  (define-hash-table-test foo-name= sxhash-foo-name)
+;; #'foo-name would work too.
+(defun make-foo-table () (make-hash-table :test 'foo-name=))
+```
 
-  ;; #'foo-name would work too.
-  (defun make-foo-table () (make-hash-table :test 'foo-name=))
+```
+(defun == (x y) (= x y))
 
-  ;;; 2.
+(define-hash-table-test ==
+  (lambda (x)
+    ;; Hash codes must be consistent with test, so
+    ;; not (SXHASH X), since
+    ;;   (= 1 1.0)                   => T
+    ;;   (= (SXHASH 1) (SXHASH 1.0)) => NIL
+    ;; Note: this doesn't deal with complex numbers or
+    ;; bignums too large to represent as double floats.
+    (sxhash (coerce x 'double-float))))
 
-  (defun == (x y) (= x y))
-
-  (define-hash-table-test ==
-    (lambda (x)
-      ;; Hash codes must be consistent with test, so
-      ;; not (SXHASH X), since
-      ;;   (= 1 1.0)                   => T
-      ;;   (= (SXHASH 1) (SXHASH 1.0)) => NIL
-      ;; Note: this doesn't deal with complex numbers or
-      ;; bignums too large to represent as double floats.
-      (sxhash (coerce x 'double-float))))
-
-  ;; #'== would work too
-  (defun make-number-table () (make-hash-table :test '==))
-"
+;; #'== would work too
+(defun make-number-table () (make-hash-table :test '==))
+```"
   (check-type name symbol)
   (if (member name '(eq eql equal equalp))
       (error "Cannot redefine standard hash table test ~S." name)
@@ -893,63 +885,75 @@ Examples:
                              (synchronized))
   "Create and return a new hash table. The keywords are as follows:
 
-  :TEST
-    Determines how keys are compared. Must a designator for one of the
-    standard hash table tests, or a hash table test defined using
-    SB-EXT:DEFINE-HASH-TABLE-TEST. Additionally, when an explicit
-    HASH-FUNCTION is provided (see below), any two argument equivalence
-    predicate can be used as the TEST.
+  - :TEST
 
-  :SIZE
-    A hint as to how many elements will be put in this hash table.
+      Determines how keys are compared. Must be a designator for one of
+      the standard hash table tests, or a hash table test defined
+      using SB-EXT:DEFINE-HASH-TABLE-TEST. Additionally, when an
+      explicit HASH-FUNCTION is provided (see below), any two argument
+      equivalence predicate can be used as the TEST.
 
-  :REHASH-SIZE
-    Indicates how to expand the table when it fills up. If an integer, add
-    space for that many elements. If a floating point number (which must be
-    greater than 1.0), multiply the size by that amount.
+  - :SIZE
 
-  :REHASH-THRESHOLD
-    Indicates how dense the table can become before forcing a rehash. Can be
-    any positive number <=1, with density approaching zero as the threshold
-    approaches 0. Density 1 means an average of one entry per bucket.
+      A hint as to how many elements will be put in this hash table.
 
-  :HASH-FUNCTION
-    If unsupplied, a hash function based on the TEST argument is used,
-    which then must be one of the standardized hash table test functions, or
-    one for which a default hash function has been defined using
-    SB-EXT:DEFINE-HASH-TABLE-TEST. If HASH-FUNCTION is specified, the TEST
-    argument can be any two argument predicate consistent with it. The
-    HASH-FUNCTION is expected to return a non-negative fixnum hash code.
-    If TEST is neither standard nor defined by DEFINE-HASH-TABLE-TEST,
-    then the HASH-FUNCTION must be specified.
+  - :REHASH-SIZE
 
-  :WEAKNESS
-    When :WEAKNESS is not NIL, garbage collection may remove entries from the
-    hash table. The value of :WEAKNESS specifies how the presence of a key or
-    value in the hash table preserves their entries from garbage collection.
+      Indicates how to expand the table when it fills up. If an
+      integer, add space for that many elements. If a floating point
+      number (which must be greater than 1.0), multiply the size by
+      that amount.
 
-    Valid values are:
+  - :REHASH-THRESHOLD
 
-      :KEY means that the key of an entry must be live to guarantee that the
-        entry is preserved.
+      Indicates how dense the table can become before forcing a
+      rehash. Can be any positive number <=1, with density approaching
+      zero as the threshold approaches 0. Density 1 means an average
+      of one entry per bucket.
 
-      :VALUE means that the value of an entry must be live to guarantee that
-        the entry is preserved.
+  - :HASH-FUNCTION
 
-      :KEY-AND-VALUE means that both the key and the value must be live to
+      If unsupplied, a hash function based on the TEST argument is
+      used, which then must be one of the standardized hash table test
+      functions, or one for which a default hash function has been
+      defined using SB-EXT:DEFINE-HASH-TABLE-TEST. If HASH-FUNCTION is
+      specified, the TEST argument can be any two argument predicate
+      consistent with it. The HASH-FUNCTION is expected to return a
+      non-negative fixnum hash code. If TEST is neither standard nor
+      defined by DEFINE-HASH-TABLE-TEST, then the HASH-FUNCTION must
+      be specified.
+
+  - :WEAKNESS
+
+      When :WEAKNESS is not NIL, garbage collection may remove entries
+      from the hash table. The value of :WEAKNESS specifies how the
+      presence of a key or value in the hash table preserves their
+      entries from garbage collection.
+
+      Valid values are:
+
+      - :KEY means that the key of an entry must be live to guarantee
+        that the entry is preserved.
+
+      - :VALUE means that the value of an entry must be live to
         guarantee that the entry is preserved.
 
-      :KEY-OR-VALUE means that either the key or the value must be live to
-        guarantee that the entry is preserved.
+      - :KEY-AND-VALUE means that both the key and the value must be
+        live to guarantee that the entry is preserved.
 
-      NIL (the default) means that entries are always preserved.
+      - :KEY-OR-VALUE means that either the key or the value must be
+        live to guarantee that the entry is preserved.
 
-  :SYNCHRONIZED
-    If NIL (the default), the hash-table may have multiple concurrent readers,
-    but results are undefined if a thread writes to the hash-table
-    concurrently with another reader or writer. If T, all concurrent accesses
-    are safe, but note that CLHS 3.6 (Traversal Rules and Side Effects)
-    remains in force. See also: SB-EXT:WITH-LOCKED-HASH-TABLE."
+      - NIL (the default) means that entries are always preserved.
+
+  - :SYNCHRONIZED
+
+      If NIL (the default), the hash-table may have multiple
+      concurrent readers, but results are undefined if a thread writes
+      to the hash-table concurrently with another reader or writer. If
+      T, all concurrent accesses are safe, but note that CLHS
+      3.6 (Traversal Rules and Side Effects) remains in force. See
+      also: SB-EXT:WITH-LOCKED-HASH-TABLE."
   (declare (type (or function symbol) test))
   (declare (type unsigned-byte size))
   (let* ((size (max +min-hash-table-size+
@@ -997,15 +1001,7 @@ Examples:
              ;; generalized table methods.
              (setq hash-fun (%coerce-callable-to-fun hash-function)
                    hash-fun-state +hft-user-defined+
-                   kind -1))
-            ;; There is no flat implementation for weak hash tables,
-            ;; and only EQ and EQL are reliably fast enough for it to
-            ;; work well.
-            ((and (null weakness)
-                  (or (and (eql kind 0) (<= size +flat-limit/eq+))
-                      (and (eql kind 1) (<= size +flat-limit/eql+))))
-             (setq hash-fun #'hash/flat
-                   hash-fun-state +hft-flat+)))
+                   kind -1)))
       (%make-hash-table
        ;; compute flags. The stored KIND bits don't matter for a user-supplied hash
        ;; and/or test fun, however we don't want to imply that it is an EQ table
@@ -1040,85 +1036,94 @@ Examples:
                          size rehash-size rehash-threshold)
   (declare (type single-float rehash-threshold))
   (binding* (
-           ;; KLUDGE: The most natural way of expressing the below is
-           ;; (round (/ (float size) rehash-threshold)), and indeed
-           ;; it was expressed like that until 0.7.0. However,
-           ;; MAKE-HASH-TABLE is called very early in cold-init, and
-           ;; the SPARC has no primitive instructions for rounding,
-           ;; but only for truncating; therefore, we fudge this issue
-           ;; a little. The other uses of truncate, below, similarly
-           ;; used to be round. -- CSR, 2002-10-01
-           ;;
-           ;; Note that this has not yet been audited for
-           ;; correctness. It just seems to work. -- CSR, 2002-11-02
-           (scaled-size (truncate (/ (float size 1.0) rehash-threshold)))
-           (bucket-count (power-of-two-ceiling
-                          (max scaled-size +min-hash-table-size+)))
-           (weakp (logtest flags hash-table-weak-flag))
-           ;; Non-weak tables created with no options other than :TEST
-           ;; are allocated at 0 size. Weak tables are complicated enough,
-           ;; so just do their usual thing.
-           (defaultp (and (not weakp) (= size +min-hash-table-size+)))
-           (index-vector
-            (if defaultp
-                #.(sb-xc:make-array 2 :element-type '(unsigned-byte 32)
-                                    :initial-element 0)
-                (make-index-vector bucket-count)))
-           (kv-vector (if defaultp #(0 0 nil) (%alloc-kv-pairs size)))
-           ;; Needs to be the half the length of the KV vector to link
-           ;; KV entries - mapped to indices at 2i and 2i+1 -
-           ;; together.
-           ;; We don't need this to be initially 0-filled, so don't specify
-           ;; an initial element (in case we ever meaningfully distinguish
-           ;; between don't-care and 0-fill)
-           (next-vector (if defaultp
-                            #.(sb-xc:make-array 0 :element-type '(unsigned-byte 32))
-                            (make-array (1+ size) :element-type 'hash-table-index
-                                        ;; For testing, preload huge values for all 'next' elements
-                                        ;; so that we generate an error if any is inadvertently read
-                                        ;; above the high-water-mark for the k/v vector.
-                                        #+sb-devel :initial-element #+sb-devel bad-next-value)))
-           (table-kind (ht-flags-kind flags))
-           (userfunp (logtest flags hash-table-userfun-flag))
-           ;; same here - don't care about initial contents
-           (hash-vector (when (or userfunp (>= table-kind 2))
-                          (if defaultp
-                              #.(sb-xc:make-array 1 :element-type '(unsigned-byte 32))
-                              (make-array (1+ size) :element-type 'hash-table-index))))
-           ((getter setter remover)
-            (if weakp
-                (values #'gethash/weak #'puthash/weak #'remhash/weak)
-                (pick-table-methods (logtest flags hash-table-synchronized-flag)
-                                    (if userfunp nil test) hash-fun-state)))
-           (table
-            (if (or (/= rehash-threshold 1) (/= rehash-size default-rehash-size) userfunp weakp)
-                (%alloc-general-hash-table flags getter setter remover hash-fun-state
-                                           test test-fun hash-fun
-                                           rehash-size rehash-threshold
-                                           kv-vector index-vector next-vector hash-vector)
-                (%alloc-hash-table flags getter setter remover hash-fun-state test-fun hash-fun
-                                   kv-vector index-vector next-vector hash-vector))))
-      (declare (type index scaled-size))
-      ;; The trailing metadata element is either the table itself or the hash-vector
-      ;; depending on weakness. Non-weak hashing vectors can be GCed without looking
-      ;; at the table. Weak hashing vectors need the table.
-      ;; As a special-case, non-weak tables with EQL hashing put T in this slot.
-      ;; GC can't get the table kind since it doesn't have access to the table.
-      (cond (defaultp
-             ;; Stash the desired size for the first time the vectors are grown.
+             ;; KLUDGE: The most natural way of expressing the below is
+             ;; (round (/ (float size) rehash-threshold)), and indeed
+             ;; it was expressed like that until 0.7.0. However,
+             ;; MAKE-HASH-TABLE is called very early in cold-init, and
+             ;; the SPARC has no primitive instructions for rounding,
+             ;; but only for truncating; therefore, we fudge this issue
+             ;; a little. The other uses of truncate, below, similarly
+             ;; used to be round. -- CSR, 2002-10-01
+             ;;
+             ;; Note that this has not yet been audited for
+             ;; correctness. It just seems to work. -- CSR, 2002-11-02
+             (scaled-size (truncate (/ (float size 1.0) rehash-threshold)))
+             (bucket-count (power-of-two-ceiling
+                            (max scaled-size +min-hash-table-size+)))
+             (weakp (logtest flags hash-table-weak-flag))
+             ;; Non-weak tables created with no options other than :TEST
+             ;; are allocated at 0 size. Weak tables are complicated enough,
+             ;; so just do their usual thing.
+             (defaultp (and (not weakp) (= size +min-hash-table-size+)))
+             (index-vector
+              (if defaultp
+                  #.(sb-xc:make-array 2 :element-type '(unsigned-byte 32)
+                                        :initial-element 0)
+                  (make-index-vector bucket-count)))
+             (kv-vector (if defaultp #(0 0 nil) (%alloc-kv-pairs size)))
+             ;; Needs to be the half the length of the KV vector to link
+             ;; KV entries - mapped to indices at 2i and 2i+1 -
+             ;; together.
+             ;; We don't need this to be initially 0-filled, so don't specify
+             ;; an initial element (in case we ever meaningfully distinguish
+             ;; between don't-care and 0-fill)
+             (next-vector (if defaultp
+                              #.(sb-xc:make-array 0 :element-type '(unsigned-byte 32))
+                              (make-array (1+ size) :element-type 'hash-table-index
+                                          ;; For testing, preload huge values for all 'next' elements
+                                          ;; so that we generate an error if any is inadvertently read
+                                          ;; above the high-water-mark for the k/v vector.
+                                                    #+sb-devel :initial-element #+sb-devel bad-next-value)))
+             (table-kind (ht-flags-kind flags))
+             (userfunp (logtest flags hash-table-userfun-flag))
+             ((hash-fun hash-fun-state)
+              (if (and (not weakp)
+                       (not userfunp)
+                       (or (and (eql table-kind hash-table-kind-eq)
+                                (<= bucket-count +flat-limit/eq+))
+                           (and (eql table-kind hash-table-kind-eql)
+                                (<= bucket-count +flat-limit/eql+))))
+                  (values #'hash/flat +hft-flat+)
+                  (values hash-fun hash-fun-state)))
+             ;; same here - don't care about initial contents
+             (hash-vector (when (or userfunp (>= table-kind 2))
+                            (if defaultp
+                                #.(sb-xc:make-array 1 :element-type '(unsigned-byte 32))
+                                (make-array (1+ size) :element-type 'hash-table-index))))
+             ((getter setter remover)
+              (if weakp
+                  (values #'gethash/weak #'puthash/weak #'remhash/weak)
+                  (pick-table-methods (logtest flags hash-table-synchronized-flag)
+                                      (if userfunp nil test) hash-fun-state)))
+             (table
+              (if (or (/= rehash-threshold 1) (/= rehash-size default-rehash-size) userfunp weakp)
+                  (%alloc-general-hash-table flags getter setter remover hash-fun-state
+                                             test test-fun hash-fun
+                                             rehash-size rehash-threshold
+                                             kv-vector index-vector next-vector hash-vector)
+                  (%alloc-hash-table flags getter setter remover hash-fun-state test-fun hash-fun
+                                     kv-vector index-vector next-vector hash-vector))))
+    (declare (type index scaled-size))
+    ;; The trailing metadata element is either the table itself or the hash-vector
+    ;; depending on weakness. Non-weak hashing vectors can be GCed without looking
+    ;; at the table. Weak hashing vectors need the table.
+    ;; As a special-case, non-weak tables with EQL hashing put T in this slot.
+    ;; GC can't get the table kind since it doesn't have access to the table.
+    (cond (defaultp
+           ;; Stash the desired size for the first time the vectors are grown.
              (setf (hash-table-cache table) (- size)
                    ;; Cause the overflow logic to be invoked on the first insert.
                    (hash-table-next-free-kv table) 0))
-            (t
-             (setf (kv-vector-supplement kv-vector)
-                   (if weakp
-                       table
-                       (or hash-vector (= table-kind hash-table-kind-eql))))
-             (when weakp
-               (logior-array-flags kv-vector (logior sb-vm:vector-hashing-flag
-                                                  sb-vm:vector-weak-flag)))))
-      (when (logtest flags hash-table-synchronized-flag)
-        (install-hash-table-lock table))
+          (t
+           (setf (kv-vector-supplement kv-vector)
+                 (if weakp
+                     table
+                     (or hash-vector (= table-kind hash-table-kind-eql))))
+           (when weakp
+             (logior-array-flags kv-vector (logior sb-vm:vector-hashing-flag
+                                                   sb-vm:vector-weak-flag)))))
+    (when (logtest flags hash-table-synchronized-flag)
+      (install-hash-table-lock table))
     table))
 
 ;;; a "plain" hash-table has nothing fancy: default size, default growth rate,
@@ -1153,7 +1158,7 @@ Examples:
       "Return the rehash-threshold HASH-TABLE was created with.")
 
 (setf (documentation 'hash-table-synchronized-p 'function)
-      "Returns T if HASH-TABLE is synchronized.")
+      "Return T if HASH-TABLE is synchronized.")
 
 (declaim (inline hash-table-pairs-capacity))
 (defun hash-table-pairs-capacity (pairs)
@@ -1204,8 +1209,6 @@ multiple threads accessing the same hash-table without locking."
 ;;;; plain vector as far as the GC is concerned.
 
 (declaim (inline flat-hash-table-p))
-;; For testing
-(export 'flat-hash-table-p)
 (defun flat-hash-table-p (table)
   (eql (hash-table-%hash-fun-state table) +hft-flat+))
 
@@ -1846,7 +1849,11 @@ multiple threads accessing the same hash-table without locking."
                                 (not (logtest 3 initial-stamp)))
                            old-index-vector
                            (make-index-vector n-buckets))))))))
-    (binding* ((new-table-p (= (hash-table-%count table) 0))
+    (binding* ((old-kv-vector (hash-table-pairs table))
+               (hwm (kv-vector-high-water-mark old-kv-vector))
+               ;; Check hash-table-pairs-capacity instead of
+               ;; hash-table-%count, because of weak hash-tables
+               (new-table-p (= (hash-table-pairs-capacity old-kv-vector) 0))
                ((new-size new-n-buckets)
                 (if new-table-p
                     ;; For new tables, CACHE holds the desired initial
@@ -1861,9 +1868,7 @@ multiple threads accessing the same hash-table without locking."
                (new-flat-p (and old-flat-p (<= new-n-buckets
                                                (if is-eql
                                                    +flat-limit/eql+
-                                                   +flat-limit/eq+))))
-               (old-kv-vector (hash-table-pairs table))
-               (hwm (kv-vector-high-water-mark old-kv-vector)))
+                                                   +flat-limit/eq+)))))
       ;; Rehash + resize only occurs when:
       ;;  (1) every usable pair was at some point filled (so HWM = SIZE)
       ;;  (2) no cells below HWM are available (so COUNT = SIZE)
@@ -1947,7 +1952,11 @@ multiple threads accessing the same hash-table without locking."
           (when (and old-addr-hashing-p (not new-flat-p))
             (logior-array-flags new-kv-vector sb-vm:vector-addr-hashing-flag))
 
+          (reset-array-flags old-kv-vector sb-vm:vector-weak-flag)
           ;; Copy the k/v pairs excluding leading and trailing metadata.
+          ;; vector-weak-flag needs to be cleared beforehand, or a GC
+          ;; can collect an entry between copying key and value, making
+          ;; the copy inconsistent.
           (replace new-kv-vector old-kv-vector
                    :start1 2 :start2 2 :end2 (* 2 (1+ hwm)))
 
@@ -1965,7 +1974,9 @@ multiple threads accessing the same hash-table without locking."
             ;; have been cleared already in another thread.
             (when (or (/= (kv-vector-rehash-stamp old-kv-vector) initial-stamp)
                       (not (zerop (kv-vector-rehash-stamp new-kv-vector))))
-              (setq new-index-vector (make-index-vector new-n-buckets))))
+              (setq new-index-vector
+                    (allocating-for-hash-table (table)
+                      (make-index-vector new-n-buckets)))))
 
           ;; Preserve only the 'hashing' bit on the OLD-KV-VECTOR so that
           ;; its high-water-mark can meaningfully be reduced to 0 when done.
@@ -2035,9 +2046,8 @@ multiple threads accessing the same hash-table without locking."
             (values next-free hash)))))))
 
 (defun gethash (key hash-table &optional default)
-  "Finds the entry in HASH-TABLE whose key is KEY and returns the
-associated value and T as multiple values, or returns DEFAULT and NIL
-if there is no such entry. Entries can be added using SETF."
+  "Return the value associated with KEY in HASH-TABLE and T as the second
+value, or return DEFAULT and NIL if there is no such value. SETFable."
   (declare (type hash-table hash-table)
            (values t (member t nil)))
   (gethash3 key hash-table default))
@@ -2931,7 +2941,8 @@ nnnn 1_    any       linear scan (don't try to read when rehash already in progr
     (declare (type hash-table hash-table) (optimize speed))
     (with-weak-hash-table-entry
       (declare (ignore predecessor))
-      (cond ((= physical-index 0)
+      (cond ((or (= physical-index 0)
+                 (empty-ht-slot-p probed-value))
              (insert-at (hash-table-next-free-kv hash-table)
                         hash-table key hash address-sensitive-p value))
             ((or (empty-ht-slot-p (cas (weak-kvv-ref kv-vector (1+ physical-index))
@@ -3006,7 +3017,8 @@ nnnn 1_    any       linear scan (don't try to read when rehash already in progr
 (defun remhash/weak (key hash-table)
   (declare (type hash-table hash-table) (optimize speed))
   (with-weak-hash-table-entry
-        (unless (eql physical-index 0)
+        (unless (or (eql physical-index 0)
+                    (empty-ht-slot-p probed-value)) ;; removed by the GC
           ;; Mark slot as empty.
           (if (or (empty-ht-slot-p (cas (weak-kvv-ref kv-vector (1+ physical-index))
                                         probed-value +empty-ht-slot+))
@@ -3104,7 +3116,7 @@ there was such an entry, or NIL if not."
   (funcall (hash-table-remhash-impl hash-table) key hash-table))
 
 (defun clrhash (hash-table)
-  "This removes all the entries from HASH-TABLE and returns the hash
+  "Remove all the entries from HASH-TABLE and return the hash
 table itself."
   ;; This used to do nothing at all for tables that has a COUNT of 0,
   ;; but that wasn't quite right, because some steps below pertain to
@@ -3124,8 +3136,10 @@ table itself."
     (dx-flet ((clear ()
                 (let* ((kv-vector (hash-table-pairs hash-table))
                        (high-water-mark (kv-vector-high-water-mark kv-vector))
-                       (flatp (flat-hash-table-p hash-table)))
+                       (flatp (flat-hash-table-p hash-table))
+                       weak)
                   (when (hash-table-weak-p hash-table)
+                    (setf weak t)
                     (aver (eq (kv-vector-supplement kv-vector) hash-table)))
                   ;; Remove address-sensitivity.
                   (reset-array-flags kv-vector sb-vm:vector-addr-hashing-flag)
@@ -3141,8 +3155,13 @@ table itself."
                                  (hash-table-smashed-cells hash-table))
                             (plusp (hash-table-%count hash-table)))
                     (when (plusp (hash-table-%count hash-table))
+                      ;; don't let cull_weak_hash_table_bucket see
+                      ;; key/value not written atomically
+                      (reset-array-flags kv-vector sb-vm:vector-weak-flag)
                       ;; Fill all slots with the empty marker.
                       (fill kv-vector +empty-ht-slot+ :start 2 :end (* (1+ high-water-mark) 2))
+                      (when weak
+                        (logior-array-flags kv-vector sb-vm:vector-weak-flag))
                       ;; Set to 0 only after kv-vector is cleared,
                       ;; or cull_weak_hash_table_bucket will find new dead entries.
                       (setf (hash-table-%count hash-table) 0))
@@ -3301,6 +3320,12 @@ table itself."
       default-rehash-size))
 
 (!defun-from-collected-cold-init-forms !hash-table-cold-init)
+
+(!dont-shake '(hash-table-hash-fun-state +sxstate-max-chain-length-bits+
+               +sxstate-limit-bits+ +highest-sxstate-limit+
+               sxstate-limit make-sxstate sxstate-max-chain-length
+               truncated-hash-p flat-hash-table-p)
+            :test)
 
 #|
 (defun memusage (x)

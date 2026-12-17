@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -314,11 +314,10 @@
                    (t
                     (result simple-vector-widetag)))))
           (intersection-type
-           (let ((types (intersection-type-types ctype)))
-             (loop for type in types
-                   unless (hairy-type-p type)
-                   return (%vector-widetag-and-n-bits-shift (type-specifier type)))
-             (result simple-vector-widetag)))
+           ;; Something upgradable can only come from
+           ;; (and numeric-type (satisfies x)), and that is
+           ;; removed by replace-hairy-type above.
+           (result simple-vector-widetag))
           (character-set-type
            #-sb-unicode (result simple-base-string-widetag)
            #+sb-unicode
@@ -407,8 +406,7 @@
                       (allocate-vector nil widetag length nwords))
     #-ubsan (allocate-vector widetag length nwords)))
 
-(declaim (ftype (sfunction (array) (integer 128 255)) array-underlying-widetag)
-         (inline array-underlying-widetag))
+(declaim (inline array-underlying-widetag))
 (defun array-underlying-widetag (array)
   (macrolet ((generate-table ()
                (macrolet ((to-index (x) `(ash ,x -2)))
@@ -519,16 +517,18 @@
 
 (declaim (inline widetag->element-type))
 (defun widetag->element-type (widetag)
-  (svref #.(let ((a (make-array 32 :initial-element 0)))
-             (dovector (saetp *specialized-array-element-type-properties* a)
-               (let ((tag (saetp-typecode saetp)))
-                 (setf (aref a (ash (- tag #x80) -2)) (saetp-specifier saetp)))))
+  (svref (load-time-value
+          (let ((a (make-array 32 :initial-element 0)))
+            (dovector (saetp *specialized-array-element-type-properties* a)
+              (let ((tag (saetp-typecode saetp)))
+                (setf (aref a (ash (- tag #x80) -2)) (saetp-specifier saetp)))))
+          t)
          (- (ash widetag -2) 32)))
 
-(defun initial-contents-error (content-length length)
-  (error "There are ~W elements in the :INITIAL-CONTENTS, but ~
-                                the vector length is ~W."
-         content-length length))
+(defun initial-element-error (initial-element element-type)
+  (error ":INITIAL-ELEMENT ~S is not of :ELEMENT-TYPE ~
+         ~/sb-impl:print-type-specifier/."
+         initial-element element-type))
 
 (defun initial-contents-list-error (list length)
   (if (proper-list-p list)
@@ -536,6 +536,11 @@
                                 the vector length is ~W."
              (length list) length)
       (error ":INITIAL-CONTENTS is not a proper list.")))
+
+(defun initial-contents-error (content-length length)
+  (error "There are ~W elements in the :INITIAL-CONTENTS, but ~
+         the vector length is ~W."
+         content-length length))
 
 (declaim (inline fill-vector-initial-contents))
 (defun fill-vector-initial-contents (length vector initial-contents)
@@ -774,6 +779,16 @@ of specialized arrays is supported."
   (let ((data (allocate-vector-with-widetag #+ubsan (not initialize) widetag total-size n-bits)))
     (ecase initialize
      (:initial-element
+      ;; The spec says about MAKE-ARRAY that "if INITIAL-ELEMENT is
+      ;; supplied, it must be of the type given by ELEMENT-TYPE",
+      ;; where "must" indicates undefined behavior (CLHS 1.4.2). The
+      ;; FILL below checks INITIAL-ELEMENT against
+      ;; UPGRADED-ELEMENT-TYPE, but here and also in the non-complex
+      ;; case, we choose to expediently follow other implementations
+      ;; in not signalling an error for e.g.
+      ;;
+      ;;   (make-array '(1 1) :element-type 'string
+      ;;                      :initial-element nil)
       (fill (the vector data) initial-data))
      (:initial-contents
       ;; DIMENSIONS can be supplied as a list or integer now
@@ -789,6 +804,25 @@ of specialized arrays is supported."
   (let ((v (make-array (length objects))))
     (do-rest-arg ((x i) objects 0 v)
       (setf (aref v i) x))))
+
+;;; The only reason this doesn't utilize any existing function is that its error-signaling
+;;; is the same as if the APPLY transform didn't exist.
+;;; This name isn't perfect, but is chosen to bring attention to the transform at least.
+(defun apply-vector (list)
+  (declare (optimize speed) (explicit-check))
+  (let ((length 0))
+    (declare (type index length))
+    (do ((tail list (cdr (truly-the cons tail))))
+        ((null tail))
+      (unless (listp tail)
+        (bogus-arg-to-values-list-error tail)
+        (return))
+      (setf length (truly-the index (1+ length))))
+    (let ((result (make-array length))
+          (tail list))
+      (dotimes (i length result)
+        (setf (svref result i) (car (truly-the cons tail))
+              tail (cdr (truly-the cons tail)))))))
 
 
 ;;;; accessor/setter functions
@@ -1297,7 +1331,7 @@ of specialized arrays is supported."
   (array-total-size array))
 
 (defun array-displacement (array)
-  "Return the values of :DISPLACED-TO and :DISPLACED-INDEX-offset
+  "Return the values of :DISPLACED-TO and :DISPLACED-INDEX-OFFSET
    options to MAKE-ARRAY, or NIL and 0 if not a displaced array."
   (declare (type array array))
   (if (and (array-header-p array) ; if unsimple and
@@ -1529,19 +1563,16 @@ of specialized arrays is supported."
                         :displaced-to displaced-to
                         :displaced-index-offset displaced-index-offset)))
       (contents-p ; array former contents replaced by INITIAL-CONTENTS
-       (let ((array-data (data-vector-from-inits dimensions new-total-size widetag n-bits-shift
-                                                 initialize initial-data)))
-         (cond ((adjustable-array-p array)
-                (set-array-header array array-data new-total-size new-fill-pointer
-                                  0 dimensions nil nil))
-               ((array-header-p array)
-                ;; simple multidimensional array.
-                ;; fill-pointer vectors satisfy ADJUSTABLE-ARRAY-P (in SBCL, that is)
-                ;; and therefore are handled by the first stanza of the cond.
-                (%make-array dimensions widetag n-bits-shift
-                             :initial-contents initial-contents))
-               (t
-                array-data))))
+       (if (typep array '(and simple-array (not vector)))
+           (%make-array dimensions widetag n-bits-shift
+                        :initial-contents initial-contents)
+           (let ((array-data (data-vector-from-inits dimensions new-total-size widetag n-bits-shift
+                                                     initialize initial-data)))
+             (cond ((adjustable-array-p array)
+                    (set-array-header array array-data new-total-size new-fill-pointer
+                                      0 dimensions nil nil))
+                   (t
+                    array-data)))))
       ((= rank 1)
        (let ((old-length (array-total-size array)))
          ;; Because ADJUST-ARRAY has to ignore any fill-pointer when
@@ -1584,8 +1615,7 @@ of specialized arrays is supported."
                      (zap-array-data old-data (array-dimensions array)
                                      old-start
                                      new-data dimensions new-total-size
-                                     element-type initial-element
-                                     element-p))
+                                     initial-element element-p))
                  (if (adjustable-array-p array)
                      (set-array-header array new-data new-total-size
                                        nil 0 dimensions nil nil)
@@ -1749,16 +1779,16 @@ of specialized arrays is supported."
 ;;; User visible extension
 (declaim (ftype (sfunction (array) (simple-array * (*))) array-storage-vector))
 (defun array-storage-vector (array)
-  "Returns the underlying storage vector of ARRAY, which must be a non-displaced array.
+  "Return the underlying storage vector of ARRAY, which must be a non-displaced array.
 
 In SBCL, if ARRAY is a of type \(SIMPLE-ARRAY * \(*)), it is its own storage
 vector. Multidimensional arrays, arrays with fill pointers, and adjustable
 arrays have an underlying storage vector with the same ARRAY-ELEMENT-TYPE as
 ARRAY, which this function returns.
 
-Important note: the underlying vector is an implementation detail. Even though
-this function exposes it, changes in the implementation may cause this
-function to be removed without further warning."
+> _Note_: the underlying vector is an implementation detail. Even
+> though this function exposes it, changes in the implementation may
+> cause this function to be removed without further warning."
   ;; KLUDGE: Without TRULY-THE the system is not smart enough to figure out that
   ;; the return value is always of the known type.
   (truly-the (simple-array * (*))
@@ -1777,8 +1807,7 @@ function to be removed without further warning."
 ;;; from the OLD-DATA in an arrangement specified by the OLD-DIMS to
 ;;; the NEW-DATA in an arrangement specified by the NEW-DIMS. OFFSET
 ;;; is a displaced offset to be added to computed indices of OLD-DATA.
-(defun zap-array-data (old-data old-dims offset new-data new-dims new-length
-                       element-type initial-element initial-element-p)
+(defun zap-array-data (old-data old-dims offset new-data new-dims new-length initial-element initial-element-p)
   (declare (list old-dims new-dims)
            (fixnum new-length))
   ;; OLD-DIMS comes from array-dimensions, which returns a fresh list
@@ -1787,26 +1816,15 @@ function to be removed without further warning."
   (setf old-dims (nreverse old-dims)
         new-dims (reverse new-dims))
   (cond ((eq old-data new-data)
-         ;; NEW-LENGTH, ELEMENT-TYPE, INITIAL-ELEMENT, and
-         ;; INITIAL-ELEMENT-P are used when OLD-DATA and NEW-DATA are
-         ;; EQ; in this case, a temporary must be used and filled
-         ;; appropriately. specified initial-element.
-         ;; FIXME: transforming this TYPEP to someting a bit faster
-         ;; would be a win...
-         (unless (or (not initial-element-p)
-                     (typep initial-element element-type))
-           (error "~S can't be used to initialize an array of type ~
-                    ~/sb-impl:print-type-specifier/."
-                  initial-element element-type))
-         (let ((temp (if initial-element-p
-                         (make-array new-length :initial-element initial-element)
-                         (make-array new-length))))
-           (declare (simple-vector temp))
-           (zap-array-data-aux old-data old-dims offset temp new-dims)
-           (dotimes (i new-length)
-             (setf (aref new-data i) (aref temp i)))
-           ;; Kill the temporary vector to prevent garbage retention.
-           (%shrink-vector temp 0)))
+         (multiple-value-bind (widetag shift) (array-underlying-widetag-and-shift (truly-the simple-array old-data))
+           (let ((temp (%make-array new-length widetag shift)))
+             (when initial-element-p
+               (fill temp initial-element))
+             ;; TODO: zap-array-data-aux boxes floats when copying
+             (zap-array-data-aux old-data old-dims offset temp new-dims)
+             (replace new-data temp)
+             ;; Kill the temporary vector to prevent garbage retention.
+             (%shrink-vector temp 0))))
         (t
          ;; When OLD-DATA and NEW-DATA are not EQ, NEW-DATA has
          ;; already been filled with any
@@ -1973,7 +1991,7 @@ function to be removed without further warning."
 ) ; end MACROLET
 
 (defun bit-not (bit-array &optional result-bit-array)
-  "Performs a bit-wise logical NOT on the elements of BIT-ARRAY,
+  "Perform a bit-wise logical NOT on the elements of BIT-ARRAY,
   putting the results in RESULT-BIT-ARRAY. If RESULT-BIT-ARRAY is T,
   BIT-ARRAY is used. If RESULT-BIT-ARRAY is NIL or omitted, a new array is
   created. Both arrays must have the same rank and dimensions."

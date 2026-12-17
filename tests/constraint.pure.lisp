@@ -309,18 +309,17 @@
           '(values (not integer) &optional))))
 
 (with-test (:name (:type-constraint-joining :infinities 1))
-  (assert
-   (ctype= (caddr
-            (sb-kernel:%simple-fun-type
-             (checked-compile
-              `(lambda (number)
-                 (declare (type (or number null) number))
-                 (cond ((null number) nil)
-                       ((sb-ext:float-nan-p number) :nan)
-                       ((= number sb-ext:double-float-positive-infinity) :inf)
-                       ((= number sb-ext:double-float-negative-infinity) :-inf)
-                       (number))))))
-           '(values (or (member nil :nan :inf :-inf) float) &optional))))
+  (assert-type
+   (lambda (number)
+     (declare (type (or number null) number))
+     (cond ((null number) nil)
+           ((sb-ext:float-nan-p number) :nan)
+           ((= number sb-ext:double-float-positive-infinity) :inf)
+           ((= number sb-ext:double-float-negative-infinity) :-inf)
+           (number)))
+   (or (member nil :nan :inf :-inf)
+       (and float (not (float #.single-float-negative-infinity #.single-float-negative-infinity))
+            (not (float #.single-float-positive-infinity #.single-float-positive-infinity))))))
 
 (with-test (:name (:type-constraint-joining :infinities 2))
   (assert
@@ -427,8 +426,7 @@
                  (if (= a b)
                      a
                      (error ""))))))
-           `(values (or (real 10 20) (complex (rational 10 20)) (complex (single-float 10.0 20.0))
-                        (complex (double-float 10.0d0 20.0d0))) &optional)))
+           `(values (or (real 10 20) (complex float)) &optional)))
   (assert
    (ctype= (caddr
             (sb-kernel:%simple-fun-type
@@ -819,7 +817,14 @@
        (if (equalp (the (eql #1#) ht) y)
            (eql y ht)
            t)))
-   boolean))
+   boolean)
+  (assert-type
+   (lambda (x y)
+     (declare ((or string simple-vector) x))
+     (if (equalp x y)
+         y
+         (error "")))
+   vector))
 
 (with-test (:name :bounds-check-constants)
   (assert (= (count 'sb-kernel:%check-bound
@@ -943,6 +948,43 @@
                      nil))
              0)))
 
+(with-test (:name :bounds-check-make-array.ssa)
+  (assert (= (count 'sb-kernel:%check-bound
+                    (ctu:ir1-named-calls
+                     `(lambda (length)
+                        (declare (integer length))
+                        (let ((array (make-array length)))
+                          (labels ((loop-fn (i)
+                                     (when (< i length)
+                                       (setf (aref array i) i)
+                                       (loop-fn (1+ i)))))
+                            (loop-fn 0))))
+                     nil))
+             0))
+  #-sbcl
+  (assert (= (count 'sb-kernel:%check-bound
+                    (ctu:ir1-named-calls
+                     `(lambda (length)
+                        (let ((array (make-array length)))
+                          (labels ((loop-fn (i)
+                                     (when (< i length)
+                                       (setf (aref array i) i)
+                                       (loop-fn (1+ i)))))
+                            (loop-fn 0))))
+                     nil))
+             0))
+  (assert (= (count 'sb-kernel:%check-bound
+                    (ctu:ir1-named-calls
+                     `(lambda (type length)
+                        (let ((array (make-sequence type length)))
+                          (labels ((loop-fn (i)
+                                     (when (< i length)
+                                       (setf (aref array i) i)
+                                       (loop-fn (1+ i)))))
+                            (loop-fn 0))))
+                     nil))
+             0)))
+
 (with-test (:name :bounds-check-down)
   (assert (= (count 'sb-kernel:%check-bound
                     (ctu:ir1-named-calls
@@ -976,6 +1018,50 @@
                         (declare (optimize (debug 2)))
                         (loop for i from (1- (length v)) downto 0
                               collect (svref v i)))
+                     nil))
+             0)))
+
+(with-test (:name :bounds-check-down.ssa)
+  (assert (= (count 'sb-kernel:%check-bound
+                    (ctu:ir1-named-calls
+                     `(lambda (v)
+                        (let ((end (1- (length v))))
+                          (labels ((after-decf (end-1)
+                                     (when (>= end-1 0)
+                                       (svref v end-1))))
+                            (after-decf (1- end)))))
+                     nil))
+             0))
+  (assert (= (count 'sb-kernel:%check-bound
+                    (ctu:ir1-named-calls
+                     `(lambda (v)
+                        (declare (optimize (debug 2)))
+                        (let ((end (1- (length v))))
+                          (labels ((after-decf (end-1)
+                                     (when (>= end-1 0)
+                                       (svref v end-1))))
+                            (after-decf (1- end)))))
+                     nil))
+             0))
+  (assert (= (count 'sb-kernel:%check-bound
+                    (ctu:ir1-named-calls
+                     `(lambda (v)
+                        (labels ((loop-fn (i acc)
+                                   (if (>= i 0)
+                                       (loop-fn (1- i) (cons (svref v i) acc))
+                                       acc)))
+                          (loop-fn (1- (length v)) nil)))
+                     nil))
+             0))
+  (assert (= (count 'sb-kernel:%check-bound
+                    (ctu:ir1-named-calls
+                     `(lambda (v)
+                        (declare (optimize (debug 2)))
+                        (labels ((loop-fn (i acc)
+                                   (if (>= i 0)
+                                       (loop-fn (1- i) (cons (svref v i) acc))
+                                       acc)))
+                          (loop-fn (1- (length v)) nil)))
                      nil))
              0)))
 
@@ -1193,6 +1279,39 @@
              (< bbb j))))
     ((3) t)))
 
+(with-test (:name :constraint-amount.ssa)
+  (assert (= (count 'sb-kernel:%check-bound
+                    (ctu:ir1-named-calls
+                     `(lambda (v)
+                        (labels ((loop-fn (i acc)
+                                   (if (< i (- (length v) 2))
+                                       (loop-fn (+ i 2) (+ acc (svref v (1+ i))))
+                                       acc)))
+                          (loop-fn 0 0)))
+                     nil))
+             0))
+  (assert (= (count 'sb-kernel:%check-bound
+                    (ctu:ir1-named-calls
+                     `(lambda (v)
+                        (labels ((loop-fn (i acc)
+                                   (if (>= i 0)
+                                       (loop-fn (1- i) (cons (svref v (1+ i)) acc))
+                                       acc)))
+                          (loop-fn (- (length v) 2) nil)))
+                     nil))
+             0))
+  (checked-compile-and-assert
+      ()
+      `(lambda (a)
+         (declare (type fixnum a))
+         (let ((j (+ a most-positive-fixnum)))
+           (labels ((loop-fn (i bbb)
+                      (if (< i a)
+                          (loop-fn (1+ i) (1+ bbb))
+                          (< bbb j))))
+             (loop-fn 0 a))))
+    ((3) t)))
+
 (with-test (:name :constraint-multiple-eql-variables)
   (assert-type
    (lambda (x y)
@@ -1394,7 +1513,33 @@
      (if (> (car x) 1)
          t
          (consp x)))
-   (eql t)))
+   (eql t))
+  (assert-type
+   (lambda (x)
+     (if (eql (car x) 10)
+         x
+         (error "")))
+   cons)
+  (assert-type
+   (lambda (x y)
+     (declare (integer y))
+     (if (eql (car x) y)
+         x
+         (error "")))
+   cons)
+  (assert-type
+   (lambda (x)
+     (if (eq (car x) 10)
+         x
+         (error "")))
+   cons)
+  (assert-type
+   (lambda (x y)
+     (declare (integer y))
+     (if (eq (car x) y)
+         x
+         (error "")))
+   cons))
 
 (with-test (:name :char-code)
   (assert-type
@@ -2165,6 +2310,7 @@
                         (loop
                          (let ((new (+ v 1)))
                            (setf v new)))))))
+
 (with-test (:name :join-equality-constraints-loop)
   (checked-compile
    `(lambda (data n d j)
@@ -2190,3 +2336,648 @@
              (go g826)))
 
         (do ((index22 0 d)) ((or j index22)))))))
+
+(with-test (:name :delete-redundant-set-delay)
+  (checked-compile-and-assert
+      ()
+      `(lambda (a)
+         (let ((b 0))
+           (let ((c b))
+             (if (eql a 0)
+                 (setf b c))
+             a)))
+    ((0) 0)
+    ((1) 1)
+    ((2) 2)))
+
+
+(with-test (:name :constraint-bounds-preserve-correct.ssa)
+  (checked-compile-and-assert
+      ()
+      `(lambda (dst-start-word nwords)
+         (declare (type (mod 50) dst-start-word nwords))
+         (let ((count 0))
+           (when (plusp nwords)
+             (let ((dst-end-word (the (mod 100) (+ dst-start-word nwords))))
+               (labels ((rec (dst-index)
+                          (unless (>= dst-index dst-end-word)
+                            (incf count 1)
+                            (rec (the (mod 100) (1+ dst-index))))))
+                 (rec dst-start-word))))
+           count))
+    ((0 7) 7)))
+
+(with-test (:name :constraint-bounds-preserve-correct)
+  (checked-compile-and-assert
+   ()
+   `(lambda (dst-start-word nwords)
+      (declare (type (mod 50) dst-start-word nwords))
+      (let ((count 0))
+        (when (plusp nwords)
+          (let ((dst-end-word (the (mod 100) (+ dst-start-word nwords))))
+            (do ((dst-index dst-start-word (the (mod 100) (1+ dst-index))))
+                ((>= dst-index dst-end-word))
+              (declare (type (mod 100) dst-index))
+              (incf count 1))))
+        count))
+   ((0 7) 7)))
+
+(with-test (:name :join-types-in-loops)
+  (assert-type
+   (lambda (value seq)
+     (declare (simple-vector seq) (fixnum value))
+     (labels ((recurse (start end)
+                (when (< start end)
+                  (let ((i (+ start (truncate (- end start) 2))))
+                    (cond ((< value (svref seq i)) (recurse start i))
+                          ((> value (svref seq i)) (recurse (1+ i) end))
+                          (t start))))))
+       (recurse 0 (length seq))))
+   (or null (mod #.(1- array-dimension-limit)))))
+
+(with-test (:name (:loop-var-type :set-before-loop))
+  (assert-type
+   (lambda (n)
+     (declare (fixnum n))
+     (let ((i 42) (seen 0))
+       (setq i 0)
+       (loop (when (>= i n) (return seen))
+             (setq seen i)
+             (setq i (1+ i)))))
+   (mod #.most-positive-fixnum)))
+
+(with-test (:name (:loop-var-type :test-after-set))
+  (assert-type
+   (lambda (n)
+     (declare (fixnum n))
+     (let ((i 42) (seen 0))
+       (setq i 0)
+       (loop (setq seen i)
+             (setq i (1+ i))
+             (when (>= i n) (return seen)))))
+   (mod #.most-positive-fixnum)))
+
+(with-test (:name (:loop-var-type :reset-in-loop))
+  (assert-type
+   (lambda (n c)
+     (declare (fixnum n))
+     (let ((i 0) (seen 0))
+       (loop (when (>= i n) (return seen))
+             (setq seen i)
+             (if c (setq i (1+ i)) (setq i 0)))))
+   (mod #.most-positive-fixnum)))
+
+(with-test (:name (:loop-var-type :initial-value))
+  (assert-type
+   (lambda (n)
+     (declare (fixnum n))
+     (let ((i 0) (seen 0))
+       (loop (when (>= i n) (return seen))
+             (setq seen i)
+             (setq i (1+ i)))))
+   (mod #.most-positive-fixnum))
+  (assert-type
+   (lambda (n)
+     (declare (fixnum n))
+     (labels ((f (i seen) (if (>= i n) seen (f (1+ i) i))))
+       (f 0 0)))
+   (mod #.most-positive-fixnum)))
+
+(with-test (:name (:widening :float))
+  ;; The type of F used to lose one more halving each round of
+  ;; constraint propagation until the reoptimize limit.
+  (assert-type
+   (lambda (n m)
+     (let ((f 1000.0))
+       (declare (type (single-float 0.0 1000.0) f))
+       (tagbody
+        :next
+          (unless (> f n)
+            (go :end))
+          (funcall m f)
+          (setq f (/ f 2.0))
+          (go :next)
+        :end)
+       f))
+   (or (single-float 0.0 500.0) (single-float 1000.0 1000.0))))
+
+(with-test (:name (:constraint-loop :lp2168862))
+  (checked-compile-and-assert
+   ()
+   `(lambda (f)
+      (prog ((lv4 0)
+             (lv2 0))
+       next-loop
+         (if (> lv4 1)
+             (return))
+       next-loop2
+         (if (> lv2 1)
+             (go end-loop))
+         (let ((v3 lv2))
+           (if (< 1 v3)
+               (block nil (funcall f (lambda () (return))))
+               (let ((v3 lv4)
+                     (v6 lv2))
+                 (if (= v6 v3)
+                     (let ((lv2 0))
+                       (tagbody tag (incf lv2)))))))
+         (incf lv2)
+         (go next-loop2)
+       end-loop
+         (incf lv4)
+         (go next-loop)))
+   ((#'funcall) nil)))
+
+(with-test (:name (:constraint-propagation :function-called-in-a-loop))
+  ;; lp#2052697, lp#2052907: these looped when the functions were
+  ;; propagated into before the calls to them.
+  (checked-compile-and-assert
+      (:allow-style-warnings t)
+      `(lambda (a b c)
+         (prog1
+             (case a
+               ((3188) c)
+               (t 132240))
+           (loop repeat 3
+                 sum (progn
+                       (tagbody
+                          (flet ((%f7 (&optional (f7-2 0) (f7-3 81) &key (key1 (go 5)))
+                                   (declare (ignore f7-2 f7-3 key1))
+                                   675155407991333))
+                            (declare (notinline %f7))
+                            (%f7 a 18354665292)
+                            228559833622833108)
+                        5)
+                       b))))
+    ((1 2 3) 132240)
+    ((3188 2 3) 3))
+  (checked-compile-and-assert
+      ()
+      `(lambda (c)
+         (declare (notinline identity funcall))
+         (loop repeat 2
+               do (tagbody
+                     (labels ((%f (x &key (y (go out)))
+                                (declare (ignore x y))
+                                0))
+                       (prog1
+                           (identity (%f (%f 0)))
+                         (funcall #'%f (go out))))
+                   out)
+               sum c))
+    ((5) 10)))
+
+(with-test (:name :local-call-without-callers)
+  (checked-compile
+   `(lambda (c)
+      (declare (integer c))
+      (loop for lv1 below 1
+            sum (progn
+                  (tagbody
+                     (labels ((f ()
+                                (and t (go n))))
+                       (when (progn (f) 0)
+                         (if (<= c 0)
+                             (f))))
+                   n)
+                  c))))
+  (assert (nth-value 1
+                     (checked-compile
+                      `(lambda (b)
+                         (the list b)
+                         (loop repeat 10
+                               do
+                               (block nil
+                                 (flet ((r ()
+                                          (return)))
+                                   (declare (notinline r))
+                                   (print (the integer b))
+                                   (r)))))
+                      :allow-warnings t)))
+  (checked-compile
+   `(lambda ()
+      (let ((i15 4))
+        (let (y16)
+          (tagbody
+           next-loop
+             (setq y16
+                   (let ((v29 i15))
+                     (tagbody
+                        (flet ((g30 ()
+                                 (go l31)))
+                          (if (>= y16 v29)
+                              (progn (setq v29 y16) (g30))))
+                      l31)
+                     v29))
+             (setq i15 (1+ i15))
+             (go next-loop))))))
+  (checked-compile
+   `(lambda (n)
+      (flet ((f (m)
+               m
+               (labels ((b (v)
+                          (b *)))
+                 (b n))))
+        (declare (notinline f))
+        (f (labels ((d (v)
+                      (declare (optimize speed)
+                               (list v))
+                      (when n (d *))))
+             (d 0)))))
+   :allow-warnings t))
+
+(with-test (:name :same-ref-reoptimization)
+  (assert (nth-value 1
+                     (checked-compile
+                      `(lambda (a)
+                         (values
+                          (let ((b *))
+                            (if (> a a)
+                                (setq b a)
+                                (setq b 5d0))
+                            (the integer b))
+                          (setf a 1)))
+                      :allow-warnings t))))
+
+(with-test (:name :join-equality-constraints-all-amounts)
+  (checked-compile
+   `(lambda (a b)
+      (declare ((unsigned-byte 16) a))
+      (labels ((f (j k)
+                 (if b
+                     (f k j))))
+        (f (truncate (+ a 2) 2) a)))))
+
+(with-test (:name :same-ref-multiple-uses)
+  (checked-compile-and-assert
+      ()
+      `(lambda ()
+         (let ((a 3))
+           (+ a
+              (if (< a 5)
+                  (progn
+                    (setq a (- a a))
+                    a)
+                  a))))
+    (() 3)))
+
+(with-test (:name :unreachable-locals)
+  (assert-type
+   (lambda () (labels ((r (n) (r 1) 2))
+                (declare (notinline r))
+                (r (error ""))))
+   ;; Should be NIL, but it's not too important
+   (eql 2)))
+
+(with-test (:name :set-elimination)
+  ;; The debugger wants frame variables to exist so incorrect values
+  ;; do not get shown.
+  (assert (not (ctu:ir1-named-calls
+                `(lambda (x)
+                   (declare (optimize (debug 0)))
+                   (setf x (truncate x 3))
+                   2))))
+  (assert (not (ctu:ir1-named-calls
+                `(lambda (x)
+                   (let ((y x))
+                     (setf y (truncate y 3))
+                     2))))))
+
+(with-test (:name :not-type-unions)
+  (assert-type
+   (lambda (a)
+     (declare ((unsigned-byte 8) a))
+     (cond ((= a 0) 1)
+           ((= a 255) 1)
+           (t a)))
+   (integer 1 254))
+  (assert-type
+   (lambda (a)
+     (declare (real a))
+     (cond ((= a 32.0) 1)
+           (t a)))
+   (and real (not (real 32 32)))))
+
+(with-test (:name :not-eq)
+  (assert-type
+   (lambda (a)
+     (declare (integer a))
+     (cond ((eq a (expt 2 68)) 1)
+           (t a)))
+   integer))
+
+(with-test (:name :type-from-constraints-if-test)
+  (checked-compile
+   `(lambda (y)
+     (declare (list y))
+     (when y
+       (check-type y cons)))))
+
+(with-test (:name :char-code-back)
+  (assert-type
+   (lambda (c y)
+     (let ((y (the (integer 4 9) y)))
+       (if (eql (char-code c) y)
+           nil
+           (and (< 4 (char-code c)) (< (char-code c) 9)))))
+   boolean))
+
+(with-test (:name :inherit-equality-p-char-equal)
+  (assert-type
+   (lambda (x y z)
+     (if (eq y z)
+         (if (char-equal x y)
+             (eq x z)
+             t)
+         t))
+   boolean))
+
+(with-test (:name :opaque-type-intersections)
+ (assert-type
+  (lambda ()
+    (let ((v 9))
+      (setq v (the (satisfies eval) 1d0))
+      (max 6 v)))
+  (eql 6)))
+
+(with-test (:name :loop-number-five-thousand)
+  (checked-compile
+   `(lambda (w)
+      (declare (optimize (debug 2)))
+      (let ((v 4))
+        (loop (if (> v 5)
+                  (return))
+              (loop
+               (if *
+                   (return))
+               (tagbody
+                  (flet ((g ()
+                           (go l)))
+                    (when w
+                      (g))
+                    (setq w v))
+                l)
+               (print 1))
+              (incf v)))))
+  (checked-compile
+   `(lambda ()
+      (declare (optimize (debug 2)))
+      (labels ((f0 ())
+               (f1 (a36)
+                 (let ((acc41 (logand a36 1023)))
+                   (loop for e39 in *
+                         for i40 below 8
+                         do (setq acc41
+                                  (let (v43)
+                                    (tagbody
+                                       (flet ((g44 ()
+                                                (go l45)))
+                                         (when acc41 (g44))
+                                         (setq v43 a36))
+                                     l45)
+                                    v43))))))
+        (values (+
+                 (f1
+                  (let ((acc56 (rem * 4)))
+                    acc56)))
+                #'f0)))
+   :allow-warnings t))
+
+(with-test (:name :constrain-float-type-normalize-zero)
+  (assert-type
+   (lambda (x y z)
+     (declare ((double-float -1.0d0 5.0d0) x)
+              ((double-float -1.0d0 1.0d0) y)
+              ((double-float -1.0d0 2.0d0) z))
+     (if (and (typep x '(or (eql 0.0d0) (double-float 4.0d0 5.0d0)))
+              (< x y)
+              (< x z))
+         (if (eql x -0.0d0)
+             0
+             1)
+         1))
+   (eql 1))
+  (assert-type
+   (lambda (x)
+     (declare (double-float x))
+     (min x -0d0))
+   (double-float * 0d0))
+  (assert-type
+   (lambda (x)
+     (declare (single-float x))
+     (min -0f0 x))
+   (or (member -0.0) (single-float * (0.0)))))
+
+(with-test (:name :truncate-zerop)
+  (assert-type
+   (lambda (a b c)
+     (declare (unsigned-byte a b c)
+              (optimize (debug 2)))
+     (multiple-value-bind (q) (floor (+ a c) b)
+       (when (zerop q)
+         (> a b))))
+   null)
+  (assert-type
+   (lambda (a)
+     (declare (unsigned-byte a)
+              (optimize (debug 2)))
+     (multiple-value-bind (q) (floor a 5)
+       (if (zerop q)
+           a
+           (error ""))))
+   (mod 5))
+  (assert-type
+   (lambda (a b)
+     (declare (unsigned-byte a b)
+              (optimize (debug 2)))
+     (multiple-value-bind (q) (floor (+ a b) 9)
+       (if (zerop q)
+           (values a b)
+           (error ""))))
+   (values (mod 9) (mod 9) &optional))
+  (assert-type
+   (lambda (a)
+     (declare (unsigned-byte a)
+              (optimize (debug 2)))
+     (multiple-value-bind (q) (floor a 9)
+       (if (zerop q)
+           (error "")
+           a)))
+   (integer 9)))
+
+(with-test (:name :fill-item-type)
+  (assert-type
+   (lambda (x n)
+     (declare ((or (vector double-float)
+                   (vector single-float)) x))
+     (fill x n)
+     n)
+   float)
+  (assert-type
+   (lambda (x n)
+     (declare ((vector double-float) x))
+     (fill x n)
+     n)
+   double-float)
+  (assert-type
+   (lambda (x n)
+     (declare ((simple-array double-float (*)) x))
+     (fill x n)
+     n)
+   double-float)
+  (assert-type
+   (lambda (x)
+     (declare (vector x))
+     (fill x 'y)
+     x)
+   (vector t))
+  (assert-type
+   (lambda (x)
+     (fill x 'y)
+     x)
+   (or list (vector t))))
+
+(with-test (:name :=-type)
+  (assert-type
+   (lambda (x y)
+     (declare (integer y))
+     (if (= x y)
+         x
+         (error "")))
+   (and number (not ratio) (not (complex rational))))
+  (assert-type
+   (lambda (x y)
+     (declare (real y))
+     (if (equalp x y)
+         x
+         (error "")))
+   (and number (not (complex rational))))
+  (assert-type
+   (lambda (x y)
+     (declare ((integer 4 5) y))
+     (if (equalp x y)
+         x
+         (error "")))
+   (or (or (float 4.0 5.0) (integer 4 5)) (complex float)))
+  (assert-type
+   (lambda (x)
+     (if (equalp x 10)
+         (error "")
+         x))
+    (not (real 10 10))))
+
+(with-test (:name :logcount-back)
+  (assert-type
+   (lambda (i)
+     (if (= (logcount i) 1)
+         i
+         (error "")))
+   (or (integer * -2) (integer 1)))
+  (assert-type
+   (lambda (i)
+     (if (> (logcount i) 1)
+         i
+         (error "")))
+   (or (integer * -4) (integer 3))))
+
+(with-test (:name :integer-length-back)
+  (assert-type
+   (lambda (i)
+     (let ((l (integer-length i)))
+       (if (= l 0)
+           i
+           (error "~a" i))))
+   (integer -1 0))
+  (assert-type
+   (lambda (i)
+     (let ((l (integer-length i)))
+       (if (= l 3)
+           i
+           (error "~a" i))))
+   (or (integer -8 -5) (integer 4 7)))
+  (assert-type
+   (lambda (i)
+     (let ((l (integer-length i)))
+       (if (> l 0)
+           i
+           (error "~a" i))))
+   (or (integer * -2) (integer 1)))
+  (assert-type
+   (lambda (i)
+     (let ((l (integer-length i)))
+       (if (> l 10)
+           i
+           (error "~a" i))))
+   (or (integer * -1025) (integer 1024)))
+  (assert-type
+   (lambda (i)
+     (declare (fixnum i))
+     (let ((l (integer-length i)))
+       (if (< l 4)
+           i
+           (error "~a" i))))
+   (integer -8 7))
+  (assert-type
+   (lambda (i)
+     (let ((l (integer-length i)))
+       (if (> l 3)
+           (error "~a" i)
+           i)))
+   (integer -8 7))
+  (assert-type
+   (lambda (i)
+     (let ((l (integer-length i)))
+       (if (< l 4)
+           (error "~a" i)
+           i)))
+   (or (integer * -9) (integer 8)))
+  (assert-type
+   (lambda (i)
+     (let ((l (integer-length i)))
+       (if (typep l '(integer 2 4))
+           i
+           (error "~a" i))))
+   (or (integer -16 -3) (integer 2 15)))
+  (assert-type
+   (lambda (i)
+     (let ((l (integer-length i)))
+       (if (typep l '(real (1.0) (4.0)))
+           i
+           (error "~a" i))))
+   (or (integer -8 -3) (integer 2 7)))
+  (assert-type
+   (lambda (i)
+     (declare ((unsigned-byte 8) i))
+     (let ((l (integer-length i)))
+       (if (= l 3)
+           i
+           (error "~a" i))))
+   (integer 4 7)))
+
+(with-test (:name :contradictory-vector-length)
+  (checked-compile-and-assert ()
+      `(lambda (v)
+         (if (> (length v) 1)
+             (if (< (length v) 1)
+                 (svref v (length v)))))
+    ((#()) nil)
+    ((#(1 2)) nil))
+  (checked-compile-and-assert ()
+      `(lambda (v)
+         (if (> (length v) 1)
+             (if (< (length v) 1)
+                 (logand (- (length (the simple-vector v))) 15))))
+    ((#()) nil)
+    ((#(1 2)) nil))
+  (checked-compile-and-assert ()
+      `(lambda (v w n)
+         (declare (simple-vector v w))
+         (let ((a v)
+               (r nil))
+           (when (> (length a) 2)
+             (dotimes (i n)
+               (when (< (length a) 2)
+                 (push (length a) r))
+               (setq a w)))
+           r))
+    ((#(1 2 3) #(9) 3) '(1 1) :test #'equal)))

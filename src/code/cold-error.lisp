@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -72,10 +72,9 @@
         (setf *break-on-signals* new-value)))))
 
 (defun signal (datum &rest arguments)
-  "Invokes the signal facility on a condition formed from DATUM and
-   ARGUMENTS. If the condition is not handled, NIL is returned. If
-   (TYPEP condition *BREAK-ON-SIGNALS*) is true, the debugger is invoked
-   before any signalling is done."
+  "Signal the condition denoted by DATUM and ARGUMENTS. If the condition
+  is not handled, return NIL. If (TYPEP condition *BREAK-ON-SIGNALS*)
+  is true, the debugger is invoked before any signalling is done."
   (declare (explicit-check))
   (%signal (apply #'coerce-to-condition datum 'simple-condition 'signal arguments)))
 (defun %signal (condition)
@@ -102,8 +101,8 @@
 ;;;; working with *CURRENT-ERROR-DEPTH* and *MAXIMUM-ERROR-DEPTH*
 
 ;;; counts of nested errors (with internal errors double-counted)
-(defvar *maximum-error-depth*) ; this gets set to 10 in !COLD-INIT
 (sb-impl:define-thread-local *current-error-depth* 0)
+(declaim (fixnum *current-error-depth*))
 
 ;;; INFINITE-ERROR-PROTECT is used by ERROR and friends to keep us out
 ;;; of hyperspace.
@@ -120,25 +119,11 @@
 (push '("SB-KERNEL" infinite-error-protect) *!removable-symbols*)
 
 ;;; a helper function for INFINITE-ERROR-PROTECT
+;;; This is the cold-init variant which just barfs right away
 (defun infinite-error-protector ()
   (/show "entering INFINITE-ERROR-PROTECTOR" *CURRENT-ERROR-DEPTH*)
-  ;; *MAXIMUM-ERROR-DEPTH* is not bound during cold-init, and testing BOUNDP
-  ;; is superfluous since REALP will return false either way.
-  (let ((cur (locally (declare (optimize (safety 0))) *current-error-depth*))
-        (max (locally (declare (optimize (safety 0))) *maximum-error-depth*)))
-    (cond ((or (not (fixnump cur)) (not (fixnump max)))
-           (%primitive print "Argh! corrupted error depth, halting")
-           (%primitive sb-c:halt))
-          ((> cur max)
-           (/show "*MAXIMUM-ERROR-DEPTH*" max)
-           (/show0 "in INFINITE-ERROR-PROTECTOR, calling ERROR-ERROR")
-           (sb-impl::error-error "Help! "
-                        cur
-                        " nested errors. "
-                        "SB-KERNEL:*MAXIMUM-ERROR-DEPTH* exceeded."))
-          (t
-           (/show0 "returning normally from INFINITE-ERROR-PROTECTOR")
-           (1+ *current-error-depth*)))))
+  (%primitive print "Argh! corrupted error depth, halting")
+  (%primitive sb-c:halt))
 
 (defun error (datum &rest arguments)
   "Invoke the signal facility on a condition formed from DATUM and ARGUMENTS.

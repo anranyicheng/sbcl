@@ -22,7 +22,7 @@
           sb-c::%check-bound
           sb-kernel:%bit-pos-fwd/1))
 
-(import 'ctu:inspect-ir)
+(import '(ctu:inspect-ir ctu:ir2-vops))
 
 (defun ir-full-calls (form)
   (let (calls)
@@ -43,21 +43,10 @@
      (lambda (component)
        (ctu:do-blocks (block component)
          (ctu:do-nodes (node nil block)
-           (when (basic-combination-p node)
+           (when (and (basic-combination-p node)
+                      (not (eq (sb-c::basic-combination-kind node) :local)))
              (push node calls))))))
     calls))
-
-(defun ir2-vops (form)
-  (let (vops)
-    (inspect-ir
-     form
-     (lambda (component)
-       (ctu:do-ir2-blocks (block component)
-         (do ((vop (sb-c::ir2-block-start-vop block)
-                   (sb-c:vop-next vop)))
-             ((null vop))
-           (push (sb-c:vop-name vop) vops)))))
-    vops))
 
 (with-test (:name :%bit-pos-fwd/1-tail-called)
   (destructuring-bind (combination)
@@ -143,6 +132,29 @@
                                   :key
                                   (lambda (&optional z)
                                     z))))))))
+
+;;; A signed 128-bit integer whose type fits in a word is moved to one as
+;;; its low word, not boxed as an integer and then untagged.
+(with-test (:name (:representation :signed-128 :to-word)
+            :skipped-on (not (or :arm64 :x86-64)))
+  (let ((vops (ir2-vops '(lambda (bits i n)
+                          (declare (simple-bit-vector bits) (sb-int:index i n))
+                          (loop for j from (* i i) to n by i
+                                do (setf (sbit bits j) 0))))))
+    (assert (find "MOVE-FROM-128-TO-WORD" vops :test #'string=))
+    (assert (not (find "MOVE-FROM-128" vops :test #'string=)))))
+
+;;; Y is stored twice, and boxed once for both.
+(with-test (:name (:representation :coercion :reused))
+  (assert (= (count-if (lambda (name)
+                         (search "MOVE-FROM-UNSIGNED" (symbol-name name)))
+                       (ir2-vops '(lambda (x v)
+                                   (declare (type sb-ext:word x) (simple-vector v))
+                                   (let ((y (logand (* x 3) sb-ext:most-positive-word)))
+                                     (setf (svref v 0) y
+                                           (svref v 1) y)
+                                     nil))))
+             1)))
 
 #+sb-devel
 (with-test (:name (:assignment-convert :iterative-tail))
@@ -303,6 +315,210 @@
       (assert (eq (funcall fun -3) 'GOOD))
       (assert assignment))))
 
+;;; Check that we can convert a group of mutually tail recursive
+;;; lambdas entered by tail calls.
+#+sb-devel
+(with-test (:name (:assignment-convert :group-entered-by-tail-calls))
+  (let ((converted '()))
+    (let ((fun (inspect-ir
+                '(lambda (n)
+                  (labels ((my-even? (n)
+                             (if (zerop n) t (my-odd? (1- n))))
+                           (my-odd? (n)
+                             (if (zerop n) nil (my-even? (1- n)))))
+                    (if (plusp n)
+                        (my-even? n)
+                        (my-odd? n))))
+                (lambda (component)
+                  (dolist (lambda (sb-c::component-lambdas component))
+                    (dolist (lambda-let (sb-c::lambda-lets lambda))
+                      (when (sb-c::functional-kind-eq lambda-let sb-c::assignment)
+                        (push lambda-let converted))))))))
+      (assert (eq (funcall fun 4) t))
+      (assert (eq (funcall fun 7) nil))
+      (assert (eq (funcall fun 0) nil))
+      (assert (= (length converted) 2))))) ; MY-EVEN?, MY-ODD?
+
+;;; The example in 5.1 of Fluet and Weeks "Contification using
+;;; Dominators", which the A_cont analysis can handle, but A_call
+;;; cannot. In this case, FM, F, G and H all have the same
+;;; continuation.
+#+sb-devel
+(with-test (:name (:assignment-convert :fluet-weeks-5.1))
+  (let ((converted '()))
+    (let ((fun (inspect-ir
+                '(lambda (b x y flag)
+                  (labels ((fm (n x)
+                             (if flag
+                                 (f (1- n) (1+ x) t)
+                                 (g (1+ n) (1- x) t)))
+                           (f (n x flag1)
+                             (if flag1
+                                 (g (* 2 n) (- 2 x) nil)
+                                 (h (* n n))))
+                           (g (n x flag2)
+                             (if flag2
+                                 (f (1+ n) (+ x 2) nil)
+                                 (h (* n x))))
+                           (h (y)
+                             (* y y)))
+                    (+ 2
+                       (if (= b 5)
+                           (fm x x)
+                           (fm b y)))))
+                (lambda (component)
+                  (dolist (lambda (sb-c::component-lambdas component))
+                    (dolist (lambda-let (sb-c::lambda-lets lambda))
+                      (when (sb-c::functional-kind-eq lambda-let sb-c::assignment)
+                        (push lambda-let converted))))))))
+      (assert (= (funcall fun 1 2 3 t) 2))
+      (assert (= (funcall fun 1 2 3 nil) 83))
+      (assert (= (length converted) 4))))) ; F, G, FM, H
+
+;;; A modified version of the above test, but with an outside call for
+;;; H.
+#+sb-devel
+(with-test (:name (:assignment-convert :fluet-weeks-5.1-modified))
+  (let ((converted '()))
+    (let ((fun (inspect-ir
+                '(lambda (b x y flag)
+                  (labels ((fm (n x)
+                             (if flag
+                                 (f (1- n) (1+ x) t)
+                                 (g (1+ n) (1- x) t)))
+                           (f (n x flag1)
+                             (if flag1
+                                 (g (* 2 n) (- 2 x) nil)
+                                 (h (* n n))))
+                           (g (n x flag2)
+                             (if flag2
+                                 (f (1+ n) (+ x 2) nil)
+                                 (h (* n x))))
+                           (h (y)
+                             (* y y)))
+                    (+ 2
+                       (cond ((= b 5)
+                              (fm x x))
+                             ((= (mod b 10) 9)
+                              (h x))
+                             (t
+                              (fm b y))))))
+                (lambda (component)
+                  (dolist (lambda (sb-c::component-lambdas component))
+                    (dolist (lambda-let (sb-c::lambda-lets lambda))
+                      (when (sb-c::functional-kind-eq lambda-let sb-c::assignment)
+                        (push lambda-let converted))))))))
+      (assert (= (funcall fun 1 2 3 t) 2))
+      (assert (= (funcall fun 1 2 3 nil) 83))
+      (assert (= (length converted) 4))))) ; F, G, FM, H
+
+;;; The example in 5.2 of Fluet and Weeks "Contification via
+;;; Dominators", which both the A_cont analysis and A_call analyses
+;;; cannot handle. In light of this, they present the maximal A_dom
+;;; analysis. In this case, F, G1, G2 and H all have the same
+;;; continuation.
+#+sb-devel
+(with-test (:name (:assignment-convert :fluet-weeks-5.2))
+  (let ((converted '()))
+    (let ((fun (inspect-ir
+                '(lambda (b x y flag)
+                  (labels ((fm (n x flag1)
+                             (if flag1
+                                 (f (1- n) (1+ x))
+                                 (f (1+ n) (1- x))))
+                           (f (n x)
+                             (cond ((= flag 0)
+                                    (g1 (* 2 n) x))
+                                   ((= flag 1)
+                                    (g1 (* n x) x))
+                                   ((= flag 2)
+                                    (g2 (* 2 n) x))
+                                   ((= flag 3)
+                                    (g2 (* n x) x))))
+                           (g1 (n x)
+                             (h (* n x)))
+                           (g2 (n x)
+                             (h (- n x)))
+                           (h (y)
+                             (* y y)))
+                    (+ 2
+                       (fm x x t)
+                       (fm b y nil))))
+                (lambda (component)
+                  (dolist (lambda (sb-c::component-lambdas component))
+                    (dolist (lambda-let (sb-c::lambda-lets lambda))
+                      (when (sb-c::functional-kind-eq lambda-let sb-c::assignment)
+                        (push lambda-let converted))))))))
+      (assert (= (funcall fun 1 2 3 0) 102))
+      (assert (= (funcall fun 1 2 3 1) 147))
+      (assert (= (funcall fun 1 2 3 2) 7))
+      (assert (= (funcall fun 1 2 3 3) 6))
+      (assert (= (length converted) 4))))) ; F, G1, G2, H
+
+;;; A, B and C are mutually tail recursive, so all three return to the
+;;; continuation of the LIST call, which is where the A_dom analysis
+;;; contifies them. C is only ever called from A and B, that is, from
+;;; inside its own group of mutually tail recursive lambdas, so it has no
+;;; call from outside the group to be spliced in at until A and B have
+;;; been converted and the tail calls to C have become ordinary calls
+;;; returning to that continuation. C cannot be LET converted instead
+;;; either, as it has more than one reference.
+#+sb-devel
+(with-test (:name (:assignment-convert :no-call-from-outside-group))
+  (let ((converted '()))
+    (let ((fun (inspect-ir
+                '(lambda (n)
+                  (labels ((a (i)
+                             (if (<= i 0) :a (c (1- i))))
+                           (b (i)
+                             (if (<= i 0) :b (c (- i 2))))
+                           (c (i)
+                             (if (oddp i) (a (1- i)) (b (1- i)))))
+                    (list (if (plusp n)
+                              (a n)
+                              (b n)))))
+                (lambda (component)
+                  (dolist (lambda (sb-c::component-lambdas component))
+                    (dolist (lambda-let (sb-c::lambda-lets lambda))
+                      (when (sb-c::functional-kind-eq lambda-let sb-c::assignment)
+                        (push lambda-let converted))))))))
+      (assert (equal (funcall fun 6) '(:a)))
+      (assert (equal (funcall fun -3) '(:b)))
+      (assert (= (length converted) 3))))) ; A, B, C
+
+;;; Like the previous test, except that the members with no call from
+;;; outside the group form a cycle: D1 is called from A and D2 while D2 is
+;;; called from B and D1, and neither can be converted on its own
+;;; beforehand the way C is above, as their callers are in two different
+;;; environments. Converting a member only needs one of its callers to
+;;; have been converted already though, so D1 can follow A and D2 can
+;;; follow B, and the cycle between the two of them does not matter.
+#+sb-devel
+(with-test (:name (:assignment-convert :cycle-of-calls-from-inside-group))
+  (let ((converted '()))
+    (let ((fun (inspect-ir
+                '(lambda (n)
+                  (labels ((a (i)
+                             (if (<= i 0) :a (d1 (1- i))))
+                           (b (i)
+                             (if (<= i 0) :b (d2 (1- i))))
+                           (d1 (i)
+                             (if (oddp i) (d2 (1- i)) (a (1- i))))
+                           (d2 (i)
+                             (if (oddp i) (d1 (1- i)) (b (1- i)))))
+                    (list (if (plusp n)
+                              (a n)
+                              (b n)))))
+                (lambda (component)
+                  (dolist (lambda (sb-c::component-lambdas component))
+                    (dolist (lambda-let (sb-c::lambda-lets lambda))
+                      (when (sb-c::functional-kind-eq lambda-let sb-c::assignment)
+                        (push lambda-let converted))))))))
+      (assert (equal (funcall fun 7) '(:a)))
+      (assert (equal (funcall fun 6) '(:b)))
+      (assert (equal (funcall fun -2) '(:b)))
+      (assert (= (length converted) 4))))) ; A, B, D1, D2
+
 (with-test (:name :empty-special-bindings)
   (assert (not (find 'sb-c::%special-unbind
                      (ir-calls
@@ -421,6 +637,18 @@
              (ir2-vops '(lambda (x)
                          (declare ((or array (signed-byte 8)) x))
                          (typep x 'integer))))
+      0))
+  (assert
+   (= (count 'floatp
+             (ir2-vops '(lambda (x)
+                         (declare (optimize speed (safety 0))
+                          (number x))
+                         (typep x '(and number (not float))))))
+      1))
+  (assert
+   (= (count 'integerp
+             (ir2-vops '(lambda (x)
+                         (typep x '(or (integer * -5) (integer 5 *))))))
       0)))
 
 (with-test (:name :let-no-typecheck)
@@ -445,12 +673,27 @@
                          (pop s))))
       1)))
 
-#+(or x86-64 arm64)
-(with-test (:name :overflow+make-array)
+(with-test (:name :overflow+make-array
+            :implemented-on (:vop-existsp "SB-VM::OVERFLOW+"))
   (assert
-   (= (count 'sb-vm::overflow+t
+   (= (count "OVERFLOW+T"
              (ir2-vops '(lambda (y)
-                         (make-array (1+ y)))))
+                         (make-array (1+ y))))
+             :test #'string=)
+      1)))
+
+(with-test (:name :overflow+skip-sets
+            :implemented-on (:vop-existsp "SB-VM::OVERFLOW+"))
+  (assert
+   (= (count "OVERFLOW+-FIXNUM"
+             (ir2-vops '(lambda (e l)
+                         (do ((c l (cdr c))
+                              (i 0 (1+ i)))
+                             ((null c))
+                           (declare (fixnum i))
+                           (if (eq (car c) e)
+                               (return i)))))
+             :test #'string=)
       1)))
 
 (with-test (:name :other-pointer-p)
@@ -483,7 +726,7 @@
              1)))
 
 (with-test (:name :sign-extend
-            :fails-on (or :ppc :riscv :loongarch64 :sparc :mips))
+            :implemented-on (:vop-existsp "SB-VM:MASK-SIGNED-FIELD-WORD/C" :named))
   (assert (= (count 'sb-c::mask-signed-field
                     (ir-calls
                      `(lambda (a)
@@ -670,3 +913,481 @@
                                              (lambda (b) (+ b 1)))
                                  1))))
              1)))
+
+(with-test (:name :complex-constants-to-locals)
+  (assert (= (count 'sb-vm::move-from-complex-double
+                    (ir2-vops '(lambda ()
+                                (flet ((f (p)
+                                         p))
+                                  (let ((p #c(1d0 2d0)))
+                                    (f p)
+                                    (f p))))))
+             0)))
+
+(defun check-no-list-consing (lexpr)
+  (let* ((calls (ir-calls lexpr))
+         (count (+ (count 'list calls
+                          :key (lambda (x) (combination-fun-source-name x nil)))
+                   (count 'list* calls
+                          :key (lambda (x) (combination-fun-source-name x nil))))))
+    (assert (zerop count))))
+
+(defglobal *thing* 0)
+(with-test (:name :member-as-boolean-quasiquoted-list)
+  (check-no-list-consing
+   '(lambda (x)
+     (not (null (member x (list* 1 2 3 (list 'foo 'bar)))))))
+  (check-no-list-consing
+   '(lambda (e w x y z)
+     (declare (symbol e))
+     (cond ((member e `(,w ,x)) 'this) ((member e `(,y ,z)) 'that))))
+  (check-no-list-consing
+   '(lambda (x a)
+     (if (member (the symbol x) `(,a ,*thing* :all :default :other)) 'yes 'no)))
+  (check-no-list-consing
+   '(lambda (x a)
+     (if (member x `(,a ,*thing* :other) :test 'eq) 'yes 'no)))
+  (check-no-list-consing
+   '(lambda (x a)
+     (if (member x `(,a ,*thing* -1) :test #'=) 'yes 'no)))
+  ;; try one of those to see that it works
+  (let ((f (compile nil
+                    '(lambda (x a)
+                      (if (member x `(,a ,*thing* :other) :test 'eq) 'yes 'no)))))
+    (assert (eq (funcall f 'foo 'foo) 'yes))
+    (assert (eq (funcall f  0 'whatever) 'yes))
+    (assert (eq (funcall f :other 'ignore) 'yes))
+    (assert (eq (funcall f 3 4) 'no))))
+
+(with-test (:name :aref-vector-fold)
+  (assert (null
+           (ir-calls
+            `(lambda (a)
+               (aref (vector a) 0))))))
+
+;;; Return the loops that FORM is compiled to as a list of (kind
+;;; depth) from the outside in, without the outer loops of the
+;;; components.
+(defun ir-loops (form)
+  (let ((loops '()))
+    (inspect-ir
+     form
+     (lambda (component)
+       (labels ((walk (loop)
+                  (dolist (inner (sb-c::loop-inferiors loop))
+                    (assert (sb-c::loop-blocks inner))
+                    (assert (sb-c::loop-tail inner))
+                    (push (list (sb-c::loop-kind inner)
+                                (sb-c::loop-depth inner))
+                          loops)
+                    (walk inner))))
+         (walk (sb-c::component-outer-loop component)))))
+    (nreverse loops)))
+
+(with-test (:name (:loop-analyze :strange))
+  ;; a loop entered in the middle
+  (assert (equal (ir-loops `(lambda (x n)
+                              (let ((i 0) (acc nil))
+                                (tagbody
+                                   (when x (go middle))
+                                 top
+                                   (push i acc)
+                                 middle
+                                   (incf i)
+                                   (when (< i n) (go top)))
+                                acc)))
+                 '((:strange 1))))
+  ;; a natural loop in a strange loop
+  (assert (equal (ir-loops `(lambda (x n v)
+                              (declare (simple-vector v))
+                              (let ((i 0) (acc nil))
+                                (tagbody
+                                   (when x (go middle))
+                                 top
+                                   (dotimes (j (length v))
+                                     (push (svref v j) acc))
+                                 middle
+                                   (incf i)
+                                   (when (< i n) (go top)))
+                                acc)))
+                 '((:strange 1) (:natural 2))))
+  ;; a strange loop in a natural loop
+  (assert (equal (ir-loops `(lambda (x n)
+                              (let ((acc nil))
+                                (dotimes (k n acc)
+                                  (let ((i 0))
+                                    (tagbody
+                                       (when (funcall x k) (go middle))
+                                     top
+                                       (push i acc)
+                                     middle
+                                       (incf i)
+                                       (when (< i 10) (go top))))))))
+                 '((:natural 1) (:strange 2))))
+  ;; a strange loop in a natural loop which is also entered from an outside block
+  (assert (equal (ir-loops `(lambda (a b n)
+                              (let ((acc nil))
+                                (dotimes (k n acc)
+                                  (tagbody
+                                     (if (funcall a k) (go p) (go x))
+                                   p
+                                     (push 2 acc)
+                                     (go e)
+                                   x
+                                     (push 1 acc)
+                                   e
+                                     (push 3 acc)
+                                     (when (funcall b acc) (go x)))))))
+                 '((:natural 1) (:strange 2)))))
+
+#+sb-devel
+(with-test (:name :select-tagging)
+  (flet ((check (code vop kind &optional not)
+           (let* ((vops (ctu:ir2-vops code nil))
+                  (vop (find vop vops :key (lambda (vop)
+                                             (car (sb-c::vop-info-translate (sb-c::vop-info vop)))))))
+             (assert (eq (sb-c::vop-info-tag (sb-c::vop-info vop)) kind))
+             (when not
+               (assert (not (find not vops :key #'sb-c:vop-name :test #'string=)))))))
+    (check `(lambda (n)
+              (declare (fixnum n)
+                       (optimize speed (safety 0)))
+              (loop repeat n
+                    do (print 1)))
+           '- :tagged)
+    (check `(lambda (a b)
+              (declare (fixnum a)
+                       ((simple-array (unsigned-byte 32) (20)) b)
+                       (optimize speed (safety 0)))
+              (setf (aref b 0)
+                    (logxor (aref b 0) a))
+              a)
+           'logxor :untagged)
+    (check `(lambda (a)
+              (declare ((simple-array (unsigned-byte 32) (100)) a))
+              (let (y)
+                (setf y (aref a 0))
+                (aref a (logand y #xF))))
+           'logand #+arm64 nil #-arm64 :untagged)
+    (check `(lambda (n a)
+              (declare ((simple-array (unsigned-byte 32) (100)) a))
+              (let ((y 0))
+                (when n
+                  (setf y (aref a 0)))
+                (aref a (logand y #xF))))
+           'logand #+arm64 nil #-arm64 :untagged)
+    (check `(lambda (v x)
+              (declare ((integer 10 20)  x)
+                       ((simple-array (unsigned-byte 8) 1) v)
+                       (optimize speed (safety 0)))
+              (let ((n (aref v 0)))
+                (values (* n x)
+                        (* n x)
+                        (* n x))))
+           '* #+arm64 :commutative #-arm64 :tagged
+              #+arm64 "MOVE-FROM-WORD/FIXNUM")))
+
+#+sb-devel
+(with-test (:name (:assignment-lambda :substitute-and-delete))
+  ;; Test that we can substitute variables in assignment lambdas
+  ;; correctly and also delete them.
+  (let ((fun (inspect-ir
+              '(lambda (n z)
+                (labels ((id (n)
+                           n))
+                  (case n
+                    ((a b c d e f g)
+                     (id z))
+                    ((h i j k l m n)
+                     (id z))
+                    ((o p q r s t u)
+                     (id z))
+                    ((v w x y z)
+                     (id z)))))
+              (lambda (component)
+                (dolist (lambda (sb-c::component-lambdas component))
+                  (dolist (let (sb-c::lambda-lets lambda))
+                    (assert (not (sb-c::functional-kind-eq let sb-c::assignment))))
+                  ;; Make sure the local function is gone as well.
+                  (assert (not (and (sb-c::leaf-has-source-name-p lambda)
+                                    (eq (sb-c::leaf-source-name lambda) 'id)))))))))
+    (assert (= (funcall fun 'a 3) 3))
+    (assert (= (funcall fun 'l 3) 3))
+    (assert (= (funcall fun 's 3) 3))
+    (assert (= (funcall fun 'w 3) 3))))
+
+#+sb-devel
+(with-test (:name (:assignment-lambda :substitute :loop))
+  ;; Test that we can substitute variables in assignment lambdas
+  ;; correctly when one of the parameters is self-referential.
+  (let ((converted nil))
+    (let ((fun (inspect-ir
+                '(lambda (b x y)
+                  (labels ((f (n x)
+                             (if (zerop n)
+                                 x
+                                 (f (1- n) x))))
+                    (+ 2 (if (= b 5)
+                             (f x y)
+                             (f b y)))))
+                (lambda (component)
+                  (dolist (lambda (sb-c::component-lambdas component))
+                    (dolist (let (sb-c::lambda-lets lambda))
+                      (when (sb-c::functional-kind-eq let sb-c::assignment)
+                        ;; Let's verify that the variable X has been
+                        ;; deleted and substituted by Y.
+                        (assert (= (count-if-not (lambda (var)
+                                                   (sb-c::lambda-var-deleted var))
+                                                 (sb-c::lambda-vars let))
+                                   1))
+                        (setq converted t))))))))
+      (assert (= (funcall fun 5 3 4) 6))
+      (assert (= (funcall fun 6 3 4) 6))
+      (assert converted))))
+
+#+sb-devel
+(with-test (:name (:local-call :substitute :non-assignment))
+  ;; Test that we can eliminate parameters in standard non-assignment local functions
+  ;; when the parameter just cycles its own value.
+  (let ((local nil))
+    (let ((fun (inspect-ir
+                '(lambda (x val)
+                   (declare (optimize speed))
+                   (labels ((f (n invar)
+                              (if (plusp n)
+                                  (list (f (1- n) invar) (f (1- n) invar))
+                                  invar)))
+                     (list (f x val)
+                           (f x val))))
+                (lambda (component)
+                  (dolist (lambda (sb-c::component-lambdas component))
+                    (when (and (sb-c::leaf-has-source-name-p lambda)
+                               (eq (sb-c::leaf-source-name lambda) 'f))
+                      (setq local t)
+                      ;; Verify it wasn't assignment converted
+                      (assert (not (sb-c::functional-kind-eq lambda sb-c::assignment)))
+                      (let ((vars (sb-c::lambda-vars lambda)))
+                        (assert (= (length vars) 2))
+                        ;; 'n' is modified/used, should be alive
+                        (assert (not (sb-c::lambda-var-deleted (first vars))))
+                        ;; 'invar' is a pass-through loop invariant, should be deleted
+                        (assert (sb-c::lambda-var-deleted (second vars))))))))))
+      (assert (equal (funcall fun 1 42) '((42 42) (42 42))))
+      (assert local))))
+
+#+sb-devel
+(with-test (:name (:local-call :substitute :non-trivial-scc-non-assignment))
+  ;; Test we eliminiate invariant parameters on mutually recursive
+  ;; non-assignment lambdas.
+  (let ((f1-checked nil)
+        (f2-checked nil))
+    (let ((fun (inspect-ir
+                '(lambda (x val)
+                   (declare (optimize speed))
+                   (labels ((f1 (n a)
+                              (if (plusp n)
+                                  (list (f2 (1- n) a) (f2 (1- n) a))
+                                  a))
+                            (f2 (n b)
+                              (if (plusp n)
+                                  (list (f1 (1- n) b) (f1 (1- n) b))
+                                  b)))
+                     (list (f1 x val)
+                           (f2 x val))))
+                (lambda (component)
+                  (dolist (lambda (sb-c::component-lambdas component))
+                    (when (sb-c::leaf-has-source-name-p lambda)
+                      (let ((name (sb-c::leaf-source-name lambda)))
+                        (case name
+                          (f1
+                           (setq f1-checked t)
+                           (assert (not (sb-c::functional-kind-eq lambda sb-c::assignment)))
+                           (assert (sb-c::lambda-var-deleted (second (sb-c::lambda-vars lambda)))))
+                          (f2
+                           (setq f2-checked t)
+                           (assert (not (sb-c::functional-kind-eq lambda sb-c::assignment)))
+                           (assert (sb-c::lambda-var-deleted (second (sb-c::lambda-vars lambda)))))))))))))
+      (assert (equal (funcall fun 2 42) '(((42 42) (42 42)) ((42 42) (42 42)))))
+      (assert (and f1-checked f2-checked)))))
+
+#+sb-devel
+(with-test (:name (:local-call :substitute :dead-cycle-0-operands))
+  ;; Test that a dead cycle (0 outer operands) is collapsed without
+  ;; overflowing the stack or crashing. This happens when a function's
+  ;; entry block is deleted, leaving only internal recursive calls that
+  ;; pass parameters to each other.
+  (inspect-ir
+   '(lambda (x)
+      (block nil
+        (labels ((f (n a)
+                   (if (plusp n)
+                       ;; Non-tail calls
+                       (list (f (1- n) a) (f (1- n) a))
+                       a)))
+          (return-from nil x)
+          ;; This call is unreachable. IR1 will delete this block, removing
+          ;; the only external feed to 'a'. 'f' becomes a dead cycle.
+          (f 10 'unreachable))))
+   (lambda (component)
+     (dolist (lambda (sb-c::component-lambdas component))
+       ;; F should get deleted.
+       (assert (not (and (sb-c::leaf-has-source-name-p lambda)
+                         (eq (sb-c::leaf-source-name lambda) 'f))))))))
+
+#+sb-devel
+(with-test (:name (:local-call :substitute :multiple-large-sccs))
+  ;; Test that we can independently resolve multiple distinct,
+  ;; non-trivial SCCs (a 3-node cycle and a 4-node cycle) within the same
+  ;; component, none of which are assignment-converted.
+  (let ((f-checked 0)
+        (g-checked 0))
+    (let ((fun (inspect-ir
+                '(lambda (x val1 val2)
+                   (declare (optimize speed))
+                   (labels (;; SCC 1: f1 -> f2 -> f3 -> f1 (3 nodes)
+                            (f1 (n a)
+                              (if (plusp n)
+                                  (list (f2 (1- n) a) (f2 (1- n) a))
+                                  (if (zerop n)
+                                      ;; Link to SCC 2
+                                      (g1 x val2)
+                                      a)))
+                            (f2 (n b)
+                              (if (plusp n)
+                                  (list (f3 (1- n) b) (f3 (1- n) b))
+                                  b))
+                            (f3 (n c)
+                              (if (plusp n)
+                                  (list (f1 (1- n) c) (f1 (1- n) c))
+                                  c))
+
+                            ;; SCC 2: g1 -> g2 -> g3 -> g4 -> g1 (4 nodes)
+                            (g1 (n u)
+                              (if (plusp n)
+                                  (cons (g2 (1- n) u) (g2 (1- n) u))
+                                  u))
+                            (g2 (n v)
+                              (if (plusp n)
+                                  (cons (g3 (1- n) v) (g3 (1- n) v))
+                                  v))
+                            (g3 (n w)
+                              (if (plusp n)
+                                  (cons (g4 (1- n) w) (g4 (1- n) w))
+                                  w))
+                            (g4 (n z)
+                              (if (plusp n)
+                                  (cons (g1 (1- n) z) (g1 (1- n) z))
+                                  z)))
+                     (f1 x val1)))
+                (lambda (component)
+                  (dolist (lambda (sb-c::component-lambdas component))
+                    (when (sb-c::leaf-has-source-name-p lambda)
+                      (let ((name (sb-c::leaf-source-name lambda)))
+                        (case name
+                          ((f1 f2 f3)
+                           (incf f-checked)
+                           (assert (not (sb-c::functional-kind-eq lambda sb-c::assignment)))
+                           (assert (sb-c::lambda-var-deleted (second (sb-c::lambda-vars lambda)))))
+                          ((g1 g2 g3 g4)
+                           (incf g-checked)
+                           (assert (not (sb-c::functional-kind-eq lambda sb-c::assignment)))
+                           (assert (sb-c::lambda-var-deleted (second (sb-c::lambda-vars lambda)))))))))))))
+      ;; Test execution paths
+      (assert (equal (funcall fun 0 :foo :bar) :bar))
+      (assert (equal (funcall fun 1 :foo :bar) '(:foo :foo)))
+      ;; Verify all 7 local functions were processed correctly
+      (assert (= f-checked 3))
+      (assert (= g-checked 4)))))
+
+#+sb-devel
+(with-test (:name (:local-call :substitute :complex-topology-scc))
+  ;; Test that we correctly resolve a highly interconnected,
+  ;; multi-path SCC (7 nodes forming a figure-8 structure).
+  (let ((h-checked 0))
+    (let ((fun (inspect-ir
+                '(lambda (x val)
+                   (declare (optimize speed))
+                   (labels (;; h1 splits to h2 and h3
+                            (h1 (n a)
+                              (if (plusp n)
+                                  (list (h2 (1- n) a)
+                                        (h2 (1- n) a)
+                                        (h3 (1- n) a)
+                                        (h3 (1- n) a))
+                                  a))
+                            ;; h2 splits to h4 and h5
+                            (h2 (n b)
+                              (if (plusp n)
+                                  (list (h4 (1- n) b)
+                                        (h4 (1- n) b)
+                                        (h5 (1- n) b))
+                                  b))
+                            ;; h3 splits to h5 and h6
+                            (h3 (n c)
+                              (if (plusp n)
+                                  (list (h5 (1- n) c)
+                                        (h6 (1- n) c)
+                                        (h6 (1- n) c))
+                                  c))
+                            ;; h4, h5 converge to h7
+                            (h4 (n d)
+                              (if (plusp n) (list (h7 (1- n) d)) d))
+                            (h5 (n e)
+                              (if (plusp n) (list (h7 (1- n) e)) e))
+                            ;; h6 and h7 loop back to h1
+                            (h6 (n f)
+                              (if (plusp n) (list (h1 (1- n) f)) f))
+                            (h7 (n g)
+                              (if (plusp n) (list (h1 (1- n) g)) g)))
+                     (h1 x val)))
+                (lambda (component)
+                  (dolist (lambda (sb-c::component-lambdas component))
+                    (when (sb-c::leaf-has-source-name-p lambda)
+                      (let ((name (sb-c::leaf-source-name lambda)))
+                        (case name
+                          ((h1 h2 h3 h4 h5 h6 h7)
+                           (incf h-checked)
+                           (assert (not (sb-c::functional-kind-eq lambda sb-c::assignment)))
+                           (assert (sb-c::lambda-var-deleted (second (sb-c::lambda-vars lambda)))))))))))))
+      ;; Test execution: n=1 goes h1 -> (h2, h3).
+      ;; Both hit n=0 and return the invariant '42.
+      (assert (equal (funcall fun 1 42) '(42 42 42 42)))
+      ;; Verify all 7 interconnected functions were processed
+      (assert (= h-checked 7)))))
+
+(with-test (:name (:select-tagging :commutative :untagged-arguments)
+            :skipped-on (not :arm64))
+  (assert (not (find "MOVE-FROM-WORD/FIXNUM"
+                     (ir2-vops `(lambda (v i)
+                                  (declare ((simple-array (unsigned-byte 8) (*)) v)
+                                           (fixnum i)
+                                           (optimize speed (safety 0)))
+                                  (logior (ash (logand (aref v i) 31) 6)
+                                          (logand (aref v (1+ i)) 63))))
+                     :test #'equal)))
+  (assert (not (find "MOVE-FROM-WORD/FIXNUM"
+                     (ir2-vops `(lambda (v i)
+                                  (declare ((simple-array (unsigned-byte 8) (*)) v)
+                                           (fixnum i)
+                                           (optimize speed (safety 0)))
+                                  (logior (logand (aref v (1+ i)) 63)
+                                          (ash (logand (aref v i) 31) 6))))
+                     :test #'equal))))
+
+(with-test (:name (:select-tagging :through-variables)
+            :skipped-on (not (and :sb-unicode (or :x86-64 :arm64))))
+  (assert (zerop (count-if (lambda (name)
+                             (search "WORD/FIXNUM" (symbol-name name)))
+                           (ir2-vops '(lambda (s)
+                                       (declare ((simple-array character (*))  s))
+                                       (labels ((outer (i sum)
+                                                  (if (< i (length s))
+                                                      (inner i sum 0)
+                                                      sum))
+                                                (inner (j sum n)
+                                                  (let ((d (and (< j (length s))
+                                                                (digit-char-p (schar s j)))))
+                                                    (if d
+                                                        (inner (1+ j) sum (+ (* n 10) d))
+                                                        (outer (1+ j) (+ sum n))))))
+                                         (outer 0 0))))))))

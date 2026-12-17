@@ -676,12 +676,22 @@
       (checked-compile-and-assert () '(lambda (x) (ctu:compiler-derived-type (* 3f0 x)))
         ((1) (values `(or single-float ,long (complex single-float) (complex ,long)) t)
          :test #'car-type-equal))
-      (checked-compile-and-assert () '(lambda (x y) (ctu:compiler-derived-type (atan x y)))
-        ((1 2) (values `(float ,(- pi) ,pi)
-                       t)
-         :test #'car-type-equal)))))
+      (assert-type
+       (lambda (x y) (atan x y))
+       (or (double-float #.(- pi) #.pi)
+           (single-float #.(- (float pi 1.0)) #.(float pi 1.0)))))))
 
-;; figure out whether the floating-point environment is as expected
+;; Figure out whether the floating-point environment is as expected.
+;; Earlier tests in this file (e.g., compiling (:LOG2 :NEGATIVE-POWERS-OF-TWO))
+;; invoke C log2(0.0) during type derivation.  GNU libc's log2(0.0) performs a
+;; real divide-by-zero and traps immediately (clearing MXCSR in the handler).
+;; By contrast, LLVM-libc built without LIBC_TRAP_ON_RAISE_FP_EXCEPT "raises"
+;; FE_DIVBYZERO by setting MXCSR's ZE bit directly via ldmxcsr and returning
+;; -infinity without trapping.  That leaves an unmasked ZE bit sitting in MXCSR;
+;; on the next genuine overflow (such as (* 1f30 1f30) in bignum-to-single-float
+;; during :COMPARISON-TRANSFORM-OVERFLOW), both ZE and OE are set and unmasked.
+;; Because ZE outranks OE on x86-64, SIGFPE is reported as DIVISION-BY-ZERO
+;; instead of FLOATING-POINT-OVERFLOW, missing the compiler's overflow handler.
 (handler-case (eval '(* 1.0e30 1.0e30))
   (division-by-zero () (push :skip-=-xform-test *features*)) ; strange result
   (floating-point-overflow ())) ; normal result
@@ -890,3 +900,42 @@
                                     (opaque-identity 1d0))
     (assert (plusp q))
     (assert (typep r 'double-float))))
+
+;;; = on quiet NaNs must not signal FLOATING-POINT-INVALID-OPERATION, even with
+;;; the :invalid trap enabled (the default), whether or not = is open-coded.
+(with-test (:name (= :quiet-nan :no-invalid-trap))
+  ;; Later MIPS revisions use the same convention as everybody else.
+  ;; Our MIPS support is stuck in the past though. See FLOAT-TRAPPING-NAN-P
+  (let* ((qnan-s (sb-kernel:make-single-float #-mips #x7FC00000 #+mips #x7FBFFFFF))
+         (qnan-d (sb-kernel:make-double-float #-mips #x7FF80000 #+mips #x7FF7FFFF 0))
+         (args (list qnan-s qnan-d 1.0 1d0)))
+    ;; Full call
+    (dolist (x args)
+      (dolist (y args)
+        (when (or (sb-ext:float-nan-p x) (sb-ext:float-nan-p y))
+          (assert (not (sb-kernel:two-arg-= (opaque-identity x) (opaque-identity y))))
+          (assert (not (funcall (opaque-identity #'=) x y))))))
+    ;; Constant folding
+    (checked-compile `(lambda () (= ,qnan-d 1d0)))
+    (checked-compile `(lambda () (= ,qnan-s ,qnan-d)))
+    ;; Open-coded
+    (let ((f (checked-compile '(lambda (x y) (declare (double-float x y)) (= x y))))
+          (g (checked-compile '(lambda (x y) (declare (single-float x y)) (= x y))))
+          (z (checked-compile '(lambda (x) (declare (double-float x)) (zerop x)))))
+      (assert (not (funcall f qnan-d 1d0)))
+      (assert (not (funcall f qnan-d qnan-d)))
+      (assert (not (funcall g qnan-s 1.0)))
+      (assert (not (funcall z qnan-d))))))
+
+;;; ppc64 had no case in MAKE-DOUBLE-FLOAT for BITS on the number stack
+;;; with the result in a float register.
+(with-test (:name (sb-kernel:%make-double-float :signed-stack-arg)
+            :skipped-on (not :64-bit))
+  (checked-compile-and-assert
+   ()
+   '(lambda (bits)
+     (declare (type (signed-byte 64) bits))
+     (sb-kernel:%make-double-float bits))
+   ((#x3FF0000000000000) 1d0)
+   ((#x400921FB54442D18) pi)
+   ((-4586634745500139520) -100d0)))

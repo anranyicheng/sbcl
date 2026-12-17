@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -206,7 +206,6 @@
                                   (:note ,note)
                                   (:cost ,cost)
                                   (:translate *)
-                                  (:policy :fast-safe)
                                   (:arg-types ,type ,type)
                                   (:result-types ,type))
                                  ((:arg x ,sc nl0-offset)
@@ -229,7 +228,6 @@
                           (:note "unsigned fixnum truncate")
                           (:cost 45)
                           (:translate truncate)
-                          (:policy :fast-safe)
                           (:arg-types positive-fixnum positive-fixnum)
                           (:result-types positive-fixnum positive-fixnum))
                          ((:arg dividend any-reg nl0-offset)
@@ -250,7 +248,6 @@
 (define-assembly-routine (fixnum-truncate
                           (:note "fixnum truncate")
                           (:cost 50)
-                          (:policy :fast-safe)
                           (:translate truncate)
                           (:arg-types tagged-num tagged-num)
                           (:result-types tagged-num tagged-num))
@@ -272,7 +269,6 @@
 (define-assembly-routine (signed-truncate
                           (:note "(signed-byte 32) truncate")
                           (:cost 60)
-                          (:policy :fast-safe)
                           (:translate truncate)
                           (:arg-types signed-num signed-num)
                           (:result-types signed-num signed-num))
@@ -406,42 +402,6 @@
 
   DO-STATIC-FUN
   (inst lw lip null-tn (static-fun-offset 'two-arg-=))
-  (inst li nargs (fixnumize 2))
-  (move ocfp cfp-tn)
-  (inst j lip)
-  (inst move cfp-tn csp-tn))
-
-
-(define-assembly-routine (generic-/=
-                          (:cost 10)
-                          (:return-style :full-call)
-                          (:policy :safe)
-                          (:translate /=)
-                          (:save-p t))
-                         ((:arg x (descriptor-reg any-reg) a0-offset)
-                          (:arg y (descriptor-reg any-reg) a1-offset)
-
-                          (:res res descriptor-reg a0-offset)
-
-                          (:temp temp non-descriptor-reg nl0-offset)
-                          (:temp lra descriptor-reg lra-offset)
-                          (:temp lip any-reg lip-offset)
-                          (:temp nargs any-reg nargs-offset)
-                          (:temp ocfp any-reg ocfp-offset))
-  (inst or temp x y)
-  (inst and temp fixnum-tag-mask)
-  (inst bne temp DO-STATIC-FUN)
-  (inst nop)
-
-  (inst beq x y DONE)
-  (inst move res null-tn)
-  (load-symbol res t)
-
-  DONE
-  (lisp-return lra lip :offset 2)
-
-  DO-STATIC-FUN
-  (inst lw lip null-tn (static-fun-offset 'two-arg-/=))
   (inst li nargs (fixnumize 2))
   (move ocfp cfp-tn)
   (inst j lip)

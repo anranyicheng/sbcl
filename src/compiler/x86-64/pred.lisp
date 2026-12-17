@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -138,69 +138,98 @@
            (not-p (eq (first flags) 'not))
            (size))
       (when not-p (pop flags))
-      (when (location= res then)
-        (rotatef then else)
-        (setf not-p (not not-p)))
       (cond ((and (sc-is then immediate)
                   (null (tn-value then)))
              (setf then null-tn))
             ((and (sc-is else immediate)
                   (null (tn-value else)))
              (setf else null-tn)))
-      (flet ((load-immediate (dst constant-tn
-                              &optional (sc-reg dst))
-               (let ((bits (immediate-tn-repr constant-tn
-                                              (sc-is sc-reg any-reg descriptor-reg))))
-                 (if (typep bits '(unsigned-byte 31))
-                     (unless size
-                       (setf size :dword))
-                     (setf size :qword))
-                 (if (nil-relative-p bits)
-                     (move-immediate dst bits)
-                     ;; Can't use ZEROIZE, since XOR will affect the flags.
-                     (inst mov dst bits)))))
-        (cond ((null (rest flags))
-               (cond ((sc-is else immediate)
-                      (load-immediate res else))
-                     (t
-                      (setf size :qword)
-                      (move res else)))
-               (cond ((sc-is then immediate)
-                      (load-immediate temp then res)
-                      (setf then temp))
-                     (t
-                      (setf size :qword)))
-               (inst cmov size (if not-p
-                                   (negate-condition (first flags))
-                                   (first flags))
-                     res
-                     then))
-              (not-p
-               (cond ((sc-is then immediate)
-                      (when (location= else res)
-                        (inst mov temp else)
+      (when (or (location= res then)
+                (and (not (location= res else))
+                     (sc-is then immediate)
+                     (not (sc-is else immediate))))
+        (rotatef then else)
+        (setf not-p (not not-p)))
+      (cond ((when (and (sc-is then immediate)
+                        (sc-is else immediate)
+                        (sc-is res signed-reg unsigned-reg)
+                        (not (rest flags)))
+               (let ((then (tn-value then))
+                     (else (tn-value else)))
+                 (cond ((eql then
+                             (case else
+                               (0 1)
+                               (1 0)))
+                        (inst set (if (= else 0)
+                                      (first flags)
+                                      (negate-condition (first flags))) res)
+                        (inst movzx '(:byte :dword) res res)
+                        t)
+                       ((eql then
+                             (case else
+                               (0 -1)
+                               (-1 0)))
+                        (inst mov res 0)
+                        (inst set (if (= else 0)
+                                      (first flags)
+                                      (negate-condition (first flags))) res)
+                        (inst neg res)
+                        t)))))
+            (t
+             (flet ((load-immediate (dst constant-tn
+                                     &optional (sc-reg dst))
+                      (let ((bits (immediate-tn-repr constant-tn
+                                                     (sc-is sc-reg any-reg descriptor-reg))))
+                        (if (typep bits '(unsigned-byte 31))
+                            (unless size
+                              (setf size :dword))
+                            (setf size :qword))
+                        (if (nil-relative-p bits)
+                            (move-immediate dst bits)
+                            ;; Can't use ZEROIZE, since XOR will affect the flags.
+                              (inst mov dst bits)))))
+               (cond ((null (rest flags))
+                      (cond ((sc-is else immediate)
+                             (load-immediate res else))
+                            (t
+                             (setf size :qword)
+                             (move res else)))
+                      (cond ((sc-is then immediate)
+                             (load-immediate temp then res)
+                             (setf then temp))
+                            (t
+                             (setf size :qword)))
+                      (inst cmov size (if not-p
+                                          (negate-condition (first flags))
+                                          (first flags))
+                            res
+                            then))
+                     (not-p
+                      (cond ((sc-is then immediate)
+                             (when (location= else res)
+                               (inst mov temp else)
+                               (setf else temp))
+                             (load-immediate res then))
+                            ((location= else res)
+                             (move temp else)
+                             (move res then)
+                             (setf else temp))
+                            (t
+                             (move res then)))
+                      (when (sc-is else immediate)
+                        (load-immediate temp else res)
                         (setf else temp))
-                      (load-immediate res then))
-                     ((location= else res)
-                      (move temp else)
-                      (move res then)
-                      (setf else temp))
+                      (dolist (flag flags)
+                        (inst cmov flag res else)))
                      (t
-                      (move res then)))
-               (when (sc-is else immediate)
-                 (load-immediate temp else res)
-                 (setf else temp))
-               (dolist (flag flags)
-                 (inst cmov flag res else)))
-              (t
-               (if (sc-is else immediate)
-                   (load-immediate res else)
-                   (move res else))
-               (when (sc-is then immediate)
-                 (load-immediate temp then res)
-                 (setf then temp))
-               (dolist (flag flags)
-                 (inst cmov flag res then))))))))
+                      (if (sc-is else immediate)
+                          (load-immediate res else)
+                          (move res else))
+                      (when (sc-is then immediate)
+                        (load-immediate temp then res)
+                        (setf then temp))
+                      (dolist (flag flags)
+                        (inst cmov flag res then))))))))))
 
 (macrolet ((def-move-if (name type reg stack)
              `(define-vop (,name move-if)
@@ -302,11 +331,11 @@
   (:args (x :scs (any-reg descriptor-reg control-stack))
          (y :scs (any-reg descriptor-reg control-stack immediate constant)))
   (:conditional :e)
-  (:policy :fast-safe)
   (:translate eq)
   (:arg-refs x-tn-ref)
   (:temporary (:sc unsigned-reg) temp) ; TODO: add :unused-if
-  (:generator 6
+  (:vop-var vop)
+  (:generator 2
     (cond
       ((sc-is y constant)
        (inst cmp x (cond ((sc-is x descriptor-reg any-reg) y)
@@ -314,8 +343,7 @@
       ((and (sc-is y immediate) (nil-relative-p (immediate-tn-repr y)))
        (inst cmp x (move-immediate temp (immediate-tn-repr y))))
       ((sc-is y immediate)
-       (let* ((value (encode-value-if-immediate y))
-              (immediate (plausible-signed-imm32-operand-p value)))
+       (let* ((value (encode-value-if-immediate y)))
          (when (and (null (tn-value y)) (tn-ref-type x-tn-ref))
            ;; if the complement of X's type with respect to type NULL can't
            ;; be a cons, then we don't need a 4-byte comparison against NIL.
@@ -333,15 +361,8 @@
              (return-from if-eq)))
          (cond ((or (fixup-p value) (tn-p value)) ; immobile object or NIL
                 (inst cmp x value))
-               ((and (zerop value) (sc-is x any-reg descriptor-reg))
-                (inst test x x))
-               (immediate
-                (emit-optimized-cmp x value temp (tn-ref-type x-tn-ref)))
-               ((not (sc-is x control-stack))
-                (inst cmp x (constantize value)))
                (t
-                (inst mov temp value)
-                (inst cmp x temp)))))
+                (emit-optimized-cmp '= x value temp (tn-ref-type x-tn-ref))))))
       ((and (sc-is x control-stack) (sc-is y control-stack))
        (inst mov temp x)
        (inst cmp temp y))
@@ -360,12 +381,16 @@
              `(define-vop (,eq-name ,eql-name)
                 (:translate eq)
                 (:variant-cost ,cost))))
-  (def fast-if-eq-character fast-char=/character 3)
-  (def fast-if-eq-character/c fast-char=/character/c 2)
-  (def fast-if-eq-signed fast-if-eql/signed 5)
-  (def fast-if-eq-signed/c fast-if-eql-c/signed 4)
-  (def fast-if-eq-unsigned fast-if-eql/unsigned 5)
-  (def fast-if-eq-unsigned/c fast-if-eql-c/unsigned 4))
+  (def if-eq-character char=/character 2)
+  (def if-eq-character/c char=/character/c 1)
+  (def if-eq-signed if-eql/signed 5)
+  (def if-eq-signed/c if-eql-c/signed 4)
+  (def if-eq-unsigned if-eql/unsigned 5)
+  (def if-eq-unsigned/c if-eql-c/unsigned 4)
+  (def if-eq/s128-unsigned if-eql/s128-unsigned 8)
+  (def if-eq/unsigned-s128 if-eql/unsigned-s128 8)
+  (def if-eq/s128-signed if-eql/s128-signed 9)
+  (def if-eq/signed-s128 if-eql/signed-s128 9))
 
 (define-vop (%instance-ref-eq)
   (:args (instance :scs (descriptor-reg))
@@ -379,7 +404,6 @@
   (:info slot)
   (:translate %instance-ref-eq)
   (:conditional :e)
-  (:policy :fast-safe)
   (:generator 1
    (inst cmp :qword
          (ea (+ (- instance-pointer-lowtag)
@@ -394,7 +418,6 @@
   (:translate %instance-types=)
   (:temporary (:sc unsigned-reg) temp)
   (:conditional :e)
-  (:policy :fast-safe)
   (:generator 1
     (let* ((t1 (tn-ref-type args))
            (t2 (tn-ref-type (tn-ref-across args)))
@@ -438,7 +461,6 @@
          (y :scs (any-reg descriptor-reg) :target rsi))
   (:arg-refs x-ref y-ref)
   (:conditional :e)
-  (:policy :fast-safe)
   (:translate eql)
   (:temporary (:sc unsigned-reg :offset rdi-offset :from (:argument 0)) rdi)
   (:temporary (:sc unsigned-reg :offset rsi-offset :from (:argument 1)) rsi)

@@ -3,23 +3,13 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
 ;;;; files for more information.
 
 (in-package "SB-THREAD")
-
-;;; symbols to protect from tree-shaker, for some tests
-(export '(%thread-local-references
-          %thread-from-tid
-          get-spinlock
-          release-spinlock
-          spinlock
-          with-tls-lock
-          with-session-lock
-          with-spinlock))
 
 #+(or linux win32 freebsd darwin openbsd)
 (defmacro my-kernel-thread-id () `(thread-os-tid *current-thread*))
@@ -32,9 +22,9 @@
 ;;; builds.
 
 (defmacro with-cas-lock ((place) &body body)
-  "Runs BODY with interrupts disabled and *CURRENT-THREAD* compare-and-swapped
-into PLACE instead of NIL. PLACE must be a place acceptable to
-COMPARE-AND-SWAP, and must initially hold NIL.
+  "Run BODY with interrupts disabled and *CURRENT-THREAD*
+compare-and-swapped into PLACE instead of NIL. PLACE must be a place
+acceptable to SB-EXT:COMPARE-AND-SWAP, and must initially hold NIL.
 
 WITH-CAS-LOCK is suitable mostly when the critical section needing protection
 is very small, and cost of allocating a separate lock object would be
@@ -114,7 +104,7 @@ WITH-CAS-LOCK can be entered recursively."
 (define-condition thread-error (error)
   ((thread :reader thread-error-thread :initarg :thread))
   (:documentation
-   "Conditions of type THREAD-ERROR are signalled when thread operations fail.
+   "Signalled when thread operations fail.
 The offending thread is initialized by the :THREAD initialization argument and
 read by the function THREAD-ERROR-THREAD."))
 
@@ -134,10 +124,19 @@ read by the function THREAD-ERROR-THREAD."))
              do (format stream "    ~S~%  waited for:~%    ~S~%  owned by:~%"
                         (car part)
                         (cdr part)))
-       (format stream "    ~S~%" start)))))
+       (format stream "    ~S~%" start))))
+  (:documentation "When GRAB-MUTEX finds that the mutex is owned by
+another thread, it performs heuristic deadlock detection and may
+signal this condition. The detection is conservative: the deadlocks it
+detects are real deadlocks, but not all deadlocks are detected. In
+particular, non-mutex sources of blocking are not considered."))
+
+(setf (documentation 'thread-deadlock-cycle 'function)
+      "Return the deadlocking cycle detected as a list of THREAD, MUTEX
+conses.")
 
 (setf (documentation 'thread-error-thread 'function)
- "Return the offending thread that the THREAD-ERROR pertains to.")
+      "Return the offending thread that the THREAD-ERROR pertains to.")
 
 (define-condition symbol-value-in-thread-error (cell-error thread-error)
   ((info :reader symbol-value-in-thread-error-info :initarg :info))
@@ -155,7 +154,7 @@ read by the function THREAD-ERROR-THREAD."))
                  (:thread-dead "the thread has exited.")
                  (:invalid-tls-value "the thread-local value is not valid."))))))
   (:documentation
-   "Signalled when SYMBOL-VALUE-IN-THREAD or its SETF version fails due to eg.
+   "Signalled when SYMBOL-VALUE-IN-THREAD or its SETF version fails due to e.g.
 the symbol not having a thread-local value, or the target thread having
 exited. The offending symbol can be accessed using CELL-ERROR-NAME, and the
 offending thread using THREAD-ERROR-THREAD."))
@@ -186,8 +185,8 @@ to be joined. The offending thread can be accessed using
 THREAD-ERROR-THREAD."))
 
 (setf (documentation 'join-thread-problem 'function)
-  "Return the reason that a JOIN-THREAD-ERROR was signaled. Possible values are
-:TIMEOUT, :ABORT, :FOREIGN, and :SELF-JOIN.")
+      "Return the reason that a JOIN-THREAD-ERROR was signaled.
+Possible values are :TIMEOUT, :ABORT, :FOREIGN, and :SELF-JOIN.")
 
 (define-deprecated-function :late "1.0.29.17" join-thread-error-thread thread-error-thread
     (condition)
@@ -276,11 +275,19 @@ a simple-string (not necessarily unique) or NIL."
             (format stream "~@[~S ~](free)" name))))))
 
 (setf (documentation 'thread-ephemeral-p 'function)
-  "Return T if THREAD is `ephemeral', which indicates that this thread is
-used by SBCL for internal purposes, and specifically that our runtime knows how
-to terminate this thread cleanly prior to core file saving without signalling
-an error in that case."
-)
+      "Return T if THREAD is ephemeral, which indicates that this thread
+is used by SBCL for internal purposes. Specifically, this means that
+our runtime knows how to terminate this thread cleanly prior to core
+file saving without signalling an error in that case.")
+
+(setf (documentation 'thread-os-tid 'function)
+      "Return the ID of the OS thread that THREAD maps or mapped onto.
+For example, the OS thread ID is `gettid(2)` on Linux and
+`GetCurrentThreadId` on Windows.
+
+Note that this function is racy on two fronts: first, the return value
+may be 0 if THREAD has not completed its initialization; second, the
+OS thread with the returned ID may have already exited.")
 
 ;;; Ensure that THREAD is in *ALL-THREADS*.
 (defmacro update-all-threads (key thread)
@@ -369,6 +376,11 @@ created and old ones may exit at any time."
 
 (sb-ext:define-load-time-global *initial-thread* nil)
 
+;;; Inheriting the active arena was probably a terrible idea.
+;;; For backwards-compatibility this defaults to T,
+;;; but for most purposes this is better off as NIL.
+(sb-ext:define-load-time-global *arena-inheritance* t)
+
 ;;; *JOINABLE-THREADS* is a list of THREAD instances.
 ;;; I had attempted to construct the list using the thread's memory to create cons
 ;;; cells but that turned out to be flawed- the cells must be freshly heap-allocated,
@@ -421,7 +433,7 @@ created and old ones may exit at any time."
                       thread))))
 
 (defun main-thread ()
-  "Returns the main thread of the process."
+  "Return the main thread of the process."
   *initial-thread*)
 
 (declaim (inline main-thread-p))
@@ -441,16 +453,14 @@ created and old ones may exit at any time."
 (locally (declare (sb-c::tlab :system)) (defun sys-tlab-list (&rest args) args))
 
 (defmacro return-from-thread (values-form &key allow-exit)
-  "Unwinds from and terminates the current thread, with values from
+  "Unwind from and terminate the current thread, with values from
 VALUES-FORM as the results visible to JOIN-THREAD.
 
 If current thread is the main thread of the process (see
 MAIN-THREAD-P), signals an error unless ALLOW-EXIT is true, as
 terminating the main thread would terminate the entire process. If
 ALLOW-EXIT is true, returning from the main thread is equivalent to
-calling SB-EXT:EXIT with :CODE 0 and :ABORT NIL.
-
-See also: ABORT-THREAD and SB-EXT:EXIT."
+calling SB-EXT:EXIT with :CODE 0 and :ABORT NIL."
   `(%return-from-thread (multiple-value-call #'sys-tlab-list ,values-form) ,allow-exit))
 
 (defun %return-from-thread (values allow-exit)
@@ -467,7 +477,7 @@ See also: ABORT-THREAD and SB-EXT:EXIT."
            (throw '%return-from-thread (values-list values))))))
 
 (defun abort-thread (&key allow-exit)
-  "Unwinds from and terminates the current thread abnormally, causing
+  "Unwind from and terminate the current thread abnormally, causing
 JOIN-THREAD on current thread to signal an error unless a
 default-value is provided.
 
@@ -482,9 +492,7 @@ equivalent to calling ABORT-THREAD in other than main threads.
 However, whereas ABORT restart may be rebound, ABORT-THREAD always
 unwinds the entire thread. (Behaviour of the initial ABORT restart for
 main thread depends on the :TOPLEVEL argument to
-SB-EXT:SAVE-LISP-AND-DIE.)
-
-See also: RETURN-FROM-THREAD and SB-EXT:EXIT."
+SB-EXT:SAVE-LISP-AND-DIE.)"
   (let ((self *current-thread*))
     (cond ((main-thread-p self)
            (unless allow-exit
@@ -523,7 +531,6 @@ See also: RETURN-FROM-THREAD and SB-EXT:EXIT."
         :slot token
         :byte-offset (+ #+(and 64-bit big-endian) 4)))
 
-    (export 'futex-wake) ; for naughty users only
     (declaim (inline futex-wait futex-wake))
 
     (define-alien-routine "futex_wake" int (word-addr unsigned) (n unsigned-long))
@@ -562,8 +569,9 @@ See also: RETURN-FROM-THREAD and SB-EXT:EXIT."
 
 ;;;; Mutexes
 
-(setf (documentation 'make-mutex 'function) "Create a mutex."
-      (documentation 'mutex-name 'function) "The name of the mutex. Setfable.")
+(setf (documentation 'make-mutex 'function) "Create a MUTEX.")
+(setf (documentation 'mutex-name 'function)
+      "The name of the MUTEX. SETFable.")
 
 (sb-ext:define-load-time-global **deadlock-lock** nil)
 
@@ -725,7 +733,7 @@ Experimental: subject to change without prior notice."
 
 (defmacro with-progressive-timeout ((name &key seconds)
                                     &body body)
-  "Binds NAME as a local function for BODY. Each time #'NAME is called, it
+  "Bind NAME as a local function for BODY. Each time #'NAME is called, it
 returns SECONDS minus the time that has elapsed since BODY was entered, or
 zero if more time than SECONDS has elapsed. If SECONDS is NIL, #'NAME
 returns NIL each time."
@@ -982,26 +990,25 @@ Notes:
 
   - GRAB-MUTEX is not interrupt safe. The correct way to call it is:
 
-      (WITHOUT-INTERRUPTS
-        ...
-        (ALLOW-WITH-INTERRUPTS (GRAB-MUTEX ...))
-        ...)
+          (without-interrupts
+            ...
+            (allow-with-interrupts (grab-mutex ...))
+            ...)
 
     WITHOUT-INTERRUPTS is necessary to avoid an interrupt unwinding the call
     while the mutex is in an inconsistent state while ALLOW-WITH-INTERRUPTS
     allows the call to be interrupted from sleep.
 
-  - (GRAB-MUTEX <mutex> :timeout 0.0) differs from
-    (GRAB-MUTEX <mutex> :waitp nil) in that the former may signal a
-    DEADLINE-TIMEOUT if the global deadline was due already on entering
-    GRAB-MUTEX.
+  - `(GRAB-MUTEX <MUTEX> :TIMEOUT 0.0)` differs from
+    `(GRAB-MUTEX <MUTEX> :WAITP NIL)` in that the former may signal a
+    DEADLINE-TIMEOUT if the global deadline was due already on
+    entering GRAB-MUTEX.
 
     The exact interplay of GRAB-MUTEX and deadlines are reserved to change in
     future versions.
 
   - It is recommended that you use WITH-MUTEX instead of calling GRAB-MUTEX
-    directly.
-"
+    directly."
   (declare (ignorable waitp timeout))
   (or (%try-mutex mutex)
       #+sb-thread
@@ -1139,8 +1146,8 @@ or :ERROR respectively, or release the mutex anyway if :FORCE."
   (print-unreadable-object (waitqueue stream :type t :identity t)
     (format stream "~:[-~;~:*~S~]" (waitqueue-name waitqueue))))
 
-(setf (documentation 'waitqueue-name 'function) "The name of the waitqueue. Setfable."
-      (documentation 'make-waitqueue 'function) "Create a waitqueue.")
+(setf (documentation 'waitqueue-name 'function) "The name of the waitqueue. SETFable."
+      (documentation 'make-waitqueue 'function) "Create a WAITQUEUE.")
 
 (defmacro nlx-protect-futex (protected &body cleanup)
   (declare (ignorable cleanup))
@@ -1297,25 +1304,24 @@ CONDITION-BROADCAST having occurred, the correct way to write code
 that uses CONDITION-WAIT is to loop around the call, checking the
 associated data:
 
-  (defvar *data* nil)
-  (defvar *queue* (make-waitqueue))
-  (defvar *lock* (make-mutex))
+    (defvar *data* nil)
+    (defvar *queue* (make-waitqueue))
+    (defvar *lock* (make-mutex))
 
-  ;; Consumer
-  (defun pop-data (&optional timeout)
-    (with-mutex (*lock*)
-      (loop until *data*
-            do (or (condition-wait *queue* *lock* :timeout timeout)
-                   ;; Lock not held, must unwind without touching *data*.
-                   (return-from pop-data nil)))
-      (pop *data*)))
+    ;; Consumer
+    (defun pop-data (&optional timeout)
+      (with-mutex (*lock*)
+        (loop until *data*
+              do (or (condition-wait *queue* *lock* :timeout timeout)
+                     ;; Lock not held, must unwind without touching *data*.
+                     (return-from pop-data nil)))
+        (pop *data*)))
 
-  ;; Producer
-  (defun push-data (data)
-    (with-mutex (*lock*)
-      (push data *data*)
-      (condition-notify *queue*)))
-"
+    ;; Producer
+    (defun push-data (data)
+      (with-mutex (*lock*)
+        (push data *data*)
+        (condition-notify *queue*)))"
   (declare (explicit-check timeout))
   ;; %CONDITION-WAIT can return 3 values. In most situations the values are never used,
   ;; but the semaphore implementation uses them.
@@ -1376,7 +1382,7 @@ must be held by this thread during this call."
                    (make-waitqueue :name name)))
 
 (defun semaphore-name (semaphore)
-  "The name of the semaphore INSTANCE. Setfable."
+  "The name of the semaphore INSTANCE. SETFable."
   (waitqueue-name (semaphore-queue semaphore)))
 
 (defun (setf semaphore-name) (newval semaphore)
@@ -1396,7 +1402,7 @@ is initially NIL.")
 
 (declaim (inline semaphore-notification-status))
 (defun semaphore-notification-status (semaphore-notification)
-  "Returns T if a WAIT-ON-SEMAPHORE or TRY-SEMAPHORE using
+  "Return T if a WAIT-ON-SEMAPHORE or TRY-SEMAPHORE using
 SEMAPHORE-NOTIFICATION has succeeded since the notification object was created
 or cleared."
   (barrier (:read))
@@ -1404,16 +1410,16 @@ or cleared."
 
 (declaim (inline clear-semaphore-notification))
 (defun clear-semaphore-notification (semaphore-notification)
-  "Resets the SEMAPHORE-NOTIFICATION object for use with another call to
+  "Reset the SEMAPHORE-NOTIFICATION object for use with another call to
 WAIT-ON-SEMAPHORE or TRY-SEMAPHORE."
   (barrier (:write)
     (setf (semaphore-notification-%status semaphore-notification) nil)))
 
 (declaim (inline semaphore-count))
-(defun semaphore-count (instance)
-  "Returns the current count of the semaphore INSTANCE."
+(defun semaphore-count (semaphore)
+  "Return the current count of SEMAPHORE."
   (barrier (:read))
-  (semaphore-%count instance))
+  (semaphore-%count semaphore))
 
 (declaim (ftype (sfunction (semaphore (integer 1) (or boolean real)
                             (or null semaphore-notification) symbol)
@@ -1523,7 +1529,7 @@ the status is set to T."
 (declaim (ftype (sfunction (semaphore &optional (integer 1)) null) signal-semaphore))
 (defun signal-semaphore (semaphore &optional (n 1))
   "Increment the count of SEMAPHORE by N. If there are threads waiting
-on this semaphore, then N of them is woken up."
+on this semaphore, then wake up N of them."
   (declare (type (integer 1) n))
   ;; Need to disable interrupts so that we don't lose a wakeup after
   ;; we have incremented the count.
@@ -1620,10 +1626,11 @@ on this semaphore, then N of them is woken up."
 
 (defvar sb-ext:*invoke-debugger-hook* nil
   "This is either NIL or a designator for a function of two arguments,
-   to be run when the debugger is about to be entered.  The function is
-   run with *INVOKE-DEBUGGER-HOOK* bound to NIL to minimize recursive
-   errors, and receives as arguments the condition that triggered
-   debugger entry and the previous value of *INVOKE-DEBUGGER-HOOK*
+   to be run when the debugger is about to be entered. The function is
+   run with `*INVOKE-DEBUGGER-HOOK*` bound to NIL to minimize
+   recursive errors, and receives as arguments the condition that
+   triggered debugger entry and the previous value of
+   `*INVOKE-DEBUGGER-HOOK*`.
 
    This mechanism is an SBCL extension similar to the standard *DEBUGGER-HOOK*.
    In contrast to *DEBUGGER-HOOK*, it is observed by INVOKE-DEBUGGER even when
@@ -1698,7 +1705,7 @@ thread is not the foreground thread."
 
 ;;; called from top of invoke-debugger
 (defun debugger-wait-until-foreground-thread (stream)
-  "Returns T if thread had been running in background, NIL if it was
+  "Return T if thread had been running in background, NIL if it was
 interactive."
   (declare (ignore stream))
   #-sb-thread nil
@@ -1798,9 +1805,31 @@ session."
       (make-thread #'thread-repl))))
 
 
+(defmacro sb-kernel::try-acquire-gc-lock (&rest forms)
+  #-sb-thread `(progn ,@forms t)
+  #+sb-thread
+  `(when (eql (alien-funcall (extern-alien "try_acquire_gc_lock" (function int))) 1)
+     ,@forms
+     (alien-funcall (extern-alien "release_gc_lock" (function void)))
+     t))
+
 ;;;; The beef
 #+sb-thread
-(progn
+(macrolet ((thread-ref (sap slot)
+             `(sap-ref-sap ,sap (ash ,(package-symbolicate "SB-VM" "THREAD-" slot "-SLOT")
+                                     sb-vm:word-shift)))
+           (pthread-creation-wrapper ((th) form)
+             `(with-pinned-objects (,th)
+                ;; No extra caution is needed if foreign calls can make progress.
+                #+(or sb-safepoint nonstop-foreign-call) ,form
+                ;; In glibc's NPTL implementation, pthread_create acquires a process-wide lock
+                ;; in allocate_stack. Deferring SIG_STOP_FOR_GC across that call ensures that
+                ;; Lisp threads won't stop while holding that lock, which would block non-Lisp
+                ;; threads from doing any pthread_{create,_join}.
+                #-(or sb-safepoint nonstop-foreign-call)
+                (progn
+                  #+(or x86 x86-64) (sb-vm:with-pseudo-atomic-foreign-calls ,form)
+                  #-(or x86 x86-64) (without-gcing ,form)))))
 ;;; Return T if the thread was created
 (defun os-thread-create (thread thread-sap)
   (aver (memq thread *starting-threads*))
@@ -1808,9 +1837,9 @@ session."
   (bug "This and many other things will crash on MIPS/ARM either
   until they do linkage tables like everyone else, or until all those
   things can deal with either way of doing linkage.")
-  ;; New thread's arena starts out as this thread's arena.
-  (setf (sap-ref-sap thread-sap (ash sb-vm::thread-arena-slot sb-vm:word-shift))
-        (sb-vm::current-thread-offset-sap sb-vm::thread-arena-slot))
+  (when *arena-inheritance*
+    ;; New thread's arena starts out as this thread's arena.
+    (setf (thread-ref thread-sap :arena) (thread-ref (current-thread-sap) :arena)))
   #+win32
   (/= 0 (alien-funcall (extern-alien "create_lisp_thread"
                                      (function unsigned system-area-pointer))
@@ -1825,15 +1854,13 @@ session."
               (with-alien ((setstack (function int system-area-pointer system-area-pointer
                                                unsigned) :extern "pthread_attr_setstack"))
                 #+c-stack-is-control-stack
-                (alien-funcall setstack attr
-                               (sap-ref-sap thread-sap (ash sb-vm::thread-control-stack-start-slot
-                                                            sb-vm:word-shift))
-                               (extern-alien "thread_control_stack_size" unsigned))
+                (let* ((addr (thread-ref thread-sap :control-stack-start))
+                       (size (sap- (thread-ref thread-sap :control-stack-end) addr)))
+                  (alien-funcall setstack attr addr size))
                 #-c-stack-is-control-stack
                 (alien-funcall setstack attr
-                               (sap-ref-sap thread-sap (ash sb-vm::thread-alien-stack-start-slot
-                                                            sb-vm:word-shift))
-                               (extern-alien "thread_alien_stack_size" unsigned))))
+                               (thread-ref thread-sap :alien-stack-start)
+                               (extern-alien "thread_alien_stack_size" unsigned-int))))
          ;; From "Workaround a problem ... on NetBSD" (git rev af8c4a2933)
          ;; If I had to guess, it wrongly assumed existence of memory outside of
          ;; the exactly provided stack bounds.
@@ -1841,7 +1868,7 @@ session."
          (= 0 (with-alien ((setguard (function int system-area-pointer unsigned)
                                      :extern "pthread_attr_setguardsize"))
                 (alien-funcall setguard attr 0)))
-         (with-pinned-objects (thread)
+         (pthread-creation-wrapper (thread)
            (= 0 (alien-funcall
                  (extern-alien "create_lisp_thread" (function int unsigned system-area-pointer))
                  (get-lisp-obj-address thread) thread-sap))))))
@@ -1862,40 +1889,101 @@ session."
         (when (eq old (setq old (sb-ext:cas *all-threads* old new)))
           (return))))))
 
-(defun primitive-join (thread dispose)
-  ;; It's safe to read from the other thread's memory, because the current thread
-  ;; has ownership of that memory now. And we can't call this on a FOREIGN-THREAD.
-  (let ((c-thread (descriptor-sap (thread-startup-info thread))))
-    (setf (thread-startup-info thread) 0)
-    ;; Clean up *ALL-THREADS*
-    (delete-from-all-threads (sap-int c-thread))
-    ;; Release the OS and/or pthread resources
+;; Like pthread_create, glibc's pthread_join acquires the process-wide stack_cache_lock
+;; (via __deallocate_stack), so we prefer not to stop for GC while inside pthread_join.
+;; However, simply inhibiting GC around pthread_join is unsafe: an exiting thread pushes
+;; itself onto *JOINABLE-THREADS* in Lisp before our unregister_thread() acquires
+;; all_threads_lock. Suppose the current thread (call it "T_joiner") wants to join that
+;; exiting thread ("T_exiting") because it was popped from the list. If T_joiner says:
+;; I can't make progress until T_exiting exits, and meanwhile GC can't occur;
+;; and T_exiting says: I can't make progress until acquiring all_threads_lock in
+;; unregister_thread(), and a -third- thread (call it "T_gcing") has already begun the
+;; stop-the-world protocol before T_exiting acquires all_threads_lock, then T_gcing
+;; owns the all_threads_lock and _no_ thread can make progress because T_joiner
+;; won't allow the GC cycle to run.
+;; There is potential workaround involving pthread_tryjoin_np - if the pthread join
+;; can't complete immediately, we don't touch *JOINABLE-THREADS* (either put T_exiting
+;; back in the list, or otherwise enforce that at most one joiner attempts to join the
+;; same T_exiting while it remains in the list). Dependency on a specific libpthread
+;; from Lisp is really not great. Instead, by using TRY-ACQUIRE-GC-LOCK around the pop
+;; of *JOINABLE-THREADS*, we prevent any thread from starting GC.
+;;
+(defun %primitive-join-1 ()
+  ;; If either of these features is present, then native threads are not prevented
+  ;; from making progress, so the big comment above does not pertain.
+  #+(or sb-safepoint nonstop-foreign-call)
+  (binding* ((thread (sb-ext:atomic-pop *joinable-threads*) :exit-if-null))
     #+win32
     (with-alien ((wait (function unsigned unsigned unsigned) :extern "WaitForSingleObject")
                  (close (function int unsigned) :extern "CloseHandle"))
-      (let ((os-thread (sap-ref-word c-thread
-                                     (ash sb-vm::thread-os-thread-slot sb-vm::word-shift))))
+      ;; #+win32 does not keep the thread handle ("os-thread") in the Lisp instance.
+      ;; But HANDLE-THREAD-EXIT stashes the pointer to 'struct thread' in
+      ;; the STARTUP-INFO slot (and sets THREAD-PRIMITIVE-THREAD to 0)
+      (let* ((c-thread (descriptor-sap (thread-startup-info thread)))
+             (os-thread (sap-int (thread-ref c-thread :os-thread))))
         (alien-funcall wait os-thread #xffffffff)
         (alien-funcall close os-thread)))
     #-win32
     (with-alien ((join (function int unsigned unsigned) :extern "pthread_join"))
       (alien-funcall join (thread-os-thread thread) 0) ; no result pointer
       (setf (thread-os-thread thread) 0))
-    (cond (dispose
-           (free-thread-struct c-thread)
-           nil)
-          (t ; Return the originally mapped address
-           (sap-ref-sap c-thread (ash sb-vm::thread-os-address-slot sb-vm:word-shift))))))
+    thread)
+
+  ;; Remove one thread from *JOINABLE-THREADS* and call the OS's thread join operation,
+  ;; atomically with respect to GC - but even more atomically than usual: do not even
+  ;; let GC think about trying to run; do not let it acquire all_threads_lock.
+  ;; If we can't do that, then do nothing, even if *JOINABLE-THREADS* is non-NIL.
+  ;; The next MAKE-THREAD should take care of it.
+  #-(or sb-safepoint nonstop-foreign-call)
+  (let (thread)
+    (without-interrupts
+     (sb-kernel::try-acquire-gc-lock
+      (when (setq thread (sb-ext:atomic-pop *joinable-threads*))
+        (with-alien ((join (function int unsigned unsigned) :extern "pthread_join"))
+          (alien-funcall join (thread-os-thread thread) 0) ; no result pointer
+          (setf (thread-os-thread thread) 0)))))
+    thread))
+
+;; We're going to join one finished thread if it exists, and potentially reuse its memory,
+;; if that memory is the size we want right now. The way to know if it's the right size
+;; is that control_stack_size + OS-allocated address = binding stack address stored
+;; in the thread. Refer to alloc_thread_struct() for a helpful picture.
+;;
+;; The returned value depends on whether the caller wants to unconditionally dispose
+;; a struct, or try to reuse memory of a joined thread.
+;; * If DISPOSE is NIL, then the result is a SAP to memory that we can reuse
+;;   for a thread struct, or NIL if we can't reuse memory.
+;; * If DISPOSE is T, then the return value is T if we did join a thread,
+;;   or NIL if we did not. The purpose of DISPOSE=T is to free as many underlying
+;;   threads as possible. Caller will cease looping only when this returns NIL.
+;;
+(defun primitive-join (dispose)
+  ;; It's safe to read from the other thread's memory, because the current thread
+  ;; has ownership of that memory now. And we can't call this on a FOREIGN-THREAD.
+  (binding* ((thread (%primitive-join-1) :exit-if-null)
+             (c-thread (descriptor-sap (thread-startup-info thread))))
+    (setf (thread-startup-info thread) 0)
+    ;; Clean up *ALL-THREADS*
+    (delete-from-all-threads (sap-int c-thread))
+    (let ((os-address (thread-ref c-thread :os-address)))
+      (cond ((or dispose (/= (sap- (thread-ref c-thread :binding-stack-start) os-address)
+                             (extern-alien "thread_control_stack_size" unsigned-int)))
+             (free-thread-struct c-thread)
+             dispose)
+            (t ; Return the originally mapped address
+             os-address)))))
 
 ;;; Helper for SB-POSIX:FORK so that the child starts with no joinable threads.
 ;;; It might work to just set *JOINABLE-THREADS* to NIL in the child, but it's better to prune
 ;;; the *ALL-THREADS* tree as well. Must be called with the *MAKE-THREAD-LOCK* held
 ;;; or interrupts inhibited or both.
 ;;; We try to keep up to RETAIN blocks of memory for reuse by later calls to MAKE-THREAD.
+;;; Note that the NTHCDR is a heuristic pre-test of whether to try joining a thread.
+;;; Since *JOINABLE-THREADS* is only modified by ATOMIC-{PUSH,POP}, walking it without a
+;;; lock is safe. At worst, two callers may pop more than :RETAIN specified to do.
 (defun %dispose-thread-structs (&key (retain 0))
-  (loop (unless (nthcdr retain *joinable-threads*) (return))
-        (let ((item (sb-ext:atomic-pop *joinable-threads*)))
-          (if item (primitive-join item t) (return)))))
+  (loop (cond ((not (nthcdr retain *joinable-threads*)) (return))
+              ((not (primitive-join t)) (return)))))
 
 ;;; Allocate lisp thread memory, attempting first to join any exited
 ;;; threads, freeing their memory. Possibly reuse the memory from one of
@@ -1912,28 +2000,16 @@ session."
 ;;; Ours has the meaning of "get result if done, otherwise wait"
 ;;; which is not the same as deallocation of the thread's OS resources.
 (defun allocate-thread-memory ()
-  (let ((reuse (let ((corpse (sb-ext:atomic-pop *joinable-threads*)))
-                 (when corpse (primitive-join corpse nil)))))
+  (let ((reuse (primitive-join nil)))
     ;; If there is more than 1 more joinable, join all but 1.
     ;; Two threads could both find > 1 thread to join, and both do
     ;; a join, leaving 0 to join. That's ok.
     (%dispose-thread-structs :retain 1)
-    (let ((thread-sap (alien-funcall (extern-alien "alloc_thread_struct"
-                                                   (function system-area-pointer
-                                                             system-area-pointer))
-                                     (or reuse (int-sap 0)))))
-      (when (and (not reuse) (/= (sap-int thread-sap) 0))
-        ;; these would have been done already if reusing the memory
-        ;; of a completed thread.
-        (macrolet ((prot (fun)
-                     `(alien-funcall (extern-alien ,fun (function void int
-                                                                  system-area-pointer))
-                                     1 thread-sap)))
-          #-(and win32 c-stack-is-control-stack)
-          (prot "protect_control_stack_guard_page")
-          (prot "protect_binding_stack_guard_page")
-          (prot "protect_alien_stack_guard_page")))
-      (unless (= (sap-int thread-sap) 0) thread-sap))))
+    (with-alien ((size unsigned-int :extern "thread_control_stack_size")
+                 (alloc (function system-area-pointer system-area-pointer unsigned-int)
+                        :extern "alloc_thread_struct"))
+      (let ((thread-sap (alien-funcall alloc (or reuse (int-sap 0)) size)))
+        (unless (= (sap-int thread-sap) 0) thread-sap)))))
 
 ;;; Remove thread from its session, if it has one, and from *all-threads*.
 ;;; Also clobber the pointer to the primitive thread
@@ -1945,6 +2021,8 @@ session."
            ;; use the "funny fixnum" representation
            (c-thread (%make-lisp-obj (thread-primitive-thread thread)))
            (sem (thread-semaphore thread)))
+      #+system-tlabs
+      (when (%instancep (sb-vm:thread-current-arena)) (sb-vm::switch-to-arena 0))
       ;; This AVER failed when I messed up deletion from *STARTING-THREADS*.
       ;; That in turn caused a failure in GC because a fixnum is not a legal value
       ;; for the startup info when observed by GC.
@@ -2001,8 +2079,7 @@ session."
          (let ((old (sb-ext:cas (thread-%visible thread) 1 -1)))
            ;; now (LIST-ALL-THREADS) won't see it
            (aver (eql old 1)))
-         (locally (declare (sb-c::tlab :system))
-           (sb-ext:atomic-push thread *joinable-threads*)))
+         (sb-ext:atomic-push thread *joinable-threads*))
         (t ; otherwise, physically remove from *ALL-THREADS*
          ;; The memory allocation/deallocation is handled in C.
          ;; I would like to combine the recycle bin for foreign and lisp threads though.
@@ -2034,6 +2111,15 @@ session."
 (defmacro startup-info-arglist (th) `(svref (thread-startup-info ,th) 4))
 (defmacro startup-info-sigmask (th) `(svref (thread-startup-info ,th) 5))
 (defmacro startup-info-fp-modes (th) `(svref (thread-startup-info ,th) 6))
+
+(defmacro call-thread-start-fn ()
+  ;; Separated out just because RUN is getting obnoxiously big to view
+  `(let ((f (startup-info-function *current-thread*))
+         (args (startup-info-arglist *current-thread*)))
+     ;; Clobbering STARTUP-INFO prevents garbage retention.
+     (setf (thread-startup-info *current-thread*) 0)
+     ;; NIL means no args, not 1 NIL arg
+     (if (listp args) (apply f args) (funcall f args))))
 
 (defun run (); All threads other than the initial thread start via this function.
   (setf (thread-control-stack-start *current-thread*) ; for SB-EXT:STACK-ALLOCATED-P
@@ -2087,11 +2173,7 @@ session."
                                 (unwind-protect
                                      (catch '%return-from-thread
                                        (sb-c::inspect-unwinding
-                                        ;; Clobbering STARTUP-INFO prevents garbage retention,
-                                        ;; but is there some significance to using the value 0?
-                                        (apply (startup-info-function *current-thread*)
-                                               (prog1 (startup-info-arglist *current-thread*)
-                                                 (setf (thread-startup-info *current-thread*) 0)))
+                                        (call-thread-start-fn)
                                         #'sb-di::catch-runaway-unwind))
                                   (when (and *exit-in-progress*
                                              (not (thread-ephemeral-p *current-thread*)))
@@ -2129,18 +2211,24 @@ the function returns. The return values of FUNCTION are kept around
 and can be retrieved by JOIN-THREAD.
 
 Invoking the initial ABORT restart established by MAKE-THREAD
-terminates the thread.
-
-See also: RETURN-FROM-THREAD, ABORT-THREAD."
+terminates the thread."
+  (declare (type sb-kernel:function-designator function))
+  (declare (sb-c::tlab :system)
+           (inline %make-thread %make-semaphore make-waitqueue make-mutex))
   #-sb-thread (declare (ignore function name arguments))
   #-sb-thread (error "Not supported in unithread builds.")
   #+sb-thread
-  (let ((name (when name (possibly-base-stringize-to-heap name))))
-    (unless (or (atom arguments) (proper-list-p arguments))
-      (error "~S received an improper list of arguments: ~S" 'make-thread arguments))
-    (start-thread (sb-vm:without-arena (%make-thread name nil (make-semaphore :name name)))
-                  (coerce function 'function)
-                  (ensure-list arguments))))
+  (binding* ((function (coerce function 'function))
+             (nil
+              (unless (or (atom arguments) (proper-list-p arguments))
+                (error "~S received an improper list of arguments: ~S"
+                       'make-thread arguments)))
+             (name (when name (possibly-base-stringize-to-heap name)))
+             (thread
+              (%make-thread name nil
+                            (%make-semaphore 0 (make-mutex :name name)
+                                             (make-waitqueue :name name)))))
+    (start-thread thread function arguments)))
 
 ;;; System-internal use only
 #+sb-thread
@@ -2153,35 +2241,36 @@ See also: RETURN-FROM-THREAD, ABORT-THREAD."
 
 #+sb-thread
 (defun start-thread (thread function arguments)
+  (declare (sb-c::tlab :system))
   (let* ((trampoline
           (lambda (arg)
             ;; If an error occurs prior to getting the thread into a consistent lisp state,
             ;; there's no chance of debugging anything anyway.
             (declare (optimize (safety 0)))
-            (let ((new-thread
+            ;; Purposely shadow THREAD so we don't accidentally close over it.
+            (let ((thread
                    (%make-lisp-obj (logior (get-lisp-obj-address arg)
                                            sb-vm:instance-pointer-lowtag))))
-              ;; Now that this thread is known to GC, NEW-THREAD is either implicitly
+              ;; Now that this thread is known to GC, THREAD is either implicitly
               ;; pinned (on conservative gc) or movable. It can hance be deleted from
               ;; *STARTING-THREADS* list which occurs lazily on the next MAKE-THREAD.
               ;; To avoid unnecessary GC work meanwhile, smash the cell in *STARTING-THREADS*
-              ;; that points to NEW-THREAD. That cell is pointed to by the startup-info.
-              (rplaca (startup-info-thread-cell new-thread) 0)
-              (init-thread-local-storage new-thread) ; assign *CURRENT-THREAD*
+              ;; that points to THREAD. That cell is pointed to by the startup-info.
+              (rplaca (startup-info-thread-cell thread) 0)
+              (init-thread-local-storage thread) ; assign *CURRENT-THREAD*
               ;; Expose this thread in *ALL-THREADS*.
               ;; Why not set this before calling pthread_create() ? If it fails there should
               ;; be no transient effect on the list of all threads. But it's indeterminate
               ;; whether the creating or created thread will make progress first,
               ;; so they both do this assignment.
-              (setf (thread-%visible new-thread) 1)
+              (setf (thread-%visible thread) 1)
               ;; Foreign threads don't pass the saved FP modes, so the modes have to be
               ;; restored here and not in RUN.
               #+(or win32 darwin freebsd)
-              (setf (sb-vm:floating-point-modes) (startup-info-fp-modes new-thread))
-              (try-set-os-thread-name (thread-%name new-thread))
+              (setf (sb-vm:floating-point-modes) (startup-info-fp-modes thread))
+              (try-set-os-thread-name (thread-%name thread))
               ;; Join creator's session if there was one
-              (let ((session (startup-info-session new-thread)))
-                (declare (sb-c::tlab :system))
+              (let ((session (startup-info-session thread)))
                 (when session
                   (sb-ext:atomic-push thread (session-new-enrollees session)))))
             (run)))
@@ -2213,9 +2302,8 @@ See also: RETURN-FROM-THREAD, ABORT-THREAD."
           (alien-funcall sigaddset (vector-sap child-sigmask) sb-unix:sigalrm))))
     (binding* ((thread-sap (allocate-thread-memory) :EXIT-IF-NULL)
                ;; CELL becomes the first element in the list of *STARTING-THREADS*
-               ;; I think it has to get allocated outside of the called thread.
-               (cell (locally (declare (sb-c::tlab :system))
-                       (list thread)))
+               ;; It has to get allocated outside of the called thread.
+               (cell (list thread))
                (startup-info
                 (vector trampoline cell *session* function arguments
                         (if (position 1 child-sigmask) ; if there are any signals masked
@@ -2298,8 +2386,8 @@ than one other thread simultaneously. Future changes to JOIN-THREAD may
 directly call the underlying thread library, and not all threading
 implementations consider such usage to be well-defined.
 
-NOTE: Return convention in case of a timeout is experimental and
-subject to change."
+> _Note_: Return convention in case of a timeout is experimental and
+> subject to change."
   (when (eq thread *current-thread*)
     (error 'join-thread-error :thread thread :problem :self-join))
 
@@ -2397,13 +2485,14 @@ The default behavior is to use FUNCALL.")
 (defun interrupt-thread (thread function)
   "Interrupt THREAD and make it run FUNCTION.
 
-The interrupt is asynchronous, and can occur anywhere with the exception of
-sections protected using SB-SYS:WITHOUT-INTERRUPTS.
+The interrupt is asynchronous and can occur anywhere with the
+exception of sections protected using SB-SYS:WITHOUT-INTERRUPTS.
 
-FUNCTION is called with interrupts disabled, under
-SB-SYS:ALLOW-WITH-INTERRUPTS. Since functions such as GRAB-MUTEX may try to
-enable interrupts internally, in most cases FUNCTION should either enter
-SB-SYS:WITH-INTERRUPTS to allow nested interrupts, or
+When THREAD executes FUNCTION, it is FUNCALLed (subject to
+*INTERRUPT-HANDLER*) with no arguments with interrupts disabled, under
+SB-SYS:ALLOW-WITH-INTERRUPTS. Since functions such as GRAB-MUTEX may
+try to enable interrupts internally, in most cases FUNCTION should
+either enter SB-SYS:WITH-INTERRUPTS to allow nested interrupts, or
 SB-SYS:WITHOUT-INTERRUPTS to prevent them completely.
 
 When a thread receives multiple interrupts, they are executed in the order
@@ -2417,34 +2506,37 @@ correctly.
 
 With those caveats in mind, what you need to know when using it:
 
- * If calling FUNCTION causes a non-local transfer of control (ie. an
-   unwind), all normal cleanup forms will be executed.
+* If calling FUNCTION causes a non-local transfer of control (i.e. an
+  unwind), all normal cleanup forms will be executed.
 
-   However, if the interrupt occurs during cleanup forms of an UNWIND-PROTECT,
-   it is just as if that had happened due to a regular GO, THROW, or
-   RETURN-FROM: the interrupted cleanup form and those following it in the
-   same UNWIND-PROTECT do not get executed.
+    However, if the interrupt occurs during cleanup forms of an
+    UNWIND-PROTECT, it is just as if that had happened due to a
+    regular GO, THROW, or RETURN-FROM: the interrupted cleanup form
+    and those following it in the same UNWIND-PROTECT do not get
+    executed.
 
-   SBCL tries to keep its own internals asynch-unwind-safe, but this is
-   frankly an unreasonable expectation for third party libraries, especially
-   given that asynch-unwind-safety does not compose: a function calling
-   only asynch-unwind-safe function isn't automatically asynch-unwind-safe.
+    SBCL tries to keep its own internals asynch-unwind-safe, but this
+    is frankly an unreasonable expectation for third party libraries,
+    especially given that asynch-unwind-safety does not compose: a
+    function calling only asynch-unwind-safe function isn't
+    automatically asynch-unwind-safe.
 
-   This means that in order for an asynch unwind to be safe, the entire
-   callstack at the point of interruption needs to be asynch-unwind-safe.
+    This means that in order for an asynch unwind to be safe, the
+    entire callstack at the point of interruption needs to be
+    asynch-unwind-safe.
 
- * In addition to asynch-unwind-safety you must consider the issue of
-   reentrancy. INTERRUPT-THREAD can cause function that are never normally
-   called recursively to be re-entered during their dynamic contour,
-   which may cause them to misbehave. (Consider binding of special variables,
-   values of global variables, etc.)
+* In addition to asynch-unwind-safety you must consider the issue of
+  reentrancy. INTERRUPT-THREAD can cause function that are never
+  normally called recursively to be re-entered during their dynamic
+  contour, which may cause them to misbehave. (Consider binding of
+  special variables, values of global variables, etc.)
 
 Taken together, these two restrict the \"safe\" things to do using
 INTERRUPT-THREAD to a fairly minimal set. One useful one -- exclusively for
 interactive development use is using it to force entry to debugger to inspect
 the state of a thread:
 
-  (interrupt-thread thread #'break)
+    (interrupt-thread thread #'break)
 
 Short version: be careful out there."
   (unless (%interrupt-thread thread function)
@@ -2476,39 +2568,39 @@ Short version: be careful out there."
 
 (defun terminate-thread (thread)
   "Terminate the thread identified by THREAD, by interrupting it and
-causing it to call SB-EXT:ABORT-THREAD with :ALLOW-EXIT T.
+causing it to call SB-THREAD:ABORT-THREAD with :ALLOW-EXIT T.
 
 The unwind caused by TERMINATE-THREAD is asynchronous, meaning that
-eg. thread executing
+e.g. thread executing
 
-  (let (foo)
-     (unwind-protect
-         (progn
-            (setf foo (get-foo))
-            (work-on-foo foo))
-       (when foo
-         ;; An interrupt occurring inside the cleanup clause
-         ;; will cause cleanups from the current UNWIND-PROTECT
-         ;; to be dropped.
-         (release-foo foo))))
+    (let (foo)
+       (unwind-protect
+           (progn
+              (setf foo (get-foo))
+              (work-on-foo foo))
+         (when foo
+           ;; An interrupt occurring inside the cleanup clause
+           ;; will cause cleanups from the current UNWIND-PROTECT
+           ;; to be dropped.
+           (release-foo foo))))
 
-might miss calling RELEASE-FOO despite GET-FOO having returned true if
-the interrupt occurs inside the cleanup clause, eg. during execution
-of RELEASE-FOO.
+might miss calling `RELEASE-FOO` despite GET-FOO having returned true
+if the interrupt occurs inside the cleanup clause, e.g. during
+execution of `RELEASE-FOO`.
 
 Thus, in order to write an asynch unwind safe UNWIND-PROTECT you need
 to use WITHOUT-INTERRUPTS:
 
-  (let (foo)
-    (sb-sys:without-interrupts
-      (unwind-protect
-          (progn
-            (setf foo (sb-sys:allow-with-interrupts
-                        (get-foo)))
-            (sb-sys:with-local-interrupts
-              (work-on-foo foo)))
-       (when foo
-         (release-foo foo)))))
+    (let (foo)
+      (sb-sys:without-interrupts
+        (unwind-protect
+            (progn
+              (setf foo (sb-sys:allow-with-interrupts
+                          (get-foo)))
+              (sb-sys:with-local-interrupts
+                (work-on-foo foo)))
+         (when foo
+           (release-foo foo)))))
 
 Since most libraries using UNWIND-PROTECT do not do this, you should never
 assume that unknown code can safely be terminated using TERMINATE-THREAD."
@@ -2706,7 +2798,6 @@ mechanism for inter-thread communication."
             (show sym val))
           (setq from (sap+ from (* sb-vm:binding-size sb-vm:n-word-bytes))))))))
 
-(export '(allocator-histogram print-allocator-histogram reset-allocator-histogram))
 (defun allocator-histogram (&optional (thread *current-thread*))
   (if (eq thread :all)
       (labels ((vector-sum (a b)
@@ -2806,3 +2897,30 @@ mechanism for inter-thread communication."
     (show " (" sb-vm::thread-cons-tlab-slot)
     (write-string ") "))
   (values))
+
+(!dont-shake '(get-spinlock
+               release-spinlock
+               spinlock
+               make-spinlock
+               with-spinlock
+               with-recursive-spinlock
+               spinlock-name)
+             :semi-public)
+
+(!dont-shake '(%thread-local-references
+               with-tls-lock
+               ;; For the stray contrib/sb-sprof/stack-profiler.lisp
+               current-thread-sap)
+             :contrib)
+
+(!dont-shake '(avltree-list
+               avl-find>=
+               avl-find<=
+               %thread-local-references
+               %thread-from-tid
+               with-session-lock
+               allocator-histogram
+               reset-allocator-histogram
+               print-allocator-histogram
+               futex-wake)
+             :test)

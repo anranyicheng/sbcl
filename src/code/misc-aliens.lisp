@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -14,24 +14,25 @@
 ;;; Declare each of the free space pointers (except dynamic) as an alien var
 ;;; with darwin-jit, READ-ONLY-SPACE-START is a constant from genesis
 ;;; Maybe this whole file should go in sb-kernel to avoid sb-kernel::
-(define-alien-variable ("READ_ONLY_SPACE_START" sb-vm:read-only-space-start) sb-kernel::os-vm-size-t)
+(define-alien-variable ("READ_ONLY_SPACE_START" sb-vm:read-only-space-start) word)
 (define-alien-variable ("read_only_space_free_pointer"
                         sb-vm:*read-only-space-free-pointer*)
     system-area-pointer)
 
 #+permgen
 (progn
-(define-alien-variable ("permgen_bounds" sb-vm:permgen-space-start) sb-kernel::os-vm-size-t)
+(define-alien-variable ("permgen_bounds" sb-vm:permgen-space-start) word)
 (define-alien-variable ("permgen_space_free_pointer" sb-vm:*permgen-space-free-pointer*)
     system-area-pointer))
 
 #+relocatable-static-space
-(define-alien-variable ("STATIC_SPACE_START" sb-vm:static-space-start) sb-kernel::os-vm-size-t)
+(define-alien-variable ("STATIC_SPACE_START" sb-vm:static-space-start) word)
 ;;; STATIC-SPACE-START is a constant from genesis
 (define-alien-variable ("static_space_free_pointer" sb-vm:*static-space-free-pointer*)
   system-area-pointer)
 
-(define-alien-variable ("DYNAMIC_SPACE_START" sb-vm:dynamic-space-start) sb-kernel::os-vm-size-t)
+(define-alien-type sb-kernel::page-index-t (signed 32))
+(define-alien-variable ("DYNAMIC_SPACE_START" sb-vm:dynamic-space-start) word)
 ;;; Dynamic doesn't really have a "free pointer" but it's the upper bound on space usage.
 (declaim (inline dynamic-space-free-pointer))
 (defun dynamic-space-free-pointer ()
@@ -54,7 +55,18 @@
     (let ((addr (get-lisp-obj-address x)))
       (< sb-vm:dynamic-space-start addr (sap-int (dynamic-space-free-pointer))))))
 
-(define-alien-variable ("TEXT_SPACE_START" sb-vm:text-space-start) sb-kernel::os-vm-size-t)
+#+system-tlabs
+(progn
+(declaim (inline sb-vm::force-to-heap-p))
+(defun sb-vm::force-to-heap-p (x)
+  (and (not (zerop (sap-int (sb-vm::current-thread-offset-sap sb-vm::thread-arena-slot))))
+       (or (dynamic-space-obj-p x)
+           ;; Saving a core may relocate any unboxed vector or 0-length simple-vector from
+           ;; dynamic into readonly space, therefore those must be thought of as equivalent
+           ;; in terms of their governance of a pending allocation going to the heap.
+           (read-only-space-obj-p x)))))
+
+(define-alien-variable ("TEXT_SPACE_START" sb-vm:text-space-start) word)
 
 #+(or x86-64 immobile-space)
 (define-symbol-macro sb-vm:alien-linkage-space-start
@@ -66,14 +78,6 @@
 
 (declaim (inline memmove))
 (define-alien-routine ("memmove" memmove) void ; BUG: technically returns void*
-  (dest system-area-pointer)
-  (src system-area-pointer)
-  (n sb-unix::size-t))
-;;; The overhead of Lisp may make the distinction between memmove() and memcpy()
-;;; irrelevant, but we may as well promise that the ranges don't overlap when one
-;;; of them is a freshly consed string, for example.
-(declaim (inline memcpy))
-(define-alien-routine ("memcpy" memcpy) system-area-pointer
   (dest system-area-pointer)
   (src system-area-pointer)
   (n sb-unix::size-t))
@@ -95,11 +99,17 @@
 (declaim (maybe-inline get-errno))
 (define-alien-routine ("os_get_errno" get-errno) int)
 (setf (documentation 'get-errno 'function)
-      "Return the value of the C library pseudo-variable named \"errno\".")
+      "Return the value of the \\C library pseudo-variable named `errno`.
+
+Since in modern \\C libraries, `errno` is typically no longer a
+variable, but some bizarre artificial construct which behaves
+superficially like a variable within a given thread, it can no longer
+reliably be accessed through the ordinary DEFINE-ALIEN-VARIABLE
+mechanism.")
 
 (define-alien-routine ("os_set_errno" set-errno) void (new-errno int))
 (setf (documentation 'set-errno 'function)
-      "Set the C library pseudo-variable named \"errno\", for obscure syscalls.")
+      "Set the C library pseudo-variable named `\\errno` for obscure syscalls.")
 
 ;;; Decode errno into a string.
 #-win32

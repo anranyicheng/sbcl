@@ -11,7 +11,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -39,7 +39,6 @@
 
 #include <sys/types.h>
 #include <signal.h>
-#include "validate.h"
 #include "gc.h"
 #include "sys_mmap.inc"
 
@@ -157,8 +156,7 @@ os_context_sigmask_addr(os_context_t *context)
  */
 
 void
-memory_fault_handler(__attribute__((unused)) int signal,
-                     siginfo_t *siginfo, os_context_t *context)
+memory_fault_handler(int signal, siginfo_t *siginfo, os_context_t *context)
 {
     void *fault_addr = arch_get_bad_addr(signal, siginfo, context);
 
@@ -182,8 +180,7 @@ memory_fault_handler(__attribute__((unused)) int signal,
     if (handle_tls_deref_trap(context, fault_addr)) return;
 #endif
 
-    if (!handle_guard_page_triggered(context,fault_addr))
-            lisp_memory_fault_error(context, fault_addr);
+    handle_guard_or_memfault(signal, siginfo, context, fault_addr);
 }
 
 void

@@ -17,7 +17,7 @@
 ;;;; (And sometimes the Kind is literally :KIND, as a consequence of
 ;;;; how users of the database desire to name their keys.)
 
-;;;; The relation between this file and 'info-vectors' is that the
+;;;; The relation between this file and 'packed-infos' is that the
 ;;;; latter provides a fundamental mechanism to create property-list-like
 ;;;; things whose "indicators" are restricted to small integers.
 ;;;; The globaldb abstraction is layered on top of that and is responsible
@@ -26,7 +26,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -149,6 +149,27 @@
 (push '("SB-INT" define-info-type) *!removable-symbols*)
 
 
+;;; The SPECXEP-INFO struct is a mini globaldb-within-globaldb.
+;;; There can be more than one stem associated with a given root:
+;;; "root" FUN begets 2 stems:
+;;;   1. FUN (which is also the root)
+;;;   2. (SETF FUN)
+;;; A complete specialized XEP name is a stem plus a specialization.
+;;; There can be more than one specialized XEP name associated with a stem:
+;;;     (SPECIALIZED-XEP (SETF FUN) (DOUBLE-FLOAT NUMBER) FIXNUM) ; specname 1
+;;; and after you make an edit to the FTYPE proclamation perhaps:
+;;;     (SPECIALIZED-XEP (SETF FUN) (DOUBLE-FLOAT FIXNUM) FIXNUM) ; specname 2
+;;; Only one specname is the current (or "active") name for the stem, but we need to
+;;; persist data for all the names. Notably an FDEFN is associated with each name.
+;;; Callers of an obsolete FDEFN get redirected through a stub to the global name,
+;;; which may redirect to a revised specialized definition.
+(defstruct (specxep-info (:constructor make-specxep-info)
+                         (:predicate nil) (:copier nil))
+  (fdefns nil :type list) ; one per specialization we've ever seen
+  ;; the specialization that function FOO should use if we compile a call.
+  specialization)
+(declaim (freeze-type specxep-info))
+
 ;;; INFO is the standard way to access the database. It's settable.
 ;;;
 ;;; Return the information of the specified CATEGORY and KIND for NAME.
@@ -191,6 +212,7 @@
       (dx-flet ((clear-simple (old)
                   (setq new (packed-info-remove old key2 info-numbers))))
         (update-symbol-info key1 #'clear-simple))
+      :specialized (bug "Don't do this")
       :hairy
       ;; The global hashtable is not imbued with knowledge of the convention
       ;; for PACKED-INFO-REMOVE because that would render it less useful
@@ -241,6 +263,7 @@
            ;; In the :simple branch, KEY1 is no doubt a symbol,
            ;; but constraint propagation isn't informing the compiler here.
            :simple (values (symbol-dbinfo (truly-the symbol key1)) key2)
+           :specialized (values nil +no-auxiliary-key+)
            :hairy (values (info-gethash name *info-environment*)
                           +no-auxiliary-key+)))
       (when packed-info
@@ -280,7 +303,9 @@
   :default
   #+sb-xc-host nil
   #-sb-xc-host (lambda (name)
-                 (if (or (fboundp name) (pcl-methodfn-name-p name))
+                 (if (or (fboundp name)
+                         (pcl-methodfn-name-p name)
+                         (typep name '(cons (eql specialized-xep))))
                      :function
                      nil)))
 
@@ -300,10 +325,7 @@
 ;;; and stored back. Method redefinition resets the value to :GENERIC-FUNCTION.
 (define-info-type (:function :type)
   :type-spec (or ctype (cons (eql function)) (member :generic-function))
-  :default (lambda (name)
-             (declare (ignorable name))
-             #+sb-xc-host (specifier-type 'function)
-             #-sb-xc-host (sb-c::ftype-from-definition name)))
+  :default (lambda (name) (ftype-from-definition name)))
 
 ;;; the ASSUMED-TYPE for this function, if we have to infer the type
 ;;; due to not having a declaration or definition
@@ -331,7 +353,10 @@
   ;; not clear how to generalize the FBOUNDP expression to the
   ;; cross-compiler. -- WHN 19990606
   #+sb-xc-host :assumed
-  #-sb-xc-host (lambda (name) (if (fboundp name) :defined :assumed)))
+  #-sb-xc-host (lambda (name)
+                 (cond ((typep name '(cons (eql specialized-xep))) :declared)
+                       ((fboundp name) :defined)
+                       (t :assumed))))
 
 ;;; Two kinds of hints for compiling calls as efficiently as possible:
 ;;; (A) Inline expansion: To inline a function, we want a lambda
@@ -343,6 +368,11 @@
 ;;; If only (B) is stored, then this is a DXABLE-ARGS.
 ;;; If both, this is an INLINING-DATA.
 (define-info-type (:function :inlining-data)
+  :default (lambda (name)
+             (when (typep name '(cons (eql specialized-xep)))
+               (let ((data (info :function :inlining-data (second name))))
+                 (when (typep data 'sb-c::dxable-args)
+                   (sb-c::make-dxable-args (sb-c::dxable-args-list data))))))
   :type-spec (or list sb-c::dxable-args sb-c::inlining-data))
 
 ;;; This specifies whether this function may be expanded inline. If
@@ -396,7 +426,7 @@
 ;;; is *empty-type*, which in turn avoids type cache pollution.
 (define-info-type (:function :predicate-truth-constraint) :type-spec t)
 
-(define-info-type (:function :specialized-xep) :type-spec t)
+(define-info-type (:function :specialized-xep) :type-spec (or null specxep-info))
 
 ;;;; ":VARIABLE" subsection - Data pertaining to globally known variables.
 
@@ -590,6 +620,21 @@
 ;;; stuff is an alist translating documentation kinds to values.
 (define-info-type (:random-documentation :stuff) :type-spec list)
 
+(defun random-documentation (name type)
+  (cdr (assoc type (info :random-documentation :stuff name) :test #'equal)))
+
+(defun (setf random-documentation) (new-value name type)
+  (let ((pair (assoc type (info :random-documentation :stuff name)
+                     :test #'equal))
+        (new-value (canonical-docstring new-value)))
+    (if pair
+        (setf (cdr pair) new-value)
+        (push (cons type new-value)
+              (info :random-documentation :stuff name))))
+  new-value)
+
+(defun canonical-docstring (s) (if s (possibly-base-stringize s)))
+
 ;;;; ":SOURCE-LOCATION" subsection.
 ;;; This is kind of the opposite of what I'd have thought more logical,
 ;;; where each of the above categories has one of its kinds of information
@@ -605,6 +650,11 @@
 (define-info-type (:source-location :symbol-macro) :type-spec t)
 (define-info-type (:source-location :declaration) :type-spec t)
 (define-info-type (:source-location :alien-type) :type-spec t)
+(define-info-type (:source-location :alien-struct-type) :type-spec t)
+(define-info-type (:source-location :alien-union-type) :type-spec t)
+(define-info-type (:source-location :alien-enum-type) :type-spec t)
+
+(define-info-type (:declaration :documentation) :type-spec string)
 
 ;;; If we used the maximum number of IDs available, a package gets no ID.
 ;;; Any symbols in that package must use SYMBOL-DBINFO for their package.
@@ -612,6 +662,31 @@
 ;;; i.e. directly represented in the symbol, but this type spec has to be
 ;;; correct for what INFO can return, not what it may store.
 (define-info-type (:symbol :package) :type-spec (or package null))
+
+(defun fname-has-specialized-xep-p (fun-name)
+  (awhen (and (not (typep fun-name '(cons (eql specialized-xep))))
+              (info :function :specialized-xep fun-name))
+    (specxep-info-specialization it)))
+
+(defun set-fname-specialized-xep-name (fun-name specialized-name)
+  (aver (not (typep fun-name '(cons (eql specialized-xep)))))
+  (cond (specialized-name
+         (aver (eql (car specialized-name) 'specialized-xep))
+         (aver (equal (cadr specialized-name) fun-name))
+         (let ((holder (ensure-specxep-info-holder specialized-name)))
+           (setf (specxep-info-specialization holder) (cddr specialized-name))))
+        (t
+         ;; erase the specialization for FUN-NAME
+         (awhen (info :function :specialized-xep fun-name)
+           (setf (specxep-info-specialization it) nil)))))
+
+(defun ensure-specxep-info-holder (specialized-name)
+  ;; Expect (SPECIALIZED-XEP some-function-name . specialization)
+  (aver (eq (car specialized-name) 'specialized-xep))
+  #+sb-xc-host (error "Not implemented for host yet")
+  #-sb-xc-host
+  (let ((stem (second specialized-name)))
+    (get-info-value-initializing :function :specialized-xep stem (make-specxep-info))))
 
 (!defun-from-collected-cold-init-forms !info-type-cold-init)
 
@@ -636,12 +711,21 @@
      (lambda (name type-num val)
        (unless (eq name prev)
          (format t "~&~S" (setq prev name)))
-       (let ((type (svref *info-types* type-num)))
+       (let* ((type (svref *info-types* type-num))
+              (kind (and type (meta-info-kind type))))
          (format t "~&  ~@[type ~D~]~@[~{~S ~S~}~] = "
                  (if (not type) type-num)
                  (if type
-                     (list (meta-info-category type) (meta-info-kind type))))
-         (write val :level 2)))
+                     (list (meta-info-category type) kind)))
+         (cond
+           ((eq kind :specialized-xep) ; decode it
+            (let ((*print-pretty* nil))
+              (format t "~&    current XEP = ~S~%"
+                      (specxep-info-specialization val))
+              (dolist (fdefn (specxep-info-fdefns val))
+                (format t "    ~S~%" fdefn))))
+           (t
+            (write val :level 2)))))
      sym)))
 
 #-sb-xc-host

@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -58,7 +58,6 @@
   (:temporary (:sc non-descriptor-reg) lip)
   (:results (result :scs (descriptor-reg any-reg)
                     :from :load))
-  (:policy :fast-safe)
   (:vop-var vop)
   (:generator 15
     #+sb-thread
@@ -113,7 +112,6 @@
 (define-vop (checked-cell-ref)
   (:args (object :scs (descriptor-reg) :to :save))
   (:results (value :scs (descriptor-reg any-reg)))
-  (:policy :fast-safe)
   (:vop-var vop)
   (:save-p :compute-only)
   (:temporary (:scs (non-descriptor-reg)) temp))
@@ -152,7 +150,6 @@
   (:args (object :scs (descriptor-reg)))
   (:conditional)
   (:info target not-p)
-  (:policy :fast-safe)
   (:temporary (:scs (descriptor-reg)) value)
   #+sb-thread (:temporary (:scs (non-descriptor-reg)) lip)
   (:temporary (:scs (non-descriptor-reg)) temp)
@@ -199,7 +196,6 @@
   (:translate symbol-global-value))
 
 (define-vop (symbol-global-value)
-  (:policy :fast-safe)
   (:translate symbol-global-value)
   (:args (object :scs (descriptor-reg) :to (:result 1)))
   (:results (value :scs (descriptor-reg any-reg)))
@@ -214,7 +210,6 @@
 #+64-bit
 (progn
 (define-vop (symbol-hash)
-  (:policy :fast-safe)
   (:translate symbol-hash)
   (:args (symbol :scs (descriptor-reg)))
   (:results (res :scs (unsigned-reg)))
@@ -232,7 +227,6 @@
   (:results (result :scs (unsigned-reg)))
   (:result-types positive-fixnum)
   (:translate symbol-package-id)
-  (:policy :fast-safe)
   (:generator 1 ; ASSUMPTION: symbol-package-bits = 16
    (inst lhu result symbol (- 2 other-pointer-lowtag)))) ; little-endian
 ) ; end PROGN
@@ -241,7 +235,6 @@
 
 (define-vop (safe-fdefn-fun)
   (:translate safe-fdefn-fun)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg) :to :save))
   (:results (value :scs (descriptor-reg any-reg)))
   (:vop-var vop)
@@ -252,7 +245,6 @@
       (inst beq value null-tn err-lab))))
 
 (define-vop (set-fdefn-fun)
-  (:policy :fast-safe)
   (:args (function :scs (descriptor-reg))
          (fdefn :scs (descriptor-reg)))
   (:temporary (:scs (non-descriptor-reg)) lip)
@@ -268,7 +260,6 @@
     (storew function fdefn fdefn-fun-slot other-pointer-lowtag)))
 
 (define-vop (fdefn-makunbound)
-  (:policy :fast-safe)
   (:translate fdefn-makunbound)
   (:args (fdefn :scs (descriptor-reg)))
   (:temporary (:scs (non-descriptor-reg)) temp)
@@ -353,16 +344,10 @@
     (inst subi bsp-temp bsp-temp (* binding-size n-word-bytes))
     (store-binding-stack-pointer bsp-temp)))
 
-(define-vop (unbind-to-here)
-  (:args (arg :scs (descriptor-reg any-reg) :target where))
-  (:temporary (:scs (any-reg) :from (:argument 0)) where)
-  (:temporary (:scs (descriptor-reg)) symbol value)
-  (:temporary (:scs (any-reg)) bsp)
-  #+sb-thread
-  (:temporary (:scs (non-descriptor-reg)) lip)
-  (:generator 0
+(defun unbind-to-here (where symbol value bsp &optional lip)
+  (declare (ignorable lip))
+  (assemble ()
     (load-binding-stack-pointer bsp)
-    (move where arg)
     (inst beq where bsp DONE)
 
     LOOP
@@ -384,6 +369,17 @@
 
     DONE
     (store-binding-stack-pointer bsp)))
+
+(define-vop (unbind-to-here)
+  (:args (arg :scs (descriptor-reg any-reg) :target where))
+  (:temporary (:scs (any-reg) :from (:argument 0)) where)
+  (:temporary (:scs (descriptor-reg)) symbol value)
+  (:temporary (:scs (any-reg)) bsp)
+  #+sb-thread
+  (:temporary (:scs (non-descriptor-reg)) lip)
+  (:generator 0
+    (move where arg)
+    (unbind-to-here where symbol value bsp #+sb-thread lip)))
 
 ;;;; Closure indexing.
 
@@ -428,7 +424,6 @@
 ;;;; Instance hackery:
 
 (define-vop ()
-  (:policy :fast-safe)
   (:translate %instance-length)
   (:args (struct :scs (descriptor-reg)))
   (:results (res :scs (unsigned-reg)))
@@ -454,7 +449,6 @@
 
 (define-vop (code-header-set)
   (:translate code-header-set)
-  (:policy :fast-safe)
   (:args (object :scs (descriptor-reg))
          (index :scs (any-reg))
          (value :scs (any-reg descriptor-reg zero)))

@@ -2,18 +2,42 @@
 
 (defmacro define-protocol-class
     (name alien-type superclasses slots &rest options)
-  (let ((to-protocol (intern (format nil "ALIEN-TO-~A" name)))
-        (to-alien (intern (format nil "~A-TO-ALIEN" name))))
+  (let* ((to-protocol (intern (format nil "ALIEN-TO-~A" name)))
+         (to-alien (intern (format nil "~A-TO-ALIEN" name)))
+         (remaining-field-size sb-vm:n-word-bytes)
+         (remaining-fields (loop for field in (sb-alien::alien-record-type-fields
+                                               (sb-alien-internals:parse-alien-type alien-type nil))
+                                 for name = (sb-alien-internals:alien-record-field-name field)
+                                 for offset = (/ (sb-alien-internals:alien-record-field-offset field)
+                                                       8)
+                                 for size = (/ (sb-alien-internals:alien-type-bits (sb-alien-internals:alien-record-field-type field))
+                                                     8)
+                                 when (eql (search "PADDING-" (string name)) 0)
+                                 collect (cons offset size)
+                                 and do (cond ((not (and (zerop (rem offset 4))
+                                                         (zerop (rem size 4))))
+                                               (setf remaining-field-size 1))
+                                              ((not (and (zerop (rem offset sb-vm:n-word-bytes))
+                                                         (zerop (rem size sb-vm:n-word-bytes))))
+                                               (setf remaining-field-size
+                                                     (min remaining-field-size 4))))))
+         (remaining-fields-length (/ (reduce #'+ remaining-fields :key #'cdr)
+                                     remaining-field-size))
+         (remaining-fields-type `(simple-array (unsigned-byte ,(* remaining-field-size 8))
+                                               (,remaining-fields-length))))
     `(progn
       (export ',name :sb-posix)
       (defclass ,name ,superclasses
          ;; KLUDGE: Splice out some slot options (they're
          ;; for the conversion functions, not for DEFCLASS).
-        ,(loop for slotd in slots
-               collect
-               (let ((slotd (copy-list slotd)))
-                 (dolist (keyword '(:array-length :from-alien) slotd)
-                   (remf (cdr slotd) keyword))))
+        (,@(loop for slotd in slots
+                collect
+                (let ((slotd (copy-list slotd)))
+                  (dolist (keyword '(:array-length :from-alien) slotd)
+                    (remf (cdr slotd) keyword))))
+         ,@(when remaining-fields
+             `((remaining-fields :initform (make-sequence ',remaining-fields-type ,remaining-fields-length
+                                                          :initial-element 0)))))
         ,@options)
       ;; TODO (maybe): there's no reason to define to-alien routines
       ;; struct stat, passwd, or group: OS interfaces only ever write
@@ -50,6 +74,18 @@
                                      (,from-alien (sb-alien:slot alien ',(car slotd))))
                               `(setf (slot-value instance ',(car slotd))
                                      (sb-alien:slot alien ',(car slotd)))))
+        ,@(when remaining-fields
+            `((let ((vector (the ,remaining-fields-type
+                                 (slot-value instance 'remaining-fields))))
+                ,@(loop with array-offset = 0
+                        for (offset . size) in remaining-fields
+                        append (loop repeat (/ size remaining-field-size)
+                                     for i from (/ offset remaining-field-size)
+                                     collect `(setf (aref vector ,array-offset)
+                                                    (deref (sb-alien:cast alien (* (unsigned ,(* remaining-field-size 8))))
+                                                           ,i))
+                                     do
+                                     (incf array-offset))))))
         instance)
       (defun ,to-alien (instance &optional alien)
         (declare (type (or null (sb-alien:alien (* ,alien-type))) alien)
@@ -70,15 +106,33 @@
                 ;; counterpart of :FROM-ALIEN so far.
                 else
                   collect `(setf (sb-alien:slot alien ',(car slotd))
-                                 (slot-value instance ',(car slotd)))))
+                                 (slot-value instance ',(car slotd))))
+        ,@(when remaining-fields
+            `((let ((vector (the ,remaining-fields-type
+                                 (slot-value instance 'remaining-fields))))
+                ,@(loop with array-offset = 0
+                        for (offset . size) in remaining-fields
+                        append (loop repeat (/ size remaining-field-size)
+                                     for i from (/ offset remaining-field-size)
+                                     collect `(setf (deref (sb-alien:cast alien (* (unsigned ,(* remaining-field-size 8))))
+                                                           ,i)
+                                                    (aref vector ,array-offset))
+                                     do
+                                     (incf array-offset)))))))
       (find-class ',name))))
 
-(define-condition sb-posix:syscall-error (error)
-  ((errno :initarg :errno :reader sb-posix:syscall-errno)
-   (name :initarg :name :initform nil :reader sb-posix:syscall-name))
+(define-condition syscall-error (error)
+  ((errno
+    :initarg :errno :reader syscall-errno
+    :documentation "The value of the C `errno` variable at the time of
+    signalling SYSCALL-ERROR.")
+   (name
+    :initarg :name :initform nil :reader syscall-name
+    :documentation "The name of the failing operation (a SYMBOL,
+    e.g. SB-POSIX:STAT)."))
   (:report (lambda (c s)
-             (let ((errno (sb-posix:syscall-errno c))
-                   (name (sb-posix:syscall-name c)))
+             (let ((errno (syscall-errno c))
+                   (name (syscall-name c)))
                (if name
                    (format s "Error in ~S: ~A (~A)"
                            name
@@ -86,13 +140,13 @@
                            errno)
                    (format s "Error in syscall: ~A (~A)"
                            (sb-int:strerror errno)
-                           errno))))))
+                           errno)))))
+  (:documentation "When a C function returns a sentinel value and
+  sets `errno` on error, SB-POSIX signals a SYSCALL-ERROR instead."))
 
 (declaim (ftype (function (&optional symbol) nil) syscall-error))
-(defun syscall-error (&optional name)
-  (error 'sb-posix:syscall-error
-         :name name
-         :errno (get-errno)))
+(defun %syscall-error (&optional name)
+  (error 'syscall-error :name name :errno (get-errno)))
 
 (defun unsupported-error (lisp-name c-name)
   (error "~S is unsupported by SBCL on this platform due to lack of ~A()."
@@ -224,7 +278,7 @@
                                                                        (function ,result-type system-area-pointer))
                                                          (sb-alien::vector-sap arg))))
                               (when (,errorp result)
-                                (syscall-error ',lisp-name))
+                                (%syscall-error ',lisp-name))
                               ;; FIXME: We'd rather return pathnames, but other
                               ;; SB-POSIX functions like this return strings...
                               (let ((pathname (sb-ext:octets-to-string
@@ -274,7 +328,8 @@
                           (arg alien-pointer-to-anything-or-nil))
   (define-protocol-class flock alien-flock ()
    ((type :initarg :type :accessor flock-type
-          :documentation "Type of lock; F_RDLCK, F_WRLCK, F_UNLCK.")
+          :documentation "Type of lock; `\\\\F_RDLCK`, `\\\\F_WRLCK`,
+`\\\\F_UNLCK`.")
     (whence :initarg :whence :accessor flock-whence
             :documentation "Flag for starting offset.")
     (start :initarg :start :accessor flock-start
@@ -286,8 +341,9 @@
     ;; so we initialize it to 0.
     (pid :initform 0 :reader flock-pid
          :documentation
-         "Process ID of the process holding the lock; returned with F_GETLK."))
-   (:documentation "Class representing locks used in fcntl(2)."))
+         "Process ID of the process holding the lock;
+         returned with `\\\\F_GETLK`."))
+   (:documentation "Class representing locks used in `\\fcntl(2)`."))
   (define-entry-point "fcntl" (fd cmd &optional (arg nil argp))
     (if argp
         (etypecase arg
@@ -325,7 +381,7 @@
                                              (function int (* gid-t) (* gid-t) (* gid-t)))
                                (addr rgid) (addr egid) (addr sgid))))
           (if (minusp r)
-              (syscall-error 'getresgid)
+              (%syscall-error 'getresgid)
               (values rgid egid sgid)))))
     (defun getresuid ()
       (with-alien ((ruid uid-t)
@@ -336,7 +392,7 @@
                                              (function int (* uid-t) (* uid-t) (* uid-t)))
                                (addr ruid) (addr euid) (addr suid))))
           (if (minusp r)
-              (syscall-error 'getresuid)
+              (%syscall-error 'getresuid)
               (values ruid euid suid))))))
   (define-call "setegid" int minusp (gid gid-t))
   #-sunos
@@ -358,9 +414,9 @@
   ;; error handling here yet!
   (define-call-internally posix-fork "fork" pid-t minusp)
   (defun fork ()
-    "Forks the current process, returning 0 in the new process and the PID of
-the child process in the parent. Forking while multiple threads are running is
-not supported."
+    "Fork the current OS process, returning 0 in the new process and the
+PID of the child process in the parent. Forking while multiple threads
+are running is not supported."
     ;; Supporting fork in multithreaded code is not worth the hassle, as users would
     ;; be prone to violating the constraints of the various operating systems:
     ;; Linux:
@@ -430,7 +486,7 @@ not supported."
 (progn
   (export 'readlink :sb-posix)
   (defun readlink (pathspec)
-    "Returns the resolved target of a symbolic link as a string."
+    "Return the resolved target of a symbolic link as a string."
     (flet ((%readlink (path buf length)
              (alien-funcall
               (extern-alien "readlink" (function int (c-string :not-null t) (* t) int))
@@ -438,14 +494,14 @@ not supported."
       (with-growing-c-string (buf size)
         (let ((count (%readlink (filename pathspec) buf size)))
           (cond ((minusp count)
-                 (syscall-error 'readlink))
+                 (%syscall-error 'readlink))
                 ((< 0 count size)
                  (buf count))))))))
 
 (progn
   (export 'getcwd :sb-posix)
   (defun getcwd ()
-    "Returns the process's current working directory as a string."
+    "Return the OS process's current working directory as a string."
     #+(or android linux openbsd freebsd netbsd sunos darwin dragonfly haiku)
     (sb-unix:posix-getcwd)
     #-(or android linux openbsd freebsd netbsd sunos darwin dragonfly haiku)
@@ -460,7 +516,7 @@ not supported."
           (cond (result
                  (buf))
                 ((/= (get-errno) sb-posix:erange)
-                 (syscall-error 'getcwd)))))))))
+                 (%syscall-error 'getcwd)))))))))
 
 #-win32
 (progn
@@ -471,7 +527,7 @@ not supported."
    (with-alien ((wait (function pid-t (* int)) :extern "wait")
                 (status int))
      (let ((pid (alien-funcall wait (addr status))))
-       (when (minusp pid) (syscall-error 'wait))
+       (when (minusp pid) (%syscall-error 'wait))
        (when statusptr (setf (aref statusptr 0) status))
        (values pid status)))))
 
@@ -486,7 +542,7 @@ not supported."
    (with-alien ((waitpid (function pid-t pid-t (* int) int) :extern "waitpid")
                 (status int))
      (let ((pid (alien-funcall waitpid pid (addr status) options)))
-       (when (minusp pid) (syscall-error 'waitpid))
+       (when (minusp pid) (%syscall-error 'waitpid))
        (when statusptr (setf (aref statusptr 0) status))
        (values pid status))))
  ;; waitpid macros
@@ -509,6 +565,8 @@ not supported."
 
  (define-call "munmap" int minusp
    (start sb-sys:system-area-pointer) (length unsigned))
+ (define-call "mprotect" int minusp
+   (addr system-area-pointer) (length size-t) (prot unsigned))
 
  (define-call "msync" int minusp
    (addr sb-sys:system-area-pointer) (length unsigned) (flags int)))
@@ -563,7 +621,8 @@ not supported."
    (shell :initarg :shell :accessor passwd-shell
           :documentation "Program to use as shell."))
   (:documentation
-   "Instances of this class represent entries in the system's user database."))
+   "Instances of this class represent entries in the system's user database.
+   See e.g. `\\getpwnam(3)`."))
 
 ;;; group database
 #-(or android win32)
@@ -581,7 +640,8 @@ not supported."
         :from-alien sb-int:c-strings->string-list
         :documentation "A list of strings naming members of the group."))
   (:documentation
-   "Instances of this class represent entries in the system's group database."))
+   "Instances of this class represent entries in the system's group database.
+   See e.g. `\\getgrgid(3)`."))
 
 ;; None of the standardized interfaces to the user or group database
 ;; is thread-safe or reentrant, at least with respect to getpwent or
@@ -645,7 +705,7 @@ not supported."
               (let ((errno (get-errno)))
                 (when (and (plusp errno)
                            (/= errno ENOENT))
-                  (syscall-error ',lisp-name)))
+                  (%syscall-error ',lisp-name)))
               (,conv r)))))))
   (define-enumerator-call (name assertion)
       (let ((lisp-name (intern (string-upcase name) :sb-posix)))
@@ -717,7 +777,8 @@ not supported."
         :documentation "Seconds.")
    (usec :initarg :tv-usec :accessor timeval-usec
          :documentation "Microseconds."))
-  (:documentation "Instances of this class represent time values."))
+  (:documentation "Instances of this class represent time values.
+  See e.g. `\\gettimeofday(2)`."))
 
 (define-protocol-class stat alien-stat ()
   ((mode :initarg :mode :reader stat-mode
@@ -745,7 +806,8 @@ not supported."
           :documentation "Time of last data modification.")
    (ctime :initarg :ctime :reader stat-ctime
           :documentation "Time of last status change."))
-  (:documentation "Instances of this class represent POSIX file metadata."))
+  (:documentation "Instances of this class represent POSIX file metadata.
+  See `\\stat(2)` or `\\stat(3type)`."))
 
 (defmacro define-stat-call (name arg designator-fun type)
   ;; FIXME: this isn't the documented way of doing this, surely?
@@ -765,7 +827,7 @@ not supported."
                     (,designator-fun ,arg)
                     a-stat)))
             (when (minusp r)
-              (syscall-error ',lisp-name))
+              (%syscall-error ',lisp-name))
             (alien-to-stat a-stat stat)))))))
 
 (define-stat-call #-win32 "stat" #+win32 "_stat"
@@ -807,7 +869,9 @@ not supported."
        (with-alien ((pipe (function int (array int 2)) :extern "pipe")
                     (fds (array int 2)))
          (let ((r (alien-funcall pipe fds)))
-           (if (minusp r) (syscall-error 'pipe) (values (deref fds 0) (deref fds 1)))))
+           (if (minusp r)
+               (%syscall-error 'pipe)
+               (values (deref fds 0) (deref fds 1)))))
      (when filedes2 (setf (aref filedes2 0) fd0 (aref filedes2 1) fd1))
      (values fd0 fd1))))
 
@@ -822,15 +886,10 @@ not supported."
    (lflag :initarg :lflag :accessor termios-lflag
           :documentation "Local modes.")
    (cc :initarg :cc :accessor termios-cc :array-length nccs
-       :documentation "Control characters.")
-   #-sunos
-   (ispeed :initarg :ispeed :accessor termios-ispeed
-           :documentation "Input speed.")
-   #-sunos
-   (ospeed :initarg :ospeed :accessor termios-ospeed
-           :documentation "Output speed."))
+       :documentation "Control characters."))
   (:documentation
-   "Instances of this class represent I/O characteristics of the terminal."))
+   "Instances of this class represent I/O characteristics of the terminal.
+   See `\\termios(3)`."))
 
 #-win32
 (progn
@@ -847,7 +906,7 @@ not supported."
                    (function int int int (* alien-termios)))
                   fd actions a-termios)))
          (when (minusp r)
-           (syscall-error 'tcsetattr)))
+           (%syscall-error 'tcsetattr)))
        (values))))
  (export 'tcgetattr :sb-posix)
  (declaim (inline tcgetattr))
@@ -860,7 +919,7 @@ not supported."
                (file-descriptor fd)
                a-termios)))
        (when (minusp r)
-         (syscall-error 'tcgetattr))
+         (%syscall-error 'tcgetattr))
        (setf termios (alien-to-termios a-termios termios))))
    termios)
  (define-call "tcdrain" int minusp (fd file-descriptor))
@@ -880,7 +939,7 @@ not supported."
                a-termios
                speed)))
        (when (minusp r)
-         (syscall-error 'cfsetispeed))
+         (%syscall-error 'cfsetispeed))
        (setf termios (alien-to-termios a-termios termios))))
    termios)
  (export 'cfsetospeed :sb-posix)
@@ -895,7 +954,7 @@ not supported."
                a-termios
                speed)))
        (when (minusp r)
-         (syscall-error 'cfsetospeed))
+         (%syscall-error 'cfsetospeed))
        (setf termios (alien-to-termios a-termios termios))))
    termios)
  (export 'cfgetispeed :sb-posix)
@@ -927,7 +986,7 @@ not supported."
                                                (function time-t (* time-t)))
                                  nil)))
       (if (minusp result)
-          (syscall-error 'time)
+          (%syscall-error 'time)
           result)))
   (export 'utime :sb-posix)
   (defun utime (filename &optional access-time modification-time)
@@ -942,7 +1001,7 @@ not supported."
                     (slot utimbuf 'modtime) (or modification-time 0))
               (let ((result (alien-funcall fun name (alien-sap utimbuf))))
                 (if (minusp result)
-                    (syscall-error 'utime)
+                    (%syscall-error 'utime)
                     result)))))))
   (export 'utimes :sb-posix)
   (defun utimes (filename &optional access-time modification-time)
@@ -952,7 +1011,7 @@ not supported."
                (values integer (cl:truncate (* fractional 1000000)))))
            (maybe-syscall-error (value)
              (if (minusp value)
-                 (syscall-error 'utimes)
+                 (%syscall-error 'utimes)
                  value)))
       (with-alien ((fun (function int (c-string :not-null t) (* (array alien-timeval 2)))
                         :extern #-(or netbsd 64-bit-time) "utimes" #+(or netbsd 64-bit-time) "sb_utimes"))
@@ -1028,7 +1087,7 @@ not supported."
   (defun syslog (priority format &rest args)
     "Send a message to the syslog facility, with severity level
 PRIORITY.  The message will be formatted as by CL:FORMAT (rather
-than C's printf) with format string FORMAT and arguments ARGS."
+than C's `printf`) with format string FORMAT and arguments ARGS."
     (flet ((syslog1 (priority message)
              (alien-funcall (extern-alien
                              "syslog" (function void int

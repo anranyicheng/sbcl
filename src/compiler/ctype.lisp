@@ -5,7 +5,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -19,6 +19,9 @@
 (in-package "SB-C")
 
 (declaim (type (or function null) *lossage-fun* *unwinnage-fun* *ctype-test-fun*))
+
+(sb-xc:deftype eq-comparable-type ()
+  '(or fixnum #+64-bit single-float (not number)))
 
 ;;; These are the functions that are to be called when a problem is
 ;;; detected. They are passed format arguments. If null, we don't do
@@ -44,7 +47,7 @@
 ;;; to the FAILURE-P and WARNINGS-P return values of CL:COMPILE and
 ;;; CL:COMPILE-FILE.) However...
 ;;;
-;;; KLUDGE: Common Lisp is a dynamic language, even if CMU CL was not.
+;;; KLUDGE: Common Lisp is a dynamic language, even if CMUCL was not.
 ;;; As far as I can see, none of the "definite incompatibilities"
 ;;; detected in this file are actually definite under the ANSI spec.
 ;;; They would be incompatibilites if the use were within the same
@@ -133,9 +136,8 @@
             ((report-arg-count-mismatch fun nil type nargs nil #'note-lossage))
             (t
              (check-fixed-and-rest args (append required optional) rest)
-             (when (and keyp
-                        (check-key-args fun args max-args type))
-               (setf unknown-keys t))))
+             (when keyp
+               (setf unknown-keys (check-key-args fun args max-args type)))))
 
           (when result-test
             (let* ((out-type (node-asserted-type call))
@@ -343,7 +345,7 @@ and no value was provided for it." name)))))))))))
            (note-lossage "The ~:R argument of type ~s cannot be used as a keyword."
                          n (type-specifier (lvar-type k))))
           ((not (constant-lvar-p k))
-           (setf unknown-keys t)
+           (setf unknown-keys (1- n))
            ;; An unknown key may turn out to be :ALLOW-OTHER-KEYS at runtime,
            ;; so we cannot signal full warnings for keys that look bad.
            (unless allow-other-keys
@@ -370,8 +372,9 @@ and no value was provided for it." name)))))))))))
       (let (#-sb-xc-host
             (name (nth-value 1 (lvar-fun-type fun))))
         (cond #-sb-xc-host
-              ((or (eq (info :function :type name) :generic-function)
-                   (eq (info :function :where-from name) :defined-method))
+              ((and (valid-function-name-p name)
+                    (or (eq (info :function :type name) :generic-function)
+                        (eq (info :function :where-from name) :defined-method)))
                (note-key-arg-mismatch name lossages))
               ((cdr lossages)
                (note-lossage "~@<~{~S~^, ~} and ~S are not a known argument keywords.~:@>"
@@ -388,7 +391,7 @@ and no value was provided for it." name)))))))))))
 ;;; the &REST type.
 (defun definition-type (functional)
   (declare (type functional functional)
-           #-sb-xc-host (values fun-type &optional))
+           (values fun-type &optional))
   (if (lambda-p functional)
       (make-fun-type
        :required (loop for var in (lambda-vars functional)
@@ -483,7 +486,6 @@ and no value was provided for it." name)))))))))))
            (sb-c::tlab :system))
   (declare (type combination call)
            (type (or approximate-fun-type null) type)
-           #-sb-xc-host
            (values approximate-fun-type))
   (let* ((type (or type (make-approximate-fun-type)))
          (types (approximate-fun-type-types type))
@@ -554,7 +556,6 @@ and no value was provided for it." name)))))))))))
   (declare (type approximate-fun-type call-type)
            (type fun-type type)
            (function *ctype-test-fun* *lossage-fun* *unwinnage-fun*)
-           #-sb-xc-host
            (values boolean boolean))
   (let* ((*lossage-detected* nil)
          (*unwinnage-detected* nil)
@@ -1069,19 +1070,24 @@ and no value was provided for it." name)))))))))))
     (if trusted
         (derive-node-type call returns)
         (let ((lvar (node-lvar call)))
-          ;; If the value is used in a non-tail position, and the lvar
-          ;; is a single-use, assert the type. Multiple use sites need
-          ;; to be elided because the assertion has to apply to all
-          ;; uses. Tail positions are elided because the assertion
+          ;; If the value is used in a non-tail position,
+          ;; assert the type.
+          ;; Tail positions are elided because the assertion
           ;; would cause us not the be in a tail-position anymore. MV
           ;; calls are elided because not only are the assertions of
           ;; less use there, but they can cause the MV call conversion
           ;; to cause astray.
           (when (and lvar
                      (or (eq where-from :declared-verify)
-                         (and (not (return-p (lvar-dest lvar)))
-                              (not (mv-combination-p (lvar-dest lvar)))
-                              (lvar-has-single-use-p lvar))))
+                         (and (not (mv-combination-p (lvar-dest lvar)))
+                              ;; Check unless every destination is a return
+                              (block nil
+                                (map-all-dests (lambda (node lvar nth-value)
+                                                 (declare (ignore lvar nth-value))
+                                                 (if (return-p node)
+                                                     t
+                                                     (return t)))
+                                               call)))))
             (when (assert-node-type call returns policy 'ftype-context)
               (reoptimize-lvar lvar)))))
     (let* ((fun (combination-fun call))
@@ -1135,8 +1141,8 @@ and no value was provided for it." name)))))))))))
                 :datum (car values)
                 :expected-type atype
                 :format-control
-                "~@<Values ~2I~_[~{~S~^ ~}] ~I~_from ~S in~_~A ~
-                   ~I~_is not of the declared return type of the function ~
+                "~@<Values ~2I~_[~{~S~^ ~}] ~I~_from ~S in function~2I~_~A ~
+                   ~I~_is not of the function's declared return type ~
                    ~2I~_~/sb-impl:print-type-specifier/.~:>"
                 :format-arguments (list values
                                         (first detail) code-context
@@ -1195,9 +1201,9 @@ and no value was provided for it." name)))))))))))
           ((eq cast-context 'ftype-context)
            (warn condition
                  :format-control
-                 "~@<Derived type of ~/sb-impl:print-type-specifier/ is ~
+                 "~@<Derived type of ~S is ~
                     ~2I~_~/sb-impl:print-type-specifier/, ~
-                    ~I~_conflicting with the declared function return type ~
+                    ~I~_conflicting with the declared function type ~
                     ~2I~_~/sb-impl:print-type-specifier/.~@:>"
                  :format-arguments (list detail dtype atype)))
           ((singleton-p detail)
@@ -1211,7 +1217,7 @@ and no value was provided for it." name)))))))))))
                        :format-arguments (list (constant-form-value detail) atype))
                  (warn condition
                        :format-control
-                       "~@<Derived type of ~/sb-impl:print-type-specifier/ is ~
+                       "~@<Derived type of ~S is ~
                             ~2I~_~/sb-impl:print-type-specifier/, ~
                             ~I~_conflicting with its asserted type ~
                             ~2I~_~/sb-impl:print-type-specifier/.~@:>"

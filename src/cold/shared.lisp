@@ -9,7 +9,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -150,7 +150,7 @@
 ;;; UNIX "mv foo bar/" will work, but the analogous
 ;;; (RENAME-FILE-A-LA-UNIX "foo" "bar/") should fail.)
 ;;;
-;;; (This is a workaround for the weird behavior of Debian CMU CL
+;;; (This is a workaround for the weird behavior of Debian CMUCL
 ;;; 2.4.6, where (RENAME-FILE "dir/x" "dir/y") tries to create a file
 ;;; called "dir/dir/y". If that behavior goes away, then we should be
 ;;; able to get rid of this function and use plain RENAME-FILE in the
@@ -232,14 +232,7 @@
         ext:*gc-verbose* nil))
 
 #+sbcl
-(progn
-  (setq cl:*compile-print* nil)
-  (load (find-bootstrap-file "^muffler"))
-  ;; Let's just say we never care to see these.
-  (declaim (sb-ext:muffle-conditions
-            (satisfies unable-to-optimize-note-p)
-            (satisfies optional+key-style-warning-p)
-            sb-ext:code-deletion-note)))
+(setq cl:*compile-print* nil)
 
 ;;;; special read-macros for building the cold system (and even for
 ;;;; building some of our tools for building the cold system)
@@ -261,6 +254,37 @@
     (when (probe-file customizer-file-name)
       (copy-list (funcall (compile nil (read-from-file customizer-file-name)) nil)))))
 
+(defun base-features ()
+  (let ((feature-defs (read-from-file "^base-target-features.lisp-expr")))
+    (loop for feature-def in feature-defs
+          for feature-name = (first feature-def)
+          ;; We don't collect features with default :AUTO. It's up to
+          ;; make-config.sh to add them or not.
+          for enabledp = (eq (second feature-def) t)
+          when enabledp
+            collect feature-name)))
+
+(defvar *known-features*
+  (let ((feature-defs (read-from-file "^base-target-features.lisp-expr")))
+    (mapcar #'first feature-defs)))
+
+(defun feature (object)
+  (unless (member object *known-features*)
+    (let ((format-control
+            "~@<~S is not a known feature. ~
+            If this is not a typo, use e.g. make.sh ~
+            with --with%-<feature> or --without%-<feature> ~
+            instead of --with-<feature> and --without-<feature>.~:@>"))
+      #+(or sbcl clisp)
+      (progn
+        (format *error-output* "~%ERROR: ")
+        (format *error-output* format-control object)
+        (terpri *error-output*)
+        (exit-process 1))
+      #-(or sbcl clisp)
+      (error format-control object)))
+  object)
+
 ;;; When cross-compiling, the *FEATURES* set for the target Lisp is
 ;;; not in general the same as the *FEATURES* set for the host Lisp.
 ;;; In order to refer to target features specifically, we refer to
@@ -275,21 +299,21 @@
 ;;; The compromise is to examine a variable specifying a path
 ;;; (and it can't go in SB-COLD because the package is not made soon enough)
 (setf sb-xc:*features*
-      (let* ((pathname (custom-or-default 'cl-user::*sbcl-local-target-features-file*
-                                          "local-target-features.lisp-expr"))
-             (default-features
-               (funcall (compile nil (read-from-file pathname))
-                        (read-from-file "^base-target-features.lisp-expr")))
+      (let* ((localizer-file-name
+               (custom-or-default 'cl-user::*sbcl-local-target-features-file*
+                                  "local-target-features.lisp-expr"))
+             (localizer (compile nil (read-from-file localizer-file-name)))
+             (local-features (funcall localizer (base-features)))
              (customizer-file-name
-              (custom-or-default 'cl-user::*sbcl-customize-target-features-file*
-                                 "customize-target-features.lisp"))
+               (custom-or-default 'cl-user::*sbcl-customize-target-features-file*
+                                  "customize-target-features.lisp"))
              (customizer (if (probe-file customizer-file-name)
                              (compile nil
                                       (read-from-file customizer-file-name))
                              #'identity))
              ;; Bind temporarily so that TARGET-FEATUREP and TARGET-PLATFORM-KEYWORD
              ;; can see the tentative list.
-             (sb-xc:*features* (funcall customizer default-features))
+             (sb-xc:*features* (funcall customizer local-features))
              (gc (intersection '(:cheneygc :gencgc :mark-region-gc)
                                sb-xc:*features*))
              (arch (target-platform-keyword)))
@@ -322,10 +346,24 @@
           (pushnew :sb-devel sb-xc:*features*))
         (when (target-featurep :immobile-space)
           (pushnew :immobile-code sb-xc:*features*))
-        (when (target-featurep '(:and :sb-thread (:or (:and :darwin (:not (:or :ppc :x86))) :openbsd)))
+        ;; Per POSIX 2.9.8 (Application-Managed Thread Stacks), specifying a stack range
+        ;; via pthread_attr_setstack grants the pthreads implementation permanent ownership:
+        ;; "the region of memory cannot be freed, nor can it be later specified as the stack
+        ;; for another thread."  Linux pthread_join does what everyone expects- the joiner
+        ;; is wakened from the kernel via CLONE_CHILD_CLEARTID only _after_ a dying thread
+        ;; has completely left user space - so freeing/reusing stack memory is perfectly OK.
+        ;; On macOS and OpenBSD, however, libpthread stores internal state on your custom stack
+        ;; and/or wakes pthread_join while the dying thread is still executing its exit path
+        ;; using your stack, which must not be freed.
+        ;; :OS-THREAD-STACK avoids this by letting pthread_create use its own stack of size
+        ;; PTHREAD_STACK_MIN for startup/exit, but immediately switches to our stack.
+        (when (target-featurep '(:and (:or (:and :darwin (:not (:or :ppc :x86))) :openbsd)
+                                      :sb-thread))
           (push :os-thread-stack sb-xc:*features*))
         (when (target-featurep '(:and :sb-thread :x86-64))
           (push :tls-load-indirect sb-xc:*features*))
+        #+nil (when (target-featurep ':x86-64) ; not yet
+                (push :tls-based-mv-return sb-xc:*features*))
         (when (target-featurep '(:and :x86 :int4-breakpoints))
           ;; 0xCE is a perfectly good 32-bit instruction,
           ;; unlike on x86-64 where it is illegal. It's therefore
@@ -346,6 +384,14 @@
             (unless (or int3-enable int4-enable ud2-enable)
               ;; don't love the name, but couldn't think of a better one
               (push :sw-int-avoidance sb-xc:*features*))))
+
+        (when (member :avx2 backend-subfeatures)
+          (push :sse4 backend-subfeatures)
+          (push :avx backend-subfeatures))
+
+        (when (member :sse4 backend-subfeatures)
+          (push :sse3 backend-subfeatures))
+
         (when (or (target-featurep :arm64)
                   (and (target-featurep :x86-64)
                        (member :sse4 backend-subfeatures)))
@@ -419,6 +465,8 @@
          ;; There is still hope to make multithreading on DragonFly x86-64
          ("(and sb-thread x86 dragonfly)"
           ":SB-THREAD not supported on selected architecture")
+         ("(and udf-breakpoints (or (not arm64) darwin))"
+          ":UDF-BREAKPOINTS is not supported on this platform")
          ("(and nonstop-foreign-call (not (and (or arm64 x86-64) sb-thread (not sb-safepoint))))"
           ":NONSTOP-FOREIGN-CALL not supported with this combination of features")))
       (failed-test-descriptions nil))
@@ -525,8 +573,8 @@
   ;; Tell FIND-BOOTSTRAP-FILE that the stem is BUILD-DEPENDENT for generated files,
   ;; because "output/stuff-groveled-from-headers" can be sensitive to the
   ;; architecture even for a single OS - e.g.
-  ;;  (define-alien-type wst-blksize-t (signed 32)) ; arm64 Linux
-  ;;  (define-alien-type wst-blksize-t (signed 64)) ; x86-64 Linux
+  ;;  (defconstant o_largefile 131072) ; arm Linux
+  ;;  (defconstant o_largefile 32768)  ; x86 Linux
   ;; If running multiarchitecture builds at the same time out of one tree,
   ;; it is essential that we look in *BUILD-DEPENDENT-GENERATED-SOURCES-ROOT*.
   (concatenate 'string (find-bootstrap-file (stem-remap-target stem) t) ".lisp"))
@@ -596,6 +644,13 @@
 
 ;;;; tools to compile SBCL sources to create the cross-compiler
 
+(defun delete-if-exists (pathname)
+  ;; The used to be expressed as (WHEN (PROBE-FILE X) (DELETE-FILE X))
+  ;; which is potentially 100x more costly in terms of filesystem operations
+  ;; depending on how many times PROBE-FILE decided to invoke lstat.
+  (handler-case (delete-file pathname)
+    (file-error (c) (declare (ignore c)) t)))
+
 ;;; a wrapper for compilation/assembly, used mostly to centralize
 ;;; the procedure for finding full filenames from "stems"
 ;;;
@@ -653,8 +708,7 @@
     ;; delete any preexisting object file in order to avoid confusing
     ;; ourselves later should we happen to bail out of compilation
     ;; with an error.
-    (when (and (not *compile-for-effect-only*) (probe-file obj))
-      (delete-file obj))
+    (unless *compile-for-effect-only* (delete-if-exists obj))
 
     ;; Original comment:
     ;;
@@ -683,8 +737,7 @@
     ;; and some compilers (e.g. OpenMCL) will complain if they're
     ;; asked to write over a file that exists already (and isn't
     ;; recognizeably a fasl file), so
-    (when (probe-file tmp-obj)
-      (delete-file tmp-obj))
+    (delete-if-exists tmp-obj)
 
     ;; Try to use the compiler to generate a new temporary object file.
     (flet ((report-recompile-restart (stream)
@@ -742,10 +795,9 @@
 
     ;; If we get to here, compilation succeeded, so it's OK to rename
     ;; the temporary output file to the permanent object file.
-    (cond ((not *compile-for-effect-only*)
-           (rename-file-a-la-unix tmp-obj obj))
-          ((probe-file tmp-obj)
-           (delete-file tmp-obj)))      ; clean up the trash
+    (if *compile-for-effect-only*
+        (delete-if-exists tmp-obj)
+        (rename-file-a-la-unix tmp-obj obj))
 
     ;; nice friendly traditional return value
     (pathname obj)))
@@ -755,6 +807,7 @@
   (or #+cmu  '(:host-quirks-cmu)
       #+ecl  '(:host-quirks-ecl)
       #+ccl  '(:host-quirks-ccl)
+      #+xcl  '(:host-quirks-xcl)
       #+sbcl '(:host-quirks-sbcl))) ; not so much a "quirk", but consistent anyway
 
 ;;; Execute function FN in an environment appropriate for compiling the
@@ -766,17 +819,37 @@
     (funcall fn)))
 (compile 'in-host-compilation-mode)
 
+(defmacro stop-on-warnings (&body forms)
+  #-sbcl
+  `(progn ,@forms)
+  #+sbcl
+  `(let (warnp style-warnp)
+     (multiple-value-prog1
+         (handler-bind ((style-warning
+                          (lambda (c)
+                            (signal c)
+                            (setf style-warnp (type-of c))))
+                        (simple-warning
+                          (lambda (c)
+                            (setf warnp (type-of c)))))
+           ,@forms)
+       (when (and (string>= (cl:lisp-implementation-version) "2.1")
+                  (or warnp style-warnp) *fail-on-warnings*)
+         (cerror "Proceed anyway"
+                 "make-host-1 stopped due to unexpected ~A." (or warnp style-warnp))))))
+
 ;;; Process a file as source code for the cross-compiler, compiling it
 ;;; (if necessary) in the appropriate environment, then loading it
 ;;; into the cross-compilation host Common lisp.
 (defun host-cload-stem (stem flags)
   (loop
    (with-simple-restart (recompile "Recompile")
-     (let ((compiled-filename (in-host-compilation-mode
-                               (lambda ()
-                                 (compile-stem stem flags :host-compile)))))
-       (return
-         (load compiled-filename))))))
+     (stop-on-warnings
+       (let ((compiled-filename (in-host-compilation-mode
+                                 (lambda ()
+                                   (compile-stem stem flags :host-compile)))))
+         (return
+           (load compiled-filename)))))))
 (compile 'host-cload-stem)
 
 ;;; like HOST-CLOAD-STEM, except that we don't bother to compile
@@ -875,294 +948,6 @@
          (assert (= (count-lines-of filename) (+ (hash-table-count table) 5)))
          (format t "~&; Math journal: wrote ~S (~d entries)"
                  filename (hash-table-count table))))))
-
-;;;; One more journal file because the math file isn't enough
-;;; Define this before renaming the SB- packages
-;;; A non-parallelized compile using a sufficiently new SBCL as the host
-;;; will use a paravirtualized implementation of generate-perfect-hash-sexpr
-;;; which is to say, it just uses the host; as a side-effect it records
-;;; the generated string so that we can replay it for any host
-;;; or for parallelized build.
-(defvar *perfect-hash-generator-mode* :PLAYBACK)
-(defvar *perfect-hash-generator-memo* nil)
-
-;;; A separate file is used for each possible value of N-FIXNUM-BITS.
-;;; Therefore any particular set of symbols appears at most once per file.
-(defun perfect-hash-generator-journal (direction)
-  (let* ((bits (symbol-value (intern "N-FIXNUM-BITS" "SB-VM")))
-         (stem (ecase bits
-                 ((30 61 63)
-                  (format nil "xperfecthash~D.lisp-expr" bits)))))
-    (ecase direction
-      (:input stem)
-      (:output (if (search "/xbuild/" *host-obj-prefix*)
-                   ;; parallel build writes to a subdirectory
-                   (concatenate 'string *target-obj-prefix* stem)
-                   ;; normal build writes the file in place
-                   stem)))))
-
-(defun perfect-hash-generator-program ()
-  ;; The path depends on what the host is, not what the target is
-  #+unix "tools-for-build/perfecthash"
-  #+win32 "tools-for-build/perfecthash.exe")
-
-#+(or sbcl ecl ccl clisp cmucl)
-(when (probe-file (perfect-hash-generator-program))
-  (pushnew :use-host-hash-generator cl:*features*)
-  (setq *perfect-hash-generator-mode* :RECORD))
-
-;;; I want this to work using the host-native readtable if sb-cold:*xc-readtable*
-;;; isn't established. The caller should bind *READTABLE* to ours if reading
-;;; on a non-SBCL host; it's purposely not done here.
-(defun preload-perfect-hash-generator (pathname)
-  (with-open-file (stream pathname :if-does-not-exist nil)
-    (when stream
-      (let ((entries (let ((*read-base* 16)) (read stream)))
-            (uniqueness-checker (make-hash-table :test 'equalp))
-            (errors 0)
-            (linenum 0))
-        (setq *perfect-hash-generator-memo*
-              ;; Compute the XOR of all the hashes of each entry as a quick pass/fail
-              ;; when searching, assuming thst EQUALP compares (CAR CONS) before
-              ;; the CDR, which is almost surely, though not necessarily, what it does.
-              (mapcar (lambda (entry)
-                        (incf linenum)
-                        (destructuring-bind (array identifier expression) entry
-                          ;; ARRAY is read as simple-vector, not UB32.
-                          ;; (It actually doesn't matter how it's stored in memory)
-                          (setq array (coerce array '(simple-array (unsigned-byte 32) (*))))
-                          ;; assert that the entry was stored in canonical form
-                          (assert (equalp array (sort (copy-seq array) #'<)))
-                          ;; assert that there are not redundant lines.
-                          ;; (Changing the pretty-printing from C must not write
-                          ;; a distinct line if its key already existed)
-                          (let ((existsp (gethash array uniqueness-checker)))
-                            (cond ((not existsp)
-                                   (setf (gethash array uniqueness-checker)
-                                         (list expression linenum)))
-                                  (t
-                                   (warn "~X maps to~%~{~S from line ~D~}~%~S from line ~D~%"
-                                         array existsp expression linenum)
-                                   (incf errors))))
-                          (let ((digest (reduce #'logxor array)))
-                            (list* (cons digest array) identifier expression))))
-                      entries))
-        (when (plusp errors)
-          (error "hash generator duplicates: ~D" errors))))))
-(compile 'preload-perfect-hash-generator)
-
-#+use-host-hash-generator
-(defun run-perfecthash (input)
-  (with-output-to-string (result)
-    (flet (#+sbcl
-           (launch ()
-             (let ((process (sb-ext:run-program (perfect-hash-generator-program)
-                                                '()
-                                                :input :stream :output :stream
-                                                :wait nil
-                                                :allow-other-keys t
-                                                :use-posix-spawn t)))
-               (values (sb-ext:process-output process)
-                       (sb-ext:process-input process)
-                       process)))
-           #+sbcl
-           (wait (process)
-             (sb-ext:process-wait process)
-             (sb-ext:process-close process)
-             (unless (zerop (sb-ext:process-exit-code process))
-               (error "Error running perfecthash: exit code ~D"
-                      (sb-ext:process-exit-code process))))
-           #+cmu
-           (launch ()
-             (let ((process (ext:run-program (perfect-hash-generator-program)
-                                             '()
-                                             :input :stream :output :stream
-                                             :wait nil)))
-               (values (ext:process-output process)
-                       (ext:process-input process)
-                       process)))
-           #+cmu
-           (wait (process)
-             (ext:process-wait process)
-             (ext:process-close process)
-             (unless (zerop (ext:process-exit-code process))
-               (error "Error running perfecthash: exit code ~D"
-                      (ext:process-exit-code process))))
-           #+clisp
-           (launch ()
-             (multiple-value-bind (io-stream input-stream output-stream)
-                 (ext:run-program (perfect-hash-generator-program)
-                                  :input :stream :output :stream)
-               (declare (ignore io-stream))
-               (values input-stream output-stream nil)))
-           #+(or clisp ccl)
-           (wait (process)
-             process)
-           #+ecl
-           (launch ()
-             (let ((process
-                     (nth-value 2 (ext:run-program (perfect-hash-generator-program)
-                                                   ()
-                                                   :input :stream :output :stream
-                                                   :wait nil))))
-               (values (ext:external-process-output process)
-                       (ext:external-process-input process)
-                       process)))
-           #+ecl
-           (wait (process)
-             (multiple-value-bind (status code) (ext:external-process-wait process t)
-               (unless (and (eq status :exited)
-                            (zerop code))
-                 (error "Error running perfecthash: exit code ~D" code))))
-           #+ccl
-           (launch ()
-             (let ((process
-                     (ccl:run-program (perfect-hash-generator-program)
-                                      ()
-                                      :wait nil
-                                      :input :stream :output :stream)))
-               (values (ccl:external-process-output-stream process)
-                       (ccl:external-process-input-stream process)
-                       process))))
-      (multiple-value-bind (input-stream output-stream process) (launch)
-        (format output-stream "~{~X~%~}" (coerce input 'list))
-        (close output-stream)
-        (loop for char = (read-char input-stream nil)
-              while char
-              do (write-char char result))
-        (close input-stream)
-        (wait process)))))
-
-
-(defun emulate-generate-perfect-hash-sexpr (array identifier digest)
-  (declare #-use-host-hash-generator (ignore identifier))
-  ;; Entries are written to disk with hashes sorted in ascending order so that
-  ;; comparing as sets can be done using EQUALP.
-  ;; Sort nondestructively in case something else looks at the value as supplied.
-  (let* ((canonical-array (sort (copy-seq array) #'<))
-         (match (assoc (cons digest canonical-array) *perfect-hash-generator-memo*
-                       :test #'equalp)))
-    (when match
-      (return-from emulate-generate-perfect-hash-sexpr (cddr match)))
-    (ecase *perfect-hash-generator-mode*
-      (:playback
-       (error "perfect hash file is missing a needed entry for ~x" array))
-      #+use-host-hash-generator
-      (:record
-       ;; This will only display anything when we didn't have the data,
-       ;; so it's actually not too "noisy" in a normal build.
-       (let ((string (run-perfecthash array))
-             computed)
-         (let* (;; don't need the final newline, it looks un-lispy in the file
-                (l (length string)))
-           (assert (char= (char string (1- l)) #\newline))
-           (setq computed (subseq string 0 (1- l))))
-         (let ((*print-right-margin* 200) (*print-level* nil) (*print-length* nil))
-           (format t "~&Recording perfect hash:~%~S~%~X~%"
-                   identifier array))
-         (setf *perfect-hash-generator-memo*
-               (nconc *perfect-hash-generator-memo*
-                      (list (list* (cons digest canonical-array)
-                                   identifier
-                                   computed))))
-         computed)))))
-
-;;; Unlike xfloat-math which expresses universal truths, the perfect-hash file
-;;; expresses facts about the behavior of a _particular_ SBCL revision.
-;;; It was overly challenging to alter the calc-symbol-name-hash algorithm
-;;; without being forced to re-run every cross-build to determine what the 32-bit
-;;; inputs would be to the perfect hash generator. By storing a representations of
-;;; objects that contributed to the key calculation, we can in theory recreate the
-;;; perfect hash file for all relevant objects without a rebuild under every
-;;; combination of architectures and features. A few difficulties:
-;;; * Hashes should be emitted in base 16 because the C program wants that,
-;;;   but our extended array syntax uses base 10 since it's more natural.
-;;;   i..e "#A((16) (unsigned-byte 8) ...)"
-;;; * Packages have to exist when the file is read, so we can't read symbols
-;;;   into an architecture-specific package like sb-arm-asm.
-;;;   Since symbol-name-hash is based solely on print-name, it's irrelevant what
-;;;   the package is, so it's always OK to use keywords.
-;;;
-;;; I screwed this up multiple differerent ways when developing it.
-;;; For example the symbol ADD was getting printed without a colon, and reparsed
-;;; as 2781 in base 16.
-;;; Finally I hit upon a solution which solves just about everything:
-;;; write the identifying information as a string, which works around nonexistence
-;;; of the following, among others:
-;;;  - symbol SB-KERNEL:SIMD-PACK-TYPE for #-x86-64
-;;;  - symbol SB-KERNEL:HANDLE-WIN32-EXCEPTION for #-win32
-;;;  - package SB-APROF for #-x86-64
-;;;
-;;; Separating the files by N-FIXNUM-TAG-BITS works to nearly guarantee
-;;; that any particular set of symbols appears once and once only, so you don't
-;;; have to wonder why it appears more than once, and under what circumstance
-;;; the hashes should be different for the same symbols.
-;;; Unfortunately, that was too aspirational. The problem stems from NIL in a
-;;; list of symbols. Since the address of NIL depends on the architecture,
-;;; and not only that, the particular *FEATURES*, we might have different
-;;; hashes for NIL. Like without sb-thread, there will be an alloc-region
-;;; placed in static space below NIL which shifts NIL's address higher,
-;;; which changes its hash.
-(defun save-perfect-hashfuns (pathname entries)
-  (with-open-file (*standard-output* pathname
-                   :direction :output
-                   :if-exists :supersede
-                   :if-does-not-exist :create)
-    (write-string "(
-")
-    (let ((*print-pretty* t) (*print-length* nil) (*print-level* nil)
-          (*print-lines* nil) (*print-right-margin* 128))
-      (dolist (entry entries)
-        (destructuring-bind ((digest . array) identifier . string) entry
-          (declare (ignore digest))
-          (unless (stringp identifier)
-            ;; If this entry was read from the file, it's already a string
-            (setq identifier
-                  (let ((*package* (find-package "SB-KERNEL")))
-                    (write-to-string identifier :escape :t :pretty nil))))
-          (format t "(~X~% ~S~% ~S)~%" array identifier string))))
-    (write-string ")
-;; EOF
-")))
-(compile 'save-perfect-hashfuns)
-
-(defun update-perfect-hashfuns (sources destination)
-  (flet ((load-file (pathname)
-           (mapcar (lambda (entry)
-                     (destructuring-bind (array identifier expression) entry
-                       (setq array (coerce array '(simple-array (unsigned-byte 32) (*))))
-                       (assert (equalp array (sort (copy-seq array) #'<)))
-                       (let ((digest (reduce #'logxor array)))
-                         (list* (cons digest array) identifier expression))))
-                   (with-open-file (stream pathname :if-does-not-exist nil)
-                     (when stream
-                       (let ((*read-base* 16)) (read stream))))))
-         (compare (a1 a2)
-           (do ((i 0 (1+ i)))
-               ((or (= i (length a1)) (= i (length a2)))
-                (= i (length a1)))
-             (unless (= (aref a1 i) (aref a2 i))
-               (return (< (aref a1 i) (aref a2 i)))))))
-    (let ((entries (load-file destination)))
-      (dolist (source sources)
-        (dolist (entry (load-file source))
-          (unless (assoc (car entry) entries :test #'equalp)
-            (push entry entries))))
-      (setq entries (sort entries #'compare :key #'cdar))
-      (save-perfect-hashfuns destination entries))))
-
-(defun maybe-save-perfect-hashfuns-for-playback ()
-  ;; Check again for corruption
-  (let ((uniqueness-checker (make-hash-table :test 'equalp)))
-    (dolist (entry *perfect-hash-generator-memo*)
-      (let ((array (cdar entry)))
-        (assert (not (gethash array uniqueness-checker)))
-        (setf (gethash array uniqueness-checker) t))))
-  #+(and use-host-hash-generator sbcl)
-  (when (eq *perfect-hash-generator-mode* :record)
-    (save-perfect-hashfuns (perfect-hash-generator-journal :output)
-                           *perfect-hash-generator-memo*))
-  t)
 
 ;;;; Please avoid writing "consecutive" (un-nested) reader conditionals
 ;;;; in this file, whether for the same or different feature test.

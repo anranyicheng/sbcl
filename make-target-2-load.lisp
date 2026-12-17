@@ -24,90 +24,29 @@
 ;;; to know if NEW-ARENA returns an arena, so give them a sensible feature name.
 #+system-tlabs (push :arena-allocator *features*)
 
-;;; Remove symbols from CL:*FEATURES* that should not be exposed to users.
-(let* (#-sb-devel
-       (non-target-features
-        ;;
-        ;; FIXME: I suspect that this list should be changed to its inverse-
-        ;; features that _SHOULD_ go into SB-IMPL:+INTERNAL-FEATURES+ and
-        ;; comments about the reasoning behind each, rather than features to
-        ;; discard and reasons they're not needed. The default assumption should be
-        ;; to drop any build-time feature that lacks a rationale to preserve it.
-        ;;
-        ;; READ-FROM-STRING prevents making references to
-        ;; all these keywords from the source form itself.
-        (read-from-string "
-         (;; :SB-AFTER-XC-CORE is essentially an option flag to make-host-2
-          :SB-AFTER-XC-CORE
-          ;; CONS-PROFILING sets the initial compiler policy which persists
-          ;; into the default baseline policy. It has no relevance post-build
-          ;; in as much as policy can be changed later arbitrarily.
-          :CONS-PROFILING
-          ;; Used by nothing after compiling 'target-thread.lisp' or 'thread.c'
-          :SB-FUTEX :OS-THREAD-STACK
-          ;; These affect the BREAK instruction emitter, but the C code is able
-          ;; to handle anything, and post-build we don't care which it is.
-          :UD2-BREAKPOINTS :INT4-BREAKPOINTS
-          ;; Uses of OS-PROVIDES-DLOPEN and -DLADDR are confined to src/code/foreign.lisp
-          :OS-PROVIDES-DLOPEN :OS-PROVIDES-DLADDR
-          ;; more-or-less confined to serve-event, except for a test which now
-          ;; detects whether COMPUTE-POLLFDS is defined and therefore testable.
-          :OS-PROVIDES-POLL
-          ;; Silly feature we add in because additive features are more sensible
-          ;; than subtractive ones. So you opt out, not in, to having *LOAD-TRUENAME*
-          ;; eagerly bound.
-          :ANSI-COMPLIANT-LOAD-TRUENAME
-          ;; The final batch of symbols is strictly for C. The LISP_FEATURE_
-          ;; prefix on the corresponding #define is unfortunate.
-          :GCC-TLS :USE-SYS-MMAP
-          ;;; Enforce using of posix semaphores on Darwin instead of dispatch.
-          :USE-DARWIN-POSIX-SEMAPHORES
-          ;; only for 'src/runtime/wrap.h'
-          :OS-PROVIDES-BLKSIZE-T
-          ;; only for src/runtime/run-program.c
-          :OS-PROVIDES-CLOSE-RANGE-WRAPPER)"))
-       (public-features
-        (cons
-         sb-impl::!sbcl-architecture
-         (read-from-string "
-          (:COMMON-LISP :SBCL :ANSI-CL :IEEE-FLOATING-POINT
-           :64-BIT ; choice of word size. 32-bit if absent
-           :BIG-ENDIAN :LITTLE-ENDIAN ; endianness: pick one and only one
-           :BSD :UNIX :LINUX :WIN32 :DARWIN :SUNOS :ANDROID ; OS: pick one or more
-           :FREEBSD :GNU-KFREEBSD :OPENBSD :NETBSD :DRAGONFLY :HAIKU
-           :MACH-O :ELF ; obj file format: pick zero or one
-           ;; I would argue that this should not be exposed,
-           ;; but I would also anticipate blowback from removing it.
-           :GENCGC :MARK-REGION-GC ; GC: pick one and only one
-           :ARENA-ALLOCATOR :ALLOCATION-SIZE-HISTOGRAM
-           ;; Can't use s-l-a-d :compression safely without it
-           :SB-CORE-COMPRESSION
-           ;; Features that are also in *FEATURES-POTENTIALLY-AFFECTING-FASL-FORMAT*
-           ;; and would probably mess up something if made non-public,
-           ;; though I don't think they should all be public.
-           :MSAN :UBSAN
-           :SB-SAFEPOINT
-           :SB-THREAD :SB-UNICODE
-           ;; Things which (I think) at least one person has requested be kept around
-           :SB-LDB
-           ;; We keep the :SB-PACKAGE-LOCKS feature despite it no longer
-           ;; affecting the build. (It's not a choice any more)
-           :SB-PACKAGE-LOCKS
-           ;; unsure, I think this is for end-user consumption,
-           ;; though every release of SBCL since eons ago has had local nicknames.
-           :PACKAGE-LOCAL-NICKNAMES
-           ;; Developer mode features. A release build will never have them,
-           ;; hence it makes no difference whether they're public or not.
-           :SB-DEVEL :SB-DEVEL-LOCK-PACKAGES)")))
-       #-sb-devel
-       (removable-features
-        (append non-target-features public-features)))
+(defun retained-features (value)
+  (let ((feature-defs
+          (with-open-file (s (merge-pathnames "src/cold/base-target-features.lisp-expr"
+                                              *load-pathname*))
+            (read s))))
+    (loop for feature-def in feature-defs
+          for feature-name = (first feature-def)
+          for options = (cddr feature-def)
+          when (eq (getf options :retain :internal) value)
+            collect feature-name)))
+
+;;; Remove symbols from CL:*FEATURES* that should not be exposed to
+;;; users and move others into SB-IMPL:+INTERNAL-FEATURES+ unless
+;;; :RETAIN NIL.
+(let ((cl-features (retained-features t)))
   (setq sb-impl:+internal-features+
-            (remove-if (lambda (x) (member x #+sb-devel public-features
-                                             #-sb-devel removable-features))
-                       *features*))
+        (cons :sb-xc
+              (set-difference *features*
+                              #+sb-devel cl-features
+                              #-sb-devel (append cl-features
+                                                 (retained-features nil)))))
   (setf (sb-int:info :variable :kind 'sb-impl:+internal-features+) :constant)
-  (setq *features* (remove-if-not (lambda (x) (member x public-features))
+  (setq *features* (remove-if-not (lambda (x) (member x cl-features))
                                   *features*)))
 
 ;;; There's a fair amount of machinery which is needed only at cold
@@ -414,14 +353,18 @@ Please check that all strings which were not recognizable to the compiler
       (precious-internals
        ((lambda (list &aux (ht (make-hash-table)))
           (dolist (sym list ht) (setf (gethash sym ht) t)))
-        '(sb-alien::alien-callback-p sb-alien::alien-lambda ; the API uses internals, really?
+        `(sb-alien::alien-callback-p sb-alien::alien-lambda ; the API uses internals, really?
           sb-c::tab sb-c::scramble ; for perfecthash
           sb-c::make-transform ; cl-protobufs uses this
           sb-impl::%default-comma-constructor
           sb-kernel::%%make-random-state
           sb-lockless::+hash-nbits+ sb-lockless::%make-so-set-node ; for tests
           sb-loop::*loop-epilogue* sb-loop::add-loop-path ; internals to keep CLSQL working
-          sb-profile::make-counter)))) ; for a test
+          sb-profile::make-counter  ; for a test
+          ,@(loop for (class . options) in sb-c::*struct-flags*
+                  unless (eq class 'sb-c::clambda)
+                  append (loop for slot in (getf options :slots)
+                               collect (sb-int:package-symbolicate 'sb-c class '- (getf slot :name))))))))
   ;; Remove inline expansions
   (do-symbols (symbol #.(find-package "SB-C"))
     (when (equal (symbol-package symbol) #.(find-package "SB-C"))
@@ -429,83 +372,80 @@ Please check that all strings which were not recognizable to the compiler
       (sb-int:clear-info :function :inlinep symbol)))
   (sb-impl::shake-packages
    (lambda (symbol accessibility)
-    (or
-     (gethash symbol precious-internals) ; prevails over any condition below
-     (case (symbol-package symbol)
-      (#.(find-package "SB-VM")
-       (or (eq accessibility :external)
-           ;; overapproximate what we need for contribs and tests
-           (member symbol `(sb-vm::map-referencing-objects
-                            sb-vm::map-stack-references
-                            sb-vm::reconstitute-object
-                            sb-vm::points-to-arena
-                            ;; need this for defining a vop which
-                            ;; tests the x86-64 allocation profiler
-                            sb-vm::pseudo-atomic
-                            ,@(or #+(or arm64 x86 x86-64)
-                                  '(sb-vm::%vector-cas-pair
-                                    sb-vm::%instance-cas-pair
-                                    sb-vm::%cons-cas-pair))
-                            ;; Naughty outside-world code uses these.
-                            #+x86-64 sb-vm::reg-in-size))
-           (let ((s (string symbol))) (and (search "THREAD-" s) (search "-SLOT" s)))
-           (search "-OFFSET" (string symbol))
-           (search "-TN" (string symbol))))
-      (#.(mapcar 'find-package
-                 '("SB-ALIEN" "SB-ASSEM" "SB-BROTHERTREE" "SB-C" "SB-DISASSEM" "SB-FORMAT"
-                   "SB-IMPL" "SB-KERNEL" "SB-LOCKLESS" "SB-LOOP" "SB-MOP" "SB-PCL"
-                   "SB-PRETTY" "SB-PROFILE"
-                   "SB-REGALLOC" "SB-SYS" "SB-UNICODE" "SB-UNIX" "SB-WALKER"))
-       ;; Assume all and only external symbols must be retained
+     (or
+      (gethash symbol precious-internals) ; prevails over any condition below
+      (find symbol sb-kernel::*dont-shake*)
+      (case (symbol-package symbol)
+        (#.(find-package "SB-VM")
+         (or (eq accessibility :external)
+             ;; overapproximate what we need for contribs and tests
+             (member symbol `(sb-vm::map-referencing-objects
+                              sb-vm::map-stack-references
+                              sb-vm::reconstitute-object
+                              sb-vm::points-to-arena
+                              ;; need this for defining a vop which
+                              ;; tests the x86-64 allocation profiler
+                              sb-vm::pseudo-atomic
+                              ,@(or #+(or arm64 x86 x86-64)
+                                    '(sb-vm::%vector-cas-pair
+                                      sb-vm::%instance-cas-pair
+                                      sb-vm::%cons-cas-pair))
+                              ;; Naughty outside-world code uses these.
+                              #+x86-64 sb-vm::reg-in-size))
+             (let ((s (string symbol))) (and (search "THREAD-" s) (search "-SLOT" s)))
+             (search "-OFFSET" (string symbol))
+             (search "-TN" (string symbol))))
+        (#.(mapcar 'find-package
+                   '("SB-ALIEN" "SB-ASSEM" "SB-BROTHERTREE" "SB-C"
+                     "SB-DISASSEM" "SB-FORMAT" "SB-IMPL" "SB-KERNEL"
+                     "SB-LOCKLESS" "SB-LOOP" "SB-MOP" "SB-PCL" "SB-PRETTY"
+                     "SB-PROFILE" "SB-REGALLOC" "SB-SYS" "SB-UNICODE"
+                     "SB-THREAD" "SB-UNIX" "SB-WALKER"))
+         ;; Assume all and only external symbols must be retained
          (eq accessibility :external))
-      (#.(find-package "SB-THREAD")
-       (or (eq accessibility :external)
-           ;; for some reason a recent change caused the tree-shaker to drop MAKE-SPINLOCK
-           ;; which makes sense. I'm not sure what was rooting the symbol.
-           ;; However the :spinlock-api test in threads.impure asserts that spinlock symbols
-           ;; exist despite being internal symbols.
-           (sb-int:info :function :deprecated symbol)))
-      (#.(find-package "SB-FASL")
-       ;; Retain +BACKEND-FASL-FILE-IMPLEMENTATION+ and +FASL-FILE-VERSION+
-       ;; (and anything else otherwise reachable)
-       (and (eq accessibility :external)
-            (constantp symbol)))
-      (#.(find-package "SB-BIGNUM")
-       ;; There are 2 important external symbols for sb-gmp, and 2
-       ;; important external symbols for sb-rotate-byte.
-       ;; Other externals can disappear.
-       (member symbol '(sb-bignum:%allocate-bignum
-                        sb-bignum:maximum-bignum-length
-                        sb-bignum:bit-index
-                        sb-bignum:make-small-bignum)))
-      (t
-       (if (eq (symbol-package symbol)
-               sb-assem::*backend-instruction-set-package*)
-           (or (eq accessibility :external) (asm-inst-p symbol))
-           ;; By default, retain any symbol with any attachments
-           (or (sb-kernel:symbol-%info symbol)
-               (sb-kernel:%symbol-function symbol)
-               (and (boundp symbol) (not (keywordp symbol)))))))))
+        (#.(find-package "SB-FASL")
+         ;; Retain +BACKEND-FASL-FILE-IMPLEMENTATION+ and +FASL-FILE-VERSION+
+         ;; (and anything else otherwise reachable)
+         (and (eq accessibility :external)
+              (constantp symbol)))
+        (#.(find-package "SB-BIGNUM")
+         ;; There are 2 important external symbols for sb-gmp, and 2
+         ;; important external symbols for sb-rotate-byte.
+         ;; Other externals can disappear.
+         (member symbol '(sb-bignum:%allocate-bignum
+                          sb-bignum:maximum-bignum-length
+                          sb-bignum:bit-index
+                          sb-bignum:make-small-bignum)))
+        (t
+         (if (eq (symbol-package symbol)
+                 sb-assem::*backend-instruction-set-package*)
+             (or (eq accessibility :external) (asm-inst-p symbol))
+             ;; By default, retain any symbol with any attachments
+             (or (sb-kernel:symbol-%info symbol)
+                 (sb-kernel:%symbol-function symbol)
+                 (and (boundp symbol) (not (keywordp symbol)))))))))
    :verbose nil :print nil)
   (unintern 'sb-impl::shake-packages 'sb-impl)
-  (let ((sum-delta-ext 0)
-        (sum-delta-int 0))
-    (format t "~&~26TExternal   |    Internal~%")
-    (dolist (entry counts)
-      (let* ((ext (sb-impl::package-external-symbol-count (car entry)))
-             (int (sb-impl::package-internal-symbol-count (car entry)))
-             (delta-ext (- ext (cadr entry)))
-             (delta-int (- int (caddr entry))))
-        (incf sum-delta-ext delta-ext)
-        (incf sum-delta-int delta-int)
-        (assert (<= delta-ext 0))
-        (assert (<= delta-int 0))
-        (format t "~20a | ~5d (~5@d) | ~5d (~5@d)~%"
-                (package-name (car entry))
-                ext delta-ext int delta-int)))
-    (format t "~28t (~5@d) |       (~5@d) = (~d)~%"
-            sum-delta-ext sum-delta-int
-            (+ sum-delta-ext sum-delta-int))))
+  (unintern 'sb-kernel::*dont-shake* 'sb-kernel)
+  (when (zerop (extern-alien "lisp_startup_options" char))
+    (let ((sum-delta-ext 0)
+          (sum-delta-int 0))
+      (format t "~&~26TExternal   |    Internal~%")
+      (dolist (entry counts)
+        (let* ((ext (sb-impl::package-external-symbol-count (car entry)))
+               (int (sb-impl::package-internal-symbol-count (car entry)))
+               (delta-ext (- ext (cadr entry)))
+               (delta-int (- int (caddr entry))))
+          (incf sum-delta-ext delta-ext)
+          (incf sum-delta-int delta-int)
+          (assert (<= delta-ext 0))
+          (assert (<= delta-int 0))
+          (format t "~20a | ~5d (~5@d) | ~5d (~5@d)~%"
+                  (package-name (car entry))
+                  ext delta-ext int delta-int)))
+      (format t "~28t (~5@d) |       (~5@d) = (~d)~%"
+              sum-delta-ext sum-delta-int
+              (+ sum-delta-ext sum-delta-int)))))
 
 (scan-format-control-strings)
 

@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -102,8 +102,9 @@
   (if (symbolp x) nil (error "Called CLOSUREP on ~S" x)))
 (defun vector-with-fill-pointer-p (x)
   (if (symbolp x) nil (error "Called VECTOR-WITH-FILL-POINTER-P on ~S" x)))
-
-(defparameter sb-vm::*backend-cross-foldable-predicates* nil)
+(defun sb-impl::ftype-from-definition (name)
+  (declare (ignore name))
+  (specifier-type 'function))
 
 ;; The definition of TYPE-SPECIFIER for the target appears in the file
 ;; 'deftypes-for-target' - it allows CLASSes and CLASOIDs as specifiers.
@@ -402,10 +403,44 @@
                    `(lambda ,@(cddr lambda))
                    lambda)))
 
-;;; The compiler calls this with forms in EVAL-WHEN (:COMPILE-TOPLEVEL) situations.
+(defun sb-c:eval-with-compile-in-lexenv (lambda &rest rest)
+  (declare (ignore rest))
+  (funcall (compile nil lambda)))
+
+;;; The compiler calls this in EVAL-WHEN (:COMPILE-TOPLEVEL)
+;;; situations.  For cross-compiler equality of macroexpanded forms we
+;;; need to ensure that macro functions installed for later processing
+;;; are at at least minimally compiled.
 (defun eval-tlf (form index &optional lexenv)
   (declare (ignore index lexenv))
-  (eval form))
+  #-host-quirks-xcl
+  (eval form)
+  #+host-quirks-xcl
+  (labels ((eval-progn (forms)
+             (do ((tail forms (cdr tail)))
+                 ((endp (cdr tail))
+                  (when tail (eval-one (car tail))))
+               (eval-one (car tail))))
+           (eval-one (exp)
+             (let ((exp (cl:macroexpand exp)))
+               (cond ((not (consp exp))
+                      (eval exp))
+                     ((eq (car exp) 'quote)
+                      (cadr exp))
+                     ((eq (car exp) 'progn)
+                      (eval-progn (cdr exp)))
+                     ((eq (car exp) 'eval-when)
+                      (destructuring-bind (situations &rest body) (cdr exp)
+                        (when (or (member :execute situations)
+                                  (member 'eval situations))
+                          (eval-progn body))))
+                     ((and (eq (car exp) 'locally)
+                           (not (and (consp (cadr exp))
+                                     (eq (caadr exp) 'declare))))
+                      (eval-progn (cdr exp)))
+                     (t
+                      (funcall (compile nil `(lambda () ,exp))))))))
+    (eval-one form)))
 
 (defmacro sb-format:tokens (string) string)
 
@@ -466,3 +501,12 @@
 (defun %denominator (x)
   (check-type x ratio)
   (denominator x))
+
+(defmacro do-rest-arg (((var &optional index-var) rest-var
+                        &optional (start 0) result)
+                       &body body)
+  (assert (eql start 0))
+  (assert (not index-var))
+  `(dolist (,var ,rest-var ,@(when result
+                               `(,result)))
+     ,@body))

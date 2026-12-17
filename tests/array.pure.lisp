@@ -1156,3 +1156,107 @@
          a
          (error "")))
     (and array (not simple-array))))
+
+(with-test (:name :aref-constants-type)
+  (assert-type
+   (lambda (x n)
+     (aref (if n #(1 -2) #(1 2)) x))
+   (integer -2 2))
+  (assert-type
+   (lambda (x n)
+     (aref (if n (the string n) #(1 2)) x))
+   (or (integer 1 2) character)))
+
+#+sb-unicode
+(with-test (:name :char-base-char-warning)
+  (checked-compile
+   `(lambda (s)
+      (setf (char s 0) (code-char 233)))))
+
+(with-test (:name :constant-array-equalp)
+  (macrolet ((notes (val)
+               `(nth-value
+                 4 (checked-compile
+                    (quote
+                     (lambda (array)
+                       (declare (type (or (simple-array character)
+                                          (simple-array fixnum)
+                                          number)
+                                      array))
+                       (when (equalp array ,val)
+                         (print 'hello))))))))
+    (assert (notes #2a((1 2) (a 4))))
+    (assert (null (notes #2a((1 2) (5 4)))))
+    (assert (null (notes #.(make-array 3 :fill-pointer 2 :displaced-to #(1 2 a)))))))
+
+(with-test (:name :array-dimension-wrong-axis)
+  (assert
+   (nth-value
+    1 (checked-compile
+       `(lambda (xs)
+          (declare (type (array * (* *)) xs))
+          (array-dimension xs 2))
+       :allow-warnings t))))
+
+(with-test (:name :aref-type-derive-index)
+  (assert-type
+   (lambda (i)
+     (declare ((integer 2 5) i))
+     (aref #(0 0 1 2 3 4) i))
+   (integer 1 4))
+  (assert-type
+   (lambda (i)
+     (declare ((integer 1 4) i))
+     (aref #.(make-array 6 :fill-pointer 2 :adjustable t
+                           :initial-contents '(1 2 3 4 5 10)) i))
+   (integer 2 5)))
+
+(with-test (:name :elt-empty-array)
+  (assert
+   (nth-value 1
+              (checked-compile
+               `(lambda (n)
+                  (elt #() n))
+               :allow-warnings t))))
+
+(with-test (:name :adjust-array-transform)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (a b)
+         (declare ((vector (unsigned-byte 3)) a b))
+         (adjust-array a 0 :displaced-to b))
+    (((make-array 3 :element-type '(unsigned-byte 3))
+      (make-array 3 :element-type '(unsigned-byte 3)))
+     #() :test #'equalp)))
+
+(with-test (:name :array-underlying-widetag-derive)
+  (assert-type
+   (lambda (a b)
+     (declare ((vector (unsigned-byte 64)) a b))
+     (eq (sb-kernel:array-underlying-widetag a)
+         (sb-kernel:array-underlying-widetag b)))
+   (eql t)))
+
+(with-test (:name :with-array-data-offset)
+  (checked-compile-and-assert
+      ()
+      `(lambda (a)
+         (declare ((simple-array t (2 2)) a))
+         (sb-kernel:with-array-data ((data a) (start 1) (end 4))
+           (list (aref data start) start end)))
+    ((#2A((10 20) (30 40))) '(20 1 4) :test #'equal)))
+
+(with-test (:name :adjust-array-fill-missing)
+  (let ((a (opaque-identity (make-array '(2 2)
+                                        :element-type 'single-float
+                                        :initial-contents '((1.0 2.0) (3.0 4.0))
+                                        :adjustable t))))
+    (assert (equalp (adjust-array a '(1 4))
+                    (opaque-identity #2A((1.0 2.0 0.0 0.0)))))))
+
+(with-test (:name :displaced-to-type)
+  (assert-type
+   (lambda (n)
+     (values (make-array 1 :element-type 'character :displaced-to n)
+             n))
+   (values (vector character) (or (array character) null) &optional)))

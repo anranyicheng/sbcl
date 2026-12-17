@@ -1,7 +1,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -58,11 +58,14 @@
   (frob extended-sequence *extended-sequence-type*))
 
 #-sb-xc-host
+(setf (documentation nil 'type) "See SB-MANUAL:@THE-EMPTY-TYPE.")
+
+#-sb-xc-host
 (progn
 ;;; a vector that maps widetags to layouts, used for quickly finding
 ;;; the layouts of built-in classes
 (define-load-time-global **primitive-object-layouts** nil)
-(declaim (type simple-vector **primitive-object-layouts**)))
+(declaim (type (simple-vector 256) **primitive-object-layouts**)))
 
 ;;; Nothing can see element 1 of **PRIMITIVE-OBJECT-LAYOUTS** except the special case
 ;;; in x86-64 LAYOUT-OF. How do we know that? Because any object header word which has

@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -13,7 +13,7 @@
 
 ;;; Limitation: no list might have more than INDEX conses.
 
-;;;; KLUDGE: comment from CMU CL, what does it mean?
+;;;; KLUDGE: comment from CMUCL, what does it mean?
 ;;;;   NSUBLIS, things at the beginning broken.
 ;;;; -- WHN 20000127
 
@@ -161,7 +161,7 @@
          (when testp
            (error ":TEST and :TEST-NOT were both supplied."))
          (tree-equal-test-not x y (%coerce-callable-to-fun test-not)))
-        ((or (not test)
+        ((or (not testp)
              (eql test #'eql)
              (eql test 'eql))
          (tree-equal-eql x y))
@@ -169,9 +169,9 @@
          (tree-equal-test x y (%coerce-callable-to-fun test)))))
 
 (defun endp (object)
-  "This is the recommended way to test for the end of a proper list. It
-   returns true if OBJECT is NIL, false if OBJECT is a CONS, and an error
-   for any other type of OBJECT."
+  "Return true if OBJECT is NIL, false if OBJECT is a CONS, and signal an
+  error for any other type of OBJECT. This is the recommended way to
+  test for the end of a proper list."
   (endp object))
 
 (defun list-length (list)
@@ -237,11 +237,12 @@
   "Return the 10th object in a list or NIL if there is no 10th object."
   (cadr (cddddr (cddddr list))))
 (defun rest (list)
-  "Means the same as the cdr of a list."
+  "Same as the CDR of a list."
   (cdr list))
 
 (defun nthcdr (n list)
-  "Performs the cdr function n times on a list."
+  "Returns the tail of LIST that would be obtained by calling CDR N times
+  in succession."
   (declare (explicit-check n)
            (optimize speed))
   (flet ((fast-nthcdr (n list)
@@ -422,51 +423,116 @@
 
 (defun append (&rest lists)
   "Construct and return a list by concatenating LISTS."
-  (let* ((result (unaligned-dx-cons nil))
-         (tail result)
-         (index 0)
-         (length (length lists))
-         (last (1- length)))
-    (declare (dynamic-extent result)
-             (sb-c::no-debug result tail))
-    (loop
-     (cond
-       ((< (truly-the index index) last)
-        (let ((list (fast-&rest-nth (truly-the index index) lists)))
-          (dolist (elt list)
-            (setf (cdr (truly-the cons tail)) (list elt)
-                  tail (cdr tail))))
-        (incf index))
-       (t (return nil))))
-    (cond
-      ((zerop length) nil)
-      ((null (cdr result))
-       (fast-&rest-nth (truly-the index last) lists))
+  (let ((i (1- (length lists))))
+    (case i
+      (-1 nil)
+      (0 (fast-&rest-nth 0 lists))
+      ;; Every value of (LENGTH LISTS) gets the same base case for 2 as a tail-call
+      ;; of APPEND2, so we don't need to pick it off at this level.
+      ;; Also note that statically observable 2-arg calls are transformed anyway.
       (t
-       (setf (cdr (truly-the cons tail))
-             (fast-&rest-nth (truly-the index last) lists))
-       (cdr result)))))
+       (let ((result (fast-&rest-nth i lists)))
+         (loop
+          (decf i)
+          (if (zerop i)
+              (return (append2 (fast-&rest-nth 0 lists) result))
+              (setq result (append2 (fast-&rest-nth i lists) result)))))))))
 
-(defun append2 (x y)
-  (if (null x)
-      y
-      (let* ((result (cons (car x) y))
-             (tail result))
-        (do ((more (cdr x) (cdr more)))
-            ((null more)
-             result)
-          (rplacd (truly-the cons tail) (setf tail (cons (car more) y)))))))
+#+(or arm64 x86-64)
+(defmacro fast-list-copier-macro (list-to-copy &rest loop-end-forms)
+  ;; unhygienic macro: the invoker can assume that we bind variables of known names
+  `(do (head tail (input (the cons ,list-to-copy))) (nil)
+     (multiple-value-bind (more copy new-tail) (sb-vm::list-copier-helper input)
+       (if tail (rplacd tail copy) (setq head copy))
+       (unless more ,@loop-end-forms (return head))
+       (setq input more tail new-tail))))
+
+(macrolet ((append2-impl ()
+             `(if (null x)
+                  y
+                  #+(or arm64 x86-64)
+                  (fast-list-copier-macro x
+                   (the list (cdr new-tail)) ; for effect
+                   (rplacd new-tail y))
+                  #-(or arm64 x86-64)
+                  (let* ((result (cons (car x) y))
+                         (tail result))
+                    (do ((more (cdr x) (cdr more)))
+                        ((null more)
+                         result)
+                      (rplacd (truly-the cons tail) (setf tail (cons (car more) y))))))))
+  (defun append2 (x y) (append2-impl))
+  (defun sys-tlab-append2 (x y)
+    (declare (type list x) (sb-c::tlab :system))
+    #+system-tlabs (append2-impl)
+    #-system-tlabs (append2 x y)))
+
+;;; (APPLY #'APPEND LISTS) gets transformed into append-lists
+;;; which avoids pushing all lists as args.
+(defun append-lists (lists)
+  (declare (optimize speed) (explicit-check))
+  (unless (consp lists)
+    (when lists (bogus-arg-to-values-list-error lists))
+    (return-from append-lists nil))
+  (let* ((result (unaligned-dx-cons nil))
+         (tail result))
+    (declare (dynamic-extent result) (sb-c::no-debug result tail))
+    (do ((inputs lists next)
+         (next (cdr lists) (cdr next)))
+        ((atom next)
+         (when next
+           (bogus-arg-to-values-list-error next))
+         (let ((last (car inputs)))
+           (if (cdr result)
+               (progn (rplacd (truly-the cons tail) last) (cdr result))
+               last)))
+      #+(or arm64 x86-64)
+      (let ((input (the list (car inputs))))
+        (when input
+          (do ((input (truly-the cons input))) (nil)
+            (multiple-value-bind (more copy new-tail) (sb-vm::list-copier-helper input)
+              (rplacd (truly-the cons tail) copy)
+              (setq tail new-tail)
+              (unless more
+                (the list (cdr new-tail)) ; check proper list
+                (return))
+              (setq input (truly-the cons more))))))
+      #-(or arm64 x86-64)
+      (dolist (elt (car inputs))
+        (rplacd (truly-the cons tail) (setf tail (list elt)))))))
 
 
 ;;;; list copying functions
 
-(defun copy-list (list)
-  "Return a new list which is EQUAL to LIST. LIST may be improper."
-  (copy-list-macro list))
+(macrolet ((copy-list-impl ()
+             #+(or arm64 x86-64) `(when list (fast-list-copier-macro list))
+             #-(or arm64 x86-64) `(copy-list-macro list)))
+  (defun copy-list (list)
+    "Return a new list which is EQUAL to LIST. LIST may be improper."
+    (copy-list-impl))
+  (defun sys-tlab-copy-list (list)
+    (declare (sb-c::tlab :system) (list list))
+    #+system-tlabs (copy-list-impl)
+    #-system-tlabs (copy-list list)))
 
 (defun copy-list-to (list tail)
   (declare (explicit-check))
   (the list (cdr (truly-the cons tail)))
+  #+(or arm64 x86-64)
+  (progn
+    (when list
+      (if (consp list)
+          (do ((input list))
+              (nil)
+            (multiple-value-bind (more copy new-tail) (sb-vm::list-copier-helper input)
+              (rplacd tail copy)
+              (setf tail new-tail)
+              (unless more
+                (return))
+              (setq input more)))
+          (rplacd tail list)))
+    tail)
+  #-(or arm64 x86-64)
   (do ((orig list (cdr orig))
        (splice tail
                (let ((cell (list (car orig))))
@@ -474,13 +540,18 @@
                  cell)))
       ((atom orig) (rplacd (truly-the cons splice) orig))))
 
+;;; Callers who need to ensure that a list resides on the heap and not in arena
+;;; (or maybe even the stack) are very few:
+;;;  - PCL function generators
+;;;  - ctype instance canonicalization
+;;;  - the macroexpander of ETYPECASE (to produce the error expression)
+;;;  - the debugger
 (defun ensure-heap-list (list)
-  (declare (sb-c::tlab :system))
   ;; If some cons is not on the heap then copy the whole list
   (if (do ((cons list (cdr cons)))
           ((null cons) nil)
         (unless (dynamic-space-obj-p cons) (return t)))
-      (copy-list-macro list)
+      (sys-tlab-copy-list list)
       list))
 
 (defun copy-alist (alist)
@@ -526,6 +597,13 @@
 
 (defun revappend (x y)
   "Return (append (reverse x) y)."
+  #+(or arm64 x86-64)
+  (do ((input x)
+       (result y))
+      ((endp input) result)
+    (multiple-value-setq (input result)
+      (sb-vm::list-reverse-helper (truly-the cons input) result)))
+  #-(or arm64 x86-64)
   (do ((top x (cdr top))
        (result y (cons (car top) result)))
       ((endp top) result)))
@@ -541,31 +619,150 @@
 ;;; splice, and setting splice to ele) inherently handles (nconc x x),
 ;;; and it avoids running down the last argument to NCONC which allows
 ;;; the last argument to be circular.
-(defun nconc (&rest lists)
-   "Concatenates the lists given as arguments (by changing them)"
-   (declare (optimize speed))
-   (flet ((fail (object)
-            (error 'type-error
-                   :datum object
-                   :expected-type 'list)))
-     (do-rest-arg ((result index) lists)
-         (typecase result
-           (cons
-            (let ((splice result))
-              (do-rest-arg ((ele index) lists (1+ index))
-                  (typecase ele
-                    (cons (rplacd (last splice) ele)
-                          (setf splice ele))
-                    (null (rplacd (last splice) nil))
-                    (atom (if (< (1+ index) (length lists))
-                              (fail ele)
-                              (rplacd (last splice) ele)))))
-              (return result)))
-           (null)
-           (atom
-            (if (< (1+ index) (length lists))
-                (fail result)
-                (return result)))))))
+(macrolet
+    ((advance-1hop (splice)
+       (let ((next (gensym "NEXT")))
+         `(do ((,next (cdr ,splice) (cdr ,next)))
+              ((atom ,next))
+            (setq ,splice ,next))))
+     ;; Advance SPLICE (a CONS variable) to its last cons, stepping 2 cells per
+     ;; iteration using one LISTP test and one CONSP test. The odd/even exit
+     ;; (when cdr (setq splice ...)) compiles to a branchless CMOVNE on x86-64.
+     (advance-2hop (splice)
+       (let ((cdr (gensym "CDR"))
+             (cddr (gensym "CDDR")))
+         `(loop
+            (let ((,cdr (cdr ,splice)))
+              (unless (listp ,cdr) (return))
+              (let ((,cddr (cdr ,cdr)))
+                (cond ((not (listp ,cddr))
+                       (setq ,splice (truly-the cons ,cdr))
+                       (return))
+                      ((null ,cddr)
+                       (when ,cdr (setq ,splice (truly-the cons ,cdr)))
+                       (return)))
+                (setq ,splice (truly-the cons ,cddr)))))))
+     ;; Fast-path 1-element lists before entering ADVANCE-2HOP.
+     (advance-splice (splice)
+       (let ((cdr (gensym "CDR")))
+         `(let ((,cdr (cdr ,splice)))
+            (when (consp ,cdr)
+              (setq ,splice ,cdr)
+              (advance-2hop ,splice)))))
+     ;; Variant when FIRST-CDR = (cdr SPLICE) is already known non-NIL.
+     (advance-splice-from-cdr (splice first-cdr)
+       `(when (listp ,first-cdr)
+          (setq ,splice (truly-the cons ,first-cdr))
+          (advance-2hop ,splice))))
+  (defun nconc (&rest lists)
+    "Destructively concatenate LISTS."
+    (declare (optimize speed))
+    (flet ((fail (object)
+             (error 'type-error
+                    :datum object
+                    :expected-type 'list)))
+      (do-rest-arg ((result index) lists)
+        (cond ((null result))
+              ((listp result)
+               (let ((splice result))
+                 (declare (type cons splice))
+                 (do-rest-arg ((ele index) lists (1+ index))
+                   (cond ((null ele)
+                          (let ((next (cdr splice)))
+                            (when next
+                              (advance-splice-from-cdr splice next)
+                              (rplacd splice nil))))
+                         ((listp ele)
+                          (advance-splice splice)
+                          (rplacd splice ele)
+                          (setq splice ele))
+                         (t
+                          (when (< (1+ index) (length lists)) (fail ele))
+                          (advance-1hop splice)
+                          (rplacd splice ele)
+                          (return-from nconc result))))
+                 (return result)))
+              (t
+               (if (< (1+ index) (length lists))
+                   (fail result)
+                   (return result)))))))
+
+  (defun nconc-lists (lists)
+    (declare (optimize speed) (explicit-check))
+    (flet ((fail (object)
+             (error 'type-error
+                    :datum object
+                    :expected-type 'list)))
+      (let ((n 0))
+        (declare (type index n))
+        ;; Validate proper list and count N before any mutation,
+        ;; matching APPLY's error behavior on improper LISTS and
+        ;; bounding traversal even if LISTS contains itself.
+        (do ((tail lists (cdr (truly-the cons tail))))
+            ((null tail))
+          (unless (listp tail)
+            (bogus-arg-to-values-list-error tail)
+            (return))
+          (setf n (truly-the index (1+ n))))
+        (do ((remaining n (truly-the index (1- remaining)))
+             (cur lists (cdr (truly-the cons cur))))
+            ((zerop remaining) nil)
+          (declare (type index remaining))
+          (let ((result (car (truly-the cons cur))))
+            (cond ((null result))
+                  ((listp result)
+                   (let ((splice result))
+                     (declare (type cons splice))
+                     (do ((rem (truly-the index (1- remaining))
+                               (truly-the index (1- rem)))
+                          (c (cdr (truly-the cons cur))
+                             (cdr (truly-the cons c))))
+                         ((zerop rem) (return-from nconc-lists result))
+                       (declare (type index rem))
+                       (let ((ele (car (truly-the cons c))))
+                         (cond ((null ele)
+                                (let ((next (cdr splice)))
+                                  (when next
+                                    (advance-splice-from-cdr splice next)
+                                    (rplacd splice nil))))
+                               ((listp ele)
+                                (advance-splice splice)
+                                (rplacd splice ele)
+                                (setq splice ele))
+                               (t
+                                (when (> rem 1) (fail ele))
+                                (advance-1hop splice)
+                                (rplacd splice ele)
+                                (return-from nconc-lists result)))))))
+                  (t
+                   (when (> remaining 1) (fail result))
+                   (return result))))))))
+
+  (defun nconc-lists/unsafe (lists)
+    (declare (optimize speed (safety 0)) (explicit-check))
+    (do ((cur lists (cdr cur)))
+        ((null cur) nil)
+      (let ((result (car cur)))
+        (cond ((null result))
+              ((listp result)
+               (let ((splice result))
+                 (declare (type cons splice))
+                 (do ((c (cdr cur) (cdr c)))
+                     ((null c) (return-from nconc-lists/unsafe result))
+                   (let ((ele (car c)))
+                     (cond ((null ele)
+                            (let ((next (cdr splice)))
+                              (when next
+                                (advance-splice-from-cdr splice next)
+                                (rplacd splice nil))))
+                           (t
+                            (advance-splice splice)
+                            (rplacd splice ele)
+                            (if (listp ele)
+                                (setq splice ele)
+                                (return-from nconc-lists/unsafe result))))))))
+              (t
+               (return result)))))))
 
 (defun nreconc (x y)
   "Return (NCONC (NREVERSE X) Y)."
@@ -693,7 +890,7 @@
 ;;;; substitution of expressions
 
 (defun subst (new old tree &key key (test #'eql testp) (test-not #'eql notp))
-  "Substitutes new for subtrees matching old."
+  "Substitute NEW for subtrees of TREE matching OLD."
   (declare (dynamic-extent key test test-not))
   (when (and testp notp)
     (error ":TEST and :TEST-NOT were both supplied."))
@@ -713,7 +910,7 @@
       (s tree))))
 
 (defun subst-if (new test tree &key key)
-  "Substitutes new for subtrees for which test is true."
+  "Substitute NEW for subtrees of TREE for which TEST is true."
   (declare (dynamic-extent test key))
   (let ((test (%coerce-callable-to-fun test))
         (key (and key (%coerce-callable-to-fun key))))
@@ -729,7 +926,7 @@
       (s tree))))
 
 (defun subst-if-not (new test tree &key key)
-  "Substitutes new for subtrees for which test is false."
+  "Substitute NEW for subtrees of TREE for which TEST is false."
   (declare (dynamic-extent test key))
   (let ((test (%coerce-callable-to-fun test))
         (key (and key (%coerce-callable-to-fun key))))
@@ -745,7 +942,7 @@
       (s tree))))
 
 (defun nsubst (new old tree &key key (test #'eql testp) (test-not #'eql notp))
-  "Substitute NEW for subtrees matching OLD."
+  "Substitute NEW for subtrees of TREE matching OLD."
   (declare (dynamic-extent key test test-not))
   (when (and testp notp)
     (error ":TEST and :TEST-NOT were both supplied."))
@@ -756,8 +953,9 @@
     (labels ((s (subtree)
                (cond ((satisfies-the-test old subtree) new)
                      ((atom subtree) subtree)
-                     (t (do* ((last nil subtree)
-                              (subtree subtree (cdr subtree)))
+                     (t (setf (car subtree) (s (car subtree)))
+                        (do* ((last subtree subtree)
+                              (subtree (cdr subtree) (cdr subtree)))
                              ((atom subtree)
                               (if (satisfies-the-test old subtree)
                                   (setf (cdr last) new)))
@@ -775,8 +973,9 @@
     (labels ((s (subtree)
                (cond ((funcall test (apply-key key subtree)) new)
                      ((atom subtree) subtree)
-                     (t (do* ((last nil subtree)
-                              (subtree subtree (cdr subtree)))
+                     (t (setf (car subtree) (s (car subtree)))
+                        (do* ((last subtree subtree)
+                              (subtree (cdr subtree) (cdr subtree)))
                              ((atom subtree)
                               (if (funcall test (apply-key key subtree))
                                   (setf (cdr last) new)))
@@ -794,8 +993,9 @@
     (labels ((s (subtree)
                (cond ((not (funcall test (apply-key key subtree))) new)
                      ((atom subtree) subtree)
-                     (t (do* ((last nil subtree)
-                              (subtree subtree (cdr subtree)))
+                     (t (setf (car subtree) (s (car subtree)))
+                        (do* ((last subtree subtree)
+                              (subtree (cdr subtree) (cdr subtree)))
                              ((atom subtree)
                               (if (not (funcall test (apply-key key subtree)))
                                   (setf (cdr last) new)))
@@ -854,8 +1054,9 @@
                  (cond ((setq temp (nsublis-macro))
                         (cdr temp))
                        ((atom subtree) subtree)
-                       (t (do* ((last nil subtree)
-                                (subtree subtree (cdr subtree)))
+                       (t (setf (car subtree) (s (car subtree)))
+                          (do* ((last subtree subtree)
+                                (subtree (cdr subtree) (cdr subtree)))
                                ((atom subtree)
                                 (if (setq temp (nsublis-macro))
                                     (setf (cdr last) (cdr temp))))
@@ -1035,35 +1236,48 @@
   (when (and testp notp)
     (error ":TEST and :TEST-NOT were both supplied."))
   (with-member-test (member-test)
-    ;; "The result list may be eq to either list-1 or list-2 if appropriate."
-    ;; (and a 1000-element list unioned with NIL should not cons a hash-table)
-    (cond ((null list1) (return-from union list2))
-          ((null list2) (return-from union list1)))
-    (multiple-value-bind (short long short-length long-nthcdr)
-        (shorter-list-length list1 list2)
-     (let ((hash-table (hashing-p notp testp test short-length long-nthcdr)))
-       (cond (hash-table
-              (dolist (elt short)
-                (setf (gethash (apply-key key elt) hash-table) t))
-              (let ((result short))
-                (dolist (elt long)
-                  (unless (gethash (apply-key key elt) hash-table)
-                    (push elt result)))
-                result))
-             (t
-              ;; Start with the initial result being the shorter of the inputs.
-              ;; Search for each element of the longer in the shorter, adding the missing ones.
-              (flet ((swapped-test (x y)
-                       (funcall test y x)))
-                (declare (dynamic-extent #'swapped-test))
-                (let ((test (if (eq list1 short)
-                                (and test
-                                     #'swapped-test)
-                                test)))
-                  (let ((result short))
-                    (dolist (elt long result)
-                      (unless (funcall member-test elt short key test)
-                        (push elt result))))))))))))
+    (flet ((join (item list test)
+             (if (funcall member-test item list key test)
+                 list
+                 (cons item list))))
+      (declare (inline join))
+      ;; "The result list may be eq to either list-1 or list-2 if appropriate."
+      ;; (and a 1000-element list unioned with NIL should not cons a hash-table)
+      (cond ((null list1) list2)
+            ((null list2) list1)
+            ((not (cdr list1))
+             (join (car list1) list2 test))
+            ((not (cdr list2))
+             (flet ((swapped-test (x y)
+                      (funcall test y x)))
+               (declare (dynamic-extent #'swapped-test))
+               (join (car list2) list1 (and test #'swapped-test))))
+            (t
+             (multiple-value-bind (short long short-length long-nthcdr)
+                 (shorter-list-length list1 list2)
+               (let ((hash-table (hashing-p notp testp test short-length long-nthcdr)))
+                 (cond (hash-table
+                        (dolist (elt short)
+                          (setf (gethash (apply-key key elt) hash-table) t))
+                        (let ((result short))
+                          (dolist (elt long)
+                            (unless (gethash (apply-key key elt) hash-table)
+                              (push elt result)))
+                          result))
+                       (t
+                        ;; Start with the initial result being the shorter of the inputs.
+                        ;; Search for each element of the longer in the shorter, adding the missing ones.
+                        (flet ((swapped-test (x y)
+                                 (funcall test y x)))
+                          (declare (dynamic-extent #'swapped-test))
+                          (let ((test (if (eq list1 short)
+                                          (and test
+                                               #'swapped-test)
+                                          test)))
+                            (let ((result short))
+                              (dolist (elt long result)
+                                (unless (funcall member-test elt short key test)
+                                  (push elt result)))))))))))))))
 
 (defun nunion (list1 list2 &key key (test nil testp) (test-not nil notp))
   "Destructively return the union of LIST1 and LIST2."
@@ -1072,33 +1286,45 @@
   (when (and testp notp)
     (error ":TEST and :TEST-NOT were both supplied."))
   (with-member-test (member-test)
-    (cond ((null list1) (return-from nunion list2))
-          ((null list2) (return-from nunion list1)))
-    (multiple-value-bind (short long short-length long-nthcdr)
-        (shorter-list-length list1 list2)
-      (let ((hash-table (hashing-p notp testp test short-length long-nthcdr)))
-        (cond (hash-table
-               (dolist (elt short)
-                 (setf (gethash (apply-key key elt) hash-table) t))
-               (do ((orig short)
-                    (elt (car long) (car long)))
-                   ((endp long) short)
-                 (if (gethash (apply-key key elt) hash-table)
-                     (pop long)
-                     (shiftf long (cdr long) short long))))
-              (t
-               (flet ((swapped-test (x y)
-                        (funcall (truly-the function test) y x)))
-                 (declare (dynamic-extent #'swapped-test))
-                 (let ((test (if (eq list1 short)
-                                 (and test #'swapped-test)
-                                 test)))
-                   (do ((orig short)
-                        (elt (car long) (car long)))
-                       ((endp long) short)
-                     (if (funcall member-test elt orig key test)
-                         (pop long)
-                         (shiftf long (cdr long) short long)))))))))))
+    (flet ((join (item list test)
+             (if (funcall member-test item list key test)
+                 list
+                 (cons item list))))
+      (declare (inline join))
+      (cond ((null list1) list2)
+            ((null list2) list1)
+            ((not (cdr list1))
+             (join (car list1) list2 test))
+            ((not (cdr list2))
+             (flet ((swapped-test (x y)
+                      (funcall test y x)))
+               (declare (dynamic-extent #'swapped-test))
+               (join (car list2) list1 (and test #'swapped-test))))
+            (t
+             (multiple-value-bind (short long short-length long-nthcdr)
+                 (shorter-list-length list1 list2)
+               (let ((hash-table (hashing-p notp testp test short-length long-nthcdr)))
+                 (cond (hash-table
+                        (dolist (elt short)
+                          (setf (gethash (apply-key key elt) hash-table) t))
+                        (do ((elt (car long) (car long)))
+                            ((endp long) short)
+                          (if (gethash (apply-key key elt) hash-table)
+                              (pop long)
+                              (shiftf long (cdr long) short long))))
+                       (t
+                        (flet ((swapped-test (x y)
+                                 (funcall (truly-the function test) y x)))
+                          (declare (dynamic-extent #'swapped-test))
+                          (let ((test (if (eq list1 short)
+                                          (and test #'swapped-test)
+                                          test)))
+                            (do ((orig short)
+                                 (elt (car long) (car long)))
+                                ((endp long) short)
+                              (if (funcall member-test elt orig key test)
+                                  (pop long)
+                                  (shiftf long (cdr long) short long))))))))))))))
 
 (defun intersection (list1 list2
                      &key key (test nil testp) (test-not nil notp))
@@ -1108,28 +1334,85 @@
   (when (and testp notp)
     (error ":TEST and :TEST-NOT were both supplied."))
   (with-member-test (member-test)
-    (when (and list1 list2)
-      (multiple-value-bind (short long short-length long-nthcdr)
-          (shorter-list-length list1 list2)
-        (let ((res nil)
-              (hash-table (hashing-p notp testp test short-length long-nthcdr)))
-          (cond (hash-table
-                 (dolist (elt short)
-                   (setf (gethash (apply-key key elt) hash-table) t))
-                 (dolist (elt long)
-                   (when (gethash (apply-key key elt) hash-table)
-                     (push elt res))))
-                (t
-                 (flet ((swapped-test (x y)
-                          (funcall (truly-the function test) y x)))
-                    (declare (dynamic-extent #'swapped-test))
-                   (let ((test (if (eq list1 short)
-                                   test
-                                   (and test #'swapped-test))))
-                     (dolist (elt short)
-                       (when (funcall member-test elt long key test)
-                         (push elt res)))))))
-          res)))))
+    (flet ((intersect (item list1 list2 test)
+             (when (funcall member-test item list2 key test)
+               list1)))
+      (declare (inline intersect))
+      (cond ((not (and list1 list2))
+             nil)
+            ((not (cdr list1))
+             (intersect (car list1) list1 list2 test))
+            ((not (cdr list2))
+             (flet ((swapped-test (x y)
+                      (funcall test y x)))
+               (declare (dynamic-extent #'swapped-test))
+               (intersect (car list2) list2 list1 (and test #'swapped-test))))
+            (t
+             (multiple-value-bind (short long short-length long-nthcdr)
+                 (shorter-list-length list1 list2)
+               (let ((res nil)
+                     (hash-table (hashing-p notp testp test short-length long-nthcdr)))
+                 (cond (hash-table
+                        (dolist (elt short)
+                          (setf (gethash (apply-key key elt) hash-table) t))
+                        (dolist (elt long)
+                          (when (gethash (apply-key key elt) hash-table)
+                            (push elt res))))
+                       (t
+                        (flet ((swapped-test (x y)
+                                 (funcall (truly-the function test) y x)))
+                          (declare (dynamic-extent #'swapped-test))
+                          (let ((test (if (eq list1 short)
+                                          test
+                                          (and test #'swapped-test))))
+                            (dolist (elt short)
+                              (when (funcall member-test elt long key test)
+                                (push elt res)))))))
+                 res)))))))
+
+(defun length-intersection (list1 list2
+                            &key key (test nil testp) (test-not nil notp))
+  (declare (dynamic-extent key test test-not)
+           (explicit-check key test test-not)
+           (optimize speed))
+  (when (and testp notp)
+    (error ":TEST and :TEST-NOT were both supplied."))
+  (let ((length 0))
+    (declare (fixnum length))
+    (with-member-test (member-test)
+      (flet ((intersect (item list2 test)
+               (when (funcall member-test item list2 key test)
+                 (return-from length-intersection 1))))
+        (declare (inline intersect))
+        (cond ((not (and list1 list2)))
+              ((not (cdr list1))
+               (intersect (car list1) list2 test))
+              ((not (cdr list2))
+               (flet ((swapped-test (x y)
+                        (funcall test y x)))
+                 (declare (dynamic-extent #'swapped-test))
+                 (intersect (car list2) list1 (and test #'swapped-test))))
+              (t
+               (multiple-value-bind (short long short-length long-nthcdr)
+                   (shorter-list-length list1 list2)
+                 (let ((hash-table (hashing-p notp testp test short-length long-nthcdr)))
+                   (cond (hash-table
+                          (dolist (elt short)
+                            (setf (gethash (apply-key key elt) hash-table) t))
+                          (dolist (elt long)
+                            (when (gethash (apply-key key elt) hash-table)
+                              (incf (truly-the index length)))))
+                         (t
+                          (flet ((swapped-test (x y)
+                                   (funcall (truly-the function test) y x)))
+                            (declare (dynamic-extent #'swapped-test))
+                            (let ((test (if (eq list1 short)
+                                            test
+                                            (and test #'swapped-test))))
+                              (dolist (elt short)
+                                (when (funcall member-test elt long key test)
+                                  (incf (truly-the index length))))))))))))))
+    length))
 
 ;;; A boolean variant
 (defun intersection-p (list1 list2
@@ -1139,27 +1422,40 @@
   (when (and testp notp)
     (error ":TEST and :TEST-NOT were both supplied."))
   (with-member-test (member-test)
-    (when (and list1 list2)
-      (multiple-value-bind (short long short-length long-nthcdr)
-          (shorter-list-length list1 list2)
-        (let ((hash-table (hashing-p notp testp test short-length long-nthcdr)))
-          (cond (hash-table
-                 (dolist (elt short)
-                   (setf (gethash (apply-key key elt) hash-table) t))
-                 (dolist (elt long)
-                   (when (gethash (apply-key key elt) hash-table)
-                     (return-from intersection-p t))))
-                (t
-                 (flet ((swapped-test (x y)
-                          (funcall (truly-the function test) y x)))
-                   (declare (dynamic-extent #'swapped-test))
-                   (let ((test (if (eq list1 short)
-                                   test
-                                   (and test #'swapped-test))))
-                     (dolist (elt short)
-                       (when (funcall member-test elt long key test)
-                         (return-from intersection-p t)))))))
-          nil))))))
+    (flet ((intersect (item list2 test)
+             (when (funcall member-test item list2 key test)
+               (return-from intersection-p t))))
+      (declare (inline intersect))
+      (cond ((not (and list1 list2))
+             nil)
+            ((not (cdr list1))
+             (intersect (car list1) list2 test))
+            ((not (cdr list2))
+             (flet ((swapped-test (x y)
+                      (funcall test y x)))
+               (declare (dynamic-extent #'swapped-test))
+               (intersect (car list2) list1 (and test #'swapped-test))))
+            (t
+             (multiple-value-bind (short long short-length long-nthcdr)
+                 (shorter-list-length list1 list2)
+               (let ((hash-table (hashing-p notp testp test short-length long-nthcdr)))
+                 (cond (hash-table
+                        (dolist (elt short)
+                          (setf (gethash (apply-key key elt) hash-table) t))
+                        (dolist (elt long)
+                          (when (gethash (apply-key key elt) hash-table)
+                            (return-from intersection-p t))))
+                       (t
+                        (flet ((swapped-test (x y)
+                                 (funcall (truly-the function test) y x)))
+                          (declare (dynamic-extent #'swapped-test))
+                          (let ((test (if (eq list1 short)
+                                          test
+                                          (and test #'swapped-test))))
+                            (dolist (elt short)
+                              (when (funcall member-test elt long key test)
+                                (return-from intersection-p t)))))))
+                 nil))))))))
 
 (defun nintersection (list1 list2
                       &key key (test nil testp) (test-not nil notp))
@@ -1169,14 +1465,27 @@
   (when (and testp notp)
     (error ":TEST and :TEST-NOT were both supplied."))
   (with-member-test (member-test)
-    (when (and list1 list2)
-      (let ((res nil)
-            (list1 list1))
-        (do () ((endp list1))
-          (if (funcall member-test (car list1) list2 key test)
-              (shiftf list1 (cdr list1) res list1)
-              (setf list1 (cdr list1))))
-        res))))
+    (flet ((intersect (item list1 list2 test)
+             (when (funcall member-test item list2 key test)
+               list1)))
+      (declare (inline intersect))
+      (cond ((not (and list1 list2))
+             nil)
+            ((not (cdr list1))
+             (intersect (car list1) list1 list2 test))
+            ((not (cdr list2))
+             (flet ((swapped-test (x y)
+                      (funcall test y x)))
+               (declare (dynamic-extent #'swapped-test))
+               (intersect (car list2) list2 list1 (and test #'swapped-test))))
+            (t
+             (let ((res nil)
+                   (list1 list1))
+               (do () ((endp list1))
+                 (if (funcall member-test (car list1) list2 key test)
+                     (shiftf list1 (cdr list1) res list1)
+                     (setf list1 (cdr list1))))
+               res))))))
 
 (defun set-difference (list1 list2
                        &key key (test nil testp) (test-not nil notp))
@@ -1577,8 +1886,3 @@
 (defun sys-tlab-adjoin-eq (item list)
   (declare (sb-c::tlab :system))
   (if (memq item list) list (cons item list)))
-
-(defun sys-tlab-append (a b)
-  (declare (sb-c::tlab :system))
-  (named-let recurse ((a a) (b b))
-    (if a (cons (car a) (recurse (cdr a) b)) b)))

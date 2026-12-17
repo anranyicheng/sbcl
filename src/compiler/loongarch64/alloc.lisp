@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -55,7 +55,6 @@
   (:args (name :scs (descriptor-reg) :to :eval))
   (:temporary (:sc non-descriptor-reg) pa-flag temp)
   (:results (result :scs (descriptor-reg) :from :argument))
-  (:policy :fast-safe)
   (:translate make-fdefn)
   (:generator 37
     (with-fixed-allocation (result pa-flag fdefn-widetag fdefn-size)
@@ -74,7 +73,6 @@
               positive-fixnum)
   (:temporary (:sc non-descriptor-reg) bytes pa-flag)
   (:results (result :scs (descriptor-reg) :from :load))
-  (:policy :fast-safe)
   (:generator 100
     (pseudo-atomic (pa-flag)
       (with-fixnum-as-word-index (words bytes)
@@ -96,7 +94,6 @@
   (:results (result :scs (descriptor-reg) :from :load))
   (:vop-var vop)
   (:node-var node)
-  (:policy :fast-safe)
   (:generator 100
     (pseudo-atomic (pa-flag)
       (with-fixnum-as-word-index (words bytes)

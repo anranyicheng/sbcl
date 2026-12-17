@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -79,34 +79,40 @@
 (defvar *policy-max* nil)
 
 (declaim (type policy *policy*)
-         (always-bound *policy*)
+         (always-bound *policy* *policy-min* *policy-max*)
          (type (or policy null) *policy-min* *policy-max*))
 
 (defun restrict-compiler-policy (&optional quality (min 0) (max 3))
-  "Assign a minimum value to an optimization quality. QUALITY is the name of
-the optimization quality to restrict, MIN (defaulting to zero) is the
-minimum allowed value, and MAX (defaults to 3) is the maximum.
+  "Restrict the range of values the optimization QUALITY can take.
+The effect is that OPTIMIZE declarations with QUALITY are clamped to
+the restricted range. QUALITY must be a valid optimization quality or
+NIL. MIN is the minimum allowed value, and MAX is the maximum; both of
+type (INTEGER 0 3).
 
-Returns the alist describing the current policy restrictions.
+Returns two alists describing the current minimum and maximum policy
+restrictions on all optimization qualities.
 
-If QUALITY is NIL or not given, nothing is done.
+If QUALITY is NIL or not given, nothing is done. Use this to query the
+current restrictions.
 
-Otherwise, if MIN is zero or MAX is 3 or neither are given, any
-existing restrictions of QUALITY are removed.
+If QUALITY is non-NIL, MIN is 0 and MAX is 3, any existing
+restrictions on QUALITY are removed. In general, restrictions can be
+loosened.
 
-See also :POLICY option in WITH-COMPILATION-UNIT."
+See also :POLICY option in WITH-COMPILATION-UNIT, which can impose
+dynamic scoping on restrictions."
   (declare (type policy-quality min max))
   (when quality
     (let ((quality-id (policy-quality-name-p quality)))
       (unless quality-id
         (error "~S is not a policy quality" quality))
       (when (> min max)
-        (error "MIN ~s should be not be greater than MAX ~s." min max))
-      ;; The dynamic policy object is immutable, otherwise a construct like
-      ;;  (let ((*policy-min* *policy-max*)) ...)
-      ;; could allow alterations inside the LET to leak out.
-      ;; The structure itself does not declare slots its read-only, because
-      ;; OPTIMIZE declaration processing uses it as a scratchpad.
+        (error "MIN ~s must not be greater than MAX ~s." min max))
+      ;; The dynamic policy object is immutable, otherwise a construct
+      ;; like (LET ((*POLICY-MIN* *POLICY-MAX*)) ...) could allow
+      ;; alterations inside the LET to leak out. The structure itself
+      ;; does not declare its slots read-only because OPTIMIZE
+      ;; declaration processing uses it as a scratchpad.
       (setf *policy-min*
             (if *policy-min*
                 (copy-structure *policy-min*)
@@ -432,6 +438,20 @@ See also :POLICY option in WITH-COMPILATION-UNIT."
                             ,value-sym
                             ,policy-sym)
            ,policy-sym))))
+
+(defmacro augment-lexenv-policy (lexenv-place quality value)
+  (let ((value-sym (gensym "VALUE"))
+        (lexenv-sym (gensym "LEXENV"))
+        (policy-sym (gensym "POLICY")))
+    `(let* ((,lexenv-sym ,lexenv-place)
+           (,value-sym ,value)
+           (,policy-sym (lexenv-policy ,lexenv-sym)))
+       (when (policy ,policy-sym (> ,quality ,value-sym))
+         (setf ,lexenv-place
+               (make-lexenv :default ,lexenv-sym
+                            :policy (%augment-policy ,(policy-quality-name-p quality)
+                                                     ,value-sym
+                                                     ,policy-sym)))))))
 
 (defvar *macro-policy* nil)
 ;; Set an alternate policy that is used to compile all code within DEFMACRO,

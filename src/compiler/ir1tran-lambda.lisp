@@ -5,7 +5,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -49,7 +49,8 @@
 ;;;  3. a flag indicating whether other &KEY args are allowed;
 ;;;  4. a list of the &AUX variables; and
 ;;;  5. a list of the &AUX values.
-(declaim (ftype (sfunction (list) (values list boolean boolean list list))
+(declaim (ftype (sfunction (list) (values list list list fixnum
+                                          t t t t t))
                 make-lambda-vars))
 (defun make-lambda-vars (list)
   (multiple-value-bind (llks required optional rest/more keys aux)
@@ -104,8 +105,9 @@
               (aux-vars var)
               (aux-vals val))))
 
-        (values (vars) (ll-kwds-keyp llks) (ll-kwds-allowp llks)
-                (aux-vars) (aux-vals))))))
+        (values (vars) (aux-vars) (aux-vals)
+                llks
+                required optional rest/more keys aux)))))
 
 ;;; This is similar to IR1-CONVERT-PROGN-BODY except that we
 ;;; sequentially bind each AUX-VAR to the corresponding AUX-VAL before
@@ -218,7 +220,8 @@
                                           (make-lexenv :policy local-policy)
                                           *lexenv*)))
          (result-ctran (make-ctran))
-         (result-lvar (make-lvar)))
+         (result-lvar (make-lvar))
+         dynamic-extent)
     ;; just to check: This function should fail internal assertions if
     ;; we didn't set up a valid debug name above.
     ;;
@@ -236,6 +239,13 @@
         ;; been set before. Let's make sure. -- WHN 2001-09-29
         (aver (not (lambda-var-home var)))
         (setf (lambda-var-home var) lambda)
+        (when (leaf-dynamic-extent var)
+          (unless dynamic-extent
+            (setq dynamic-extent (make-dynamic-extent))
+            (setf (bind-dynamic-extent bind) dynamic-extent)
+            (setf (dynamic-extent-cleanup dynamic-extent)
+                  (make-cleanup :dynamic-extent dynamic-extent))
+            (push dynamic-extent (lambda-dynamic-extents lambda))))
         (let ((specvar (lambda-var-specvar var)))
           (cond (specvar
                  (svars var)
@@ -250,6 +260,8 @@
                                    :cleanup nil)))
         (setf (bind-lambda bind) lambda)
         (setf (node-lexenv bind) *lexenv*)
+        (when dynamic-extent
+          (setf (node-lexenv dynamic-extent) *lexenv*))
 
         (let ((block (ctran-starts-block result-ctran)))
           (declare (inline make-return))
@@ -265,11 +277,24 @@
         (with-component-last-block (*current-component*
                                     (ctran-block result-ctran))
           (let ((prebind-ctran (make-ctran))
-                (postbind-ctran (make-ctran)))
+                (postbind-ctran (make-ctran))
+                (start-ctran (if dynamic-extent
+                                 (make-ctran)
+                                 nil))
+                (*lexenv* (if dynamic-extent
+                              (make-lexenv
+                               :default *lexenv*
+                               :cleanup
+                               (dynamic-extent-cleanup dynamic-extent))
+                              *lexenv*)))
             (ctran-starts-block prebind-ctran)
             (link-node-to-previous-ctran bind prebind-ctran)
             (use-ctran bind postbind-ctran)
-            (ir1-convert-special-bindings postbind-ctran result-ctran
+            (when dynamic-extent
+              (link-node-to-previous-ctran dynamic-extent postbind-ctran)
+              (use-ctran dynamic-extent start-ctran))
+            (ir1-convert-special-bindings (or start-ctran postbind-ctran)
+                                          result-ctran
                                           result-lvar body
                                           aux-vars aux-vals (svars)
                                           post-binding-lexenv
@@ -644,8 +669,8 @@
                                        :arg-info (make-arg-info :more-count)
                                        :type (specifier-type 'index))))
           (setf (arg-info-default (lambda-var-arg-info rest)) (list context count)
-                (lambda-var-ever-used context) t
-                (lambda-var-ever-used count) t)
+                (leaf-ever-used context) t
+                (leaf-ever-used count) t)
           (setf more-context context
                 more-count count))))
     (when more-context
@@ -882,8 +907,8 @@
   (let ((fun-info (info :function :info fun)))
     (when (or (and fun-info
                    (ir1-attributep (fun-info-attributes fun-info) fixed-args))
-              (typep fun '(cons (eql sb-impl::specialized-xep))))
-      (loop for type in (fun-type-required (if (typep fun '(cons (eql sb-impl::specialized-xep)))
+              (typep fun '(cons (eql specialized-xep))))
+      (loop for type in (fun-type-required (if (typep fun '(cons (eql specialized-xep)))
                                                (specifier-type `(function ,@(cddr fun)))
                                                (info :function :type fun)))
             for var in vars
@@ -941,20 +966,23 @@
     (compiler-error
      "The lambda expression has a missing or non-list lambda list:~%  ~S"
      form))
-  (unless (or debug-name (neq '.anonymous. source-name))
-    (setf debug-name (name-lambdalike form)))
   (binding* (((forms decls doc) (parse-body (cddr form) t))
              ((*lexenv* source-form) (process-muffle-decls decls *lexenv*))
              (*current-path* (or (and source-form
                                       (get-source-path source-form))
                                  *current-path*))
-             ((vars keyp allow-other-keys aux-vars aux-vals)
+             ((vars aux-vars aux-vals
+               llks req opt rest keys aux)
               (make-lambda-vars (cadr form)))
+             (keyp (ll-kwds-keyp llks))
              ((*lexenv* result-type post-binding-lexenv
                         lambda-list explicit-check source-form
                         local-policy)
               (process-decls decls (append aux-vars vars) nil
                              :binding-form-p t :allow-lambda-list t))
+             (debug-name (if (or debug-name (neq '.anonymous. source-name))
+                             debug-name
+                             (name-lambdalike (cadr form) llks req opt rest keys aux)))
              (debug-catch-p (and maybe-add-debug-catch
                                  *allow-instrumenting*
                                  (policy *lexenv*
@@ -968,12 +996,12 @@
              (res (progn
                     (when (fun-type-p ftype)
                       (add-ftype vars ftype explicit-check))
-                    (when (typep source-name '(cons (eql sb-impl::specialized-xep)))
+                    (when (typep source-name '(cons (eql specialized-xep)))
                       (push source-name
                             (lexenv-user-data *lexenv*)))
                     (if (or (find-if #'lambda-var-arg-info vars) keyp)
                         (ir1-convert-hairy-lambda forms vars keyp
-                                                  allow-other-keys
+                                                  (ll-kwds-allowp llks)
                                                   aux-vars aux-vals
                                                   :post-binding-lexenv post-binding-lexenv
                                                   :source-name source-name
@@ -991,15 +1019,14 @@
     (setf (functional-inline-expansion res) (or source-form form))
     (setf (functional-arg-documentation res)
           (if (eq lambda-list :unspecified)
-              (strip-lambda-list (cadr form) :arglist)
+              (if (and aux
+                       (not *strip-lamba-list-retain-aux*))
+                  (make-lambda-list llks nil req opt rest keys nil)
+                  (cadr form))
               lambda-list))
     (setf (functional-documentation res) doc)
     (when (boundp '*lambda-conversions*)
-      ;; KLUDGE: Not counting TL-XEPs is a lie, of course, but
-      ;; keeps things less confusing to users of TIME, where this
-      ;; count gets used.
-      (unless (and (consp debug-name) (eq 'tl-xep (car debug-name)))
-        (incf *lambda-conversions*)))
+      (incf *lambda-conversions*))
     res))
 
 (defun wrap-forms-in-debug-catch (forms)
@@ -1035,20 +1062,11 @@
 
 ;;; helper for LAMBDA-like things, to massage them into a form
 ;;; suitable for IR1-CONVERT-LAMBDA.
-(defun ir1-convert-lambdalike (thing
-                               &key
-                               (source-name '.anonymous.)
-                               debug-name
-                               ftype)
-  (when (and (not debug-name) (eq '.anonymous. source-name))
-    (setf debug-name (name-lambdalike thing)))
+(defun ir1-convert-lambdalike (thing)
   (ecase (car thing)
     ((lambda)
      (ir1-convert-lambda thing
-                         :maybe-add-debug-catch t
-                         :source-name source-name
-                         :debug-name debug-name
-                         :ftype ftype))
+                         :maybe-add-debug-catch t))
     ((named-lambda)
      (let* ((name (cadr thing))
             (lambda-expression `(lambda ,@(cddr thing)))
@@ -1081,9 +1099,7 @@
                (ir1-convert-lambda-for-defun lambda-expression var simple-lexenv-p)))
            (ir1-convert-lambda lambda-expression
                                :maybe-add-debug-catch t
-                               :debug-name
-                               (or name (name-lambdalike thing))
-                               :ftype ftype))))))
+                               :debug-name name))))))
 
 (declaim (end-block))
 
@@ -1178,8 +1194,6 @@
                                     (source-name '.anonymous.)
                                     debug-name
                                     ftype)
-  (when (and (not debug-name) (eq '.anonymous. source-name))
-    (setf debug-name (name-lambdalike fun)))
   (destructuring-bind (decls &rest body)
       (if (eq (car fun) 'lambda-with-lexenv)
           (cdr fun)
@@ -1458,7 +1472,7 @@ is potentially harmful to any already-compiled callers using (SAFETY 0)."
 ;;; * a possibly empty list of dynamic extent arguments.
 ;;; The inline lambda will be NIL for a structure accessor, predicate, or copier
 ;;; since those can always be reconstructed from a defstruct description.
-(defun %compiler-defun (name compile-toplevel inline-lambda extra-info &optional specialized-xep)
+(defun %compiler-defun (name compile-toplevel inline-lambda extra-info &optional specialization)
   (cond (compile-toplevel
          (let ((defined-fun nil))
            (with-single-package-locked-error
@@ -1480,10 +1494,7 @@ is potentially harmful to any already-compiled callers using (SAFETY 0)."
                (hashset-insert names name)))))
 
   (become-defined-fun-name name)
-  (when specialized-xep
-    (setf (info :function :specialized-xep name) specialized-xep)
-    (let ((xep-name (list* 'sb-impl::specialized-xep name specialized-xep)))
-      (setf (info :function :type xep-name) (specifier-type `(function ,@specialized-xep))
-            (info :function :where-from xep-name) :declared)))
+  (when specialization
+    (set-fname-specialized-xep-name name `(specialized-xep ,name ,@specialization)))
 
   (values))

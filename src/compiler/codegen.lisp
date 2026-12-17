@@ -6,7 +6,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -48,8 +48,11 @@
 ;;; the size of the NAME'd SB in the currently compiled component.
 ;;; This is useful mainly for finding the size for allocating stack
 ;;; frames.
-(defun sb-allocated-size (name)
-  (finite-sb-current-size (sb-or-lose name)))
+(defmacro sb-allocated-size (name)
+  (declare (type (cons (eql quote) (cons symbol null)) name)) ;; used to be a function
+  `(fsb-current-size
+    (truly-the finite-sb
+               (svref *finite-sbs* ,(sb-index (sb-or-lose (second name)))))))
 
 ;;; the TN that is used to hold the number stack frame-pointer in
 ;;; VOP's function, or NIL if no number stack frame was allocated
@@ -218,7 +221,7 @@
       ;; depending on the number of boxed constants. We could reduce space
       ;; by storing one bit in the header indicating whether or not there
       ;; is a jump table. I don't think that's worth the trouble.
-      (emit section `(.lispword ,(1+ nwords)))
+      (emit section `(.lispwords (,(1+ nwords))))
       (when (plusp nwords)
         (setf (ir2-component-n-jump-table-entries ir2-component) nwords)
         (dolist (constant (jump-tables))
@@ -279,6 +282,13 @@
                               ;; Mark the loop as aligned by saving the IR1 block aligned.
                               (setf (loop-info cloop) 1block)
                               filler-pattern))))
+              (when alignp
+                ;; Don't align loops in &key processing, they are unlikely to benefit.
+                (let ((lambda (block-home-lambda 1block)))
+                  (when (and (functional-kind-eq lambda optional)
+                             (eq (optional-dispatch-more-entry (lambda-optional-dispatch lambda))
+                                 lambda))
+                    (setf alignp nil))))
               (setf filler-pattern :long-nop)
               (emit-block-header (block-label 1block)
                                  (ir2-block-%trampoline-label block)

@@ -619,7 +619,7 @@ Except see also BREAK-VICIOUS-METACIRCLE.  -- CSR, 2003-05-28
       (let ((cdc  (caching-dfun-cost gf))) ; fast
         (> cdc (dispatch-dfun-cost gf cdc))))))
 
-;;; According to comments in the original CMU CL version of PCL,
+;;; According to comments in the original CMUCL version of PCL,
 ;;; the cost LIMIT is important to cut off exponential growth for
 ;;; large numbers of gf methods and argument lists.
 (defun dispatch-dfun-cost (gf &optional limit)
@@ -1734,7 +1734,7 @@ Except see also BREAK-VICIOUS-METACIRCLE.  -- CSR, 2003-05-28
                  (when checker
                    (remove-methods checker))))
              ;; Save DFUN-STATE, so that COMPUTE-DISCRIMINATING-FUNCTION can
-             ;; access it, and so that it's there for eg. future cache updates.
+             ;; access it, and so that it's there for e.g. future cache updates.
              (set-dfun generic-function dfun cache info)
              (let ((dfun (if early-p
                              (or dfun (make-initial-dfun generic-function))

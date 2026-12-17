@@ -5,7 +5,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -68,7 +68,6 @@
 ;;; more possible representations.
 (defun tn-is-copy-of (tn)
   (declare (type tn tn))
-  (declare (inline subsetp))
   (let ((writes (tn-writes tn)))
     (and (eq (tn-kind tn) :normal)
          (not (tn-sc tn))               ; Not wired or restricted.
@@ -79,8 +78,9 @@
                   (and (or (not (tn-sc arg-tn))
                            (eq (tn-kind arg-tn) :constant))
                        (or
-                        (subsetp (primitive-type-scs (tn-primitive-type tn))
-                                 (primitive-type-scs (tn-primitive-type arg-tn)))
+                        ;; subsetp
+                        (zerop (logandc2 (primitive-type-scs-mask (tn-primitive-type tn))
+                                         (primitive-type-scs-mask (tn-primitive-type arg-tn))))
                         (let ((reads (tn-reads tn)))
                           ;; For moves to another moves the SC does
                           ;; not matter, the intermediate SC will
@@ -91,8 +91,8 @@
                                (eq (vop-name (tn-ref-vop reads)) 'move)
                                ;; Except for fixnums which may benifit from improved representation selection
                                ;; if there is a way to go through an any-reg "adapter"
-                               (not (memq sb-vm:any-reg-sc-number (primitive-type-scs (tn-primitive-type tn))))
-                               (not (memq sb-vm:any-reg-sc-number (primitive-type-scs (tn-primitive-type arg-tn)))))))
+                               (not (logbitp sb-vm:any-reg-sc-number (primitive-type-scs-mask (tn-primitive-type tn))))
+                               (not (logbitp sb-vm:any-reg-sc-number (primitive-type-scs-mask (tn-primitive-type arg-tn)))))))
                        (let ((leaf (tn-leaf tn)))
                          (or (not leaf)
                              (and
@@ -252,8 +252,13 @@
         ;; Kill any elements in IN that are copies of a TN we are clobbering.
         (do ((res-ref (vop-results vop) (tn-ref-across res-ref)))
             ((null res-ref))
-          (do-sset-elements (tn in)
-            (when (eq (tn-is-copy-of tn) (tn-ref-tn res-ref))
+          ;; DO-SSET-ELEMENTS no longer allows deleting the item you're looking at,
+          ;; because SSET-DELETE rearranges items instead of depositing tombstones.
+          (let ((to-delete nil))
+            (do-sset-elements (tn in)
+              (when (eq (tn-is-copy-of tn) (tn-ref-tn res-ref))
+                (push tn to-delete)))
+            (dolist (tn to-delete)
               (sset-delete tn in))))
         ;; If this VOP is a copy, add the copy TN to IN.
         (when this-copy (sset-adjoin this-copy in)))))

@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -42,7 +42,7 @@
         (print-symbol-with-prefix stream fun)
         (write-char #\/ stream)))))
 
-(defun dummy (&rest args) (error "Should not be called: ~S~%" args))
+(defun dummy (&rest args) (error "Should not be called: ~S" args))
 
 (defun make-fmt-control (string symbols)
   (let ((f (%make-fmt-control string symbols nil)))
@@ -72,28 +72,38 @@
     (write-char #\" s)))
 
 (defun format (destination control-string &rest format-arguments)
-  "Provides various facilities for formatting output.
-  CONTROL-STRING contains a string to be output, possibly with embedded
-  directives, which are flagged with the escape character \"~\". Directives
-  generally expand into additional text to be output, usually consuming one
-  or more of the FORMAT-ARGUMENTS in the process. A few useful directives
-  are:
-        ~A or ~nA   Prints one argument as if by PRINC
-        ~S or ~nS   Prints one argument as if by PRIN1
-        ~D or ~nD   Prints one argument as a decimal integer
-        ~%          Does a TERPRI
-        ~&          Does a FRESH-LINE
-  where n is the width of the field in which the object is printed.
+  "Produce formatted output.
 
-  DESTINATION controls where the result will go. If DESTINATION is T, then
-  the output is sent to the standard output stream. If it is NIL, then the
-  output is returned in a string as the value of the call. Otherwise,
-  DESTINATION must be a stream to which the output will be sent.
+  CONTROL-STRING contains a string to be output, possibly with
+  embedded directives, which are flagged with the escape character
+  `~`. Directives generally expand into additional text to be output,
+  usually consuming one or more of FORMAT-ARGUMENTS in the process. A
+  few useful directives are:
 
-  Example:   (FORMAT NIL \"The answer is ~D.\" 10) => \"The answer is 10.\"
+  - `~A` or `~nA` prints one argument as if by PRINC,
 
-  FORMAT has many additional capabilities not described here. Consult the
-  manual for details."
+  - `~S` or `~nS` prints one argument as if by PRIN1,
+
+  - `~D` or `~nD` prints one argument as a decimal integer,
+
+  - `~%` does a TERPRI,
+
+  - `~&` does a FRESH-LINE,
+
+  where `n` is the width of the field in which the object is printed.
+
+  DESTINATION controls where the result will go. If DESTINATION is T,
+  then the output is sent to the standard output stream. If it is NIL,
+  then the output is returned in a string as the value of the call.
+  Otherwise, DESTINATION must be a stream to which the output will be
+  sent.
+
+  Example:
+
+      (format nil \"The answer is ~D.\" 10) => \"The answer is 10.\"
+
+  FORMAT has many additional capabilities not described here. See the
+  ANSI specification."
   (declare (explicit-check)
            (dynamic-extent format-arguments))
   (etypecase destination
@@ -673,9 +683,9 @@
 ;;; errors. As for now, we let the user get away with it, and merely guarantee
 ;;; that at least one significant digit will appear.
 
-;;; Raymond Toy writes: The Hyperspec seems to say that the exponent
+;;; Raymond Toy writes: The HyperSpec seems to say that the exponent
 ;;; marker is always printed. Make it so. Also, the original version
-;;; causes errors when printing infinities or NaN's. The Hyperspec is
+;;; causes errors when printing infinities or NaN's. The HyperSpec is
 ;;; silent here, so let's just print out infinities and NaN's instead
 ;;; of causing an error.
 (defun format-exp-aux (stream number w d e k ovf pad marker atsign)
@@ -1045,8 +1055,9 @@
                 (t (if colonp
                        (null *outside-args*)
                        (null args)))))
-    (throw (if colonp 'up-up-and-out 'up-and-out)
-           args)))
+    (if colonp
+        (throw 'up-up-and-out *outside-args*)
+        (throw 'up-and-out args))))
 
 ;;;; format interpreters for iteration
 

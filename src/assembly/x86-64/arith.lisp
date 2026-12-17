@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -45,10 +45,10 @@
                                         (:translate ,fun)
                                         (:policy :safe)
                                         (:save-p t))
-                ((:arg x (descriptor-reg any-reg) rdx-offset)
-                 (:arg y (descriptor-reg any-reg) rdi-offset)
+                ((:arg x (descriptor-reg any-reg) (:lisp-reg 0))
+                 (:arg y (descriptor-reg any-reg) (:lisp-reg 1))
 
-                 (:res res (descriptor-reg any-reg) rdx-offset)
+                 (:res res (descriptor-reg any-reg) (:lisp-reg 0))
 
                  ;; + and - can make do with only 1 temp.
                  ;; RCX is always needed for lisp call.
@@ -60,17 +60,16 @@
                 (inst jmp :nz DO-STATIC-FUN)    ; no - do generic
 
                 ,@body
-                (inst clc) ; single-value return
                 (inst ret)
 
                 DO-STATIC-FUN
                 (tail-call-lisp-fun ',(symbolicate "TWO-ARG-" fun) 2))))
 
-  (define-generic-arith-routine (+ 10)
+  (define-generic-arith-routine (+ 30)
     (move res x)
     (inst add res y)
     (inst jmp :o BIGNUM)
-    (inst clc) (inst ret)
+    (inst ret)
     BIGNUM
     ;; Unbox the overflowed result, recovering the correct sign from
     ;; the carry flag, then re-box as a bignum.
@@ -79,11 +78,11 @@
       (inst sar res (1- n-fixnum-tag-bits)))
     (return-single-word-bignum res rcx res))
 
-  (define-generic-arith-routine (- 10)
+  (define-generic-arith-routine (- 30)
     (move res x)
     (inst sub res y)
     (inst jmp :o BIGNUM)
-    (inst clc) (inst ret)
+    (inst ret)
     BIGNUM
     ;; Unbox the overflowed result, recovering the correct sign from
     ;; the carry flag, then re-box as a bignum.
@@ -99,21 +98,21 @@
     (inst imul y)                    ; result in edx:eax
     (inst jmp :o BIGNUM)
     (move res rax)
-    (inst clc) (inst ret)
+    (inst ret)
 
     BIGNUM
-    (inst shrd rax x n-fixnum-tag-bits) ; high bits from edx
-    (inst sar x n-fixnum-tag-bits)      ; now shift edx too
+    (inst shrd rax rdx-tn n-fixnum-tag-bits) ; high bits from edx
+    (inst sar rdx-tn n-fixnum-tag-bits)      ; now shift edx too
 
-    (move rcx x)                   ; save high bits from cqo
+    (move rcx rdx-tn)              ; save high bits from cqo
     (inst cqo)                     ; edx:eax <- sign-extend of eax
-    (inst cmp x rcx)
+    (inst cmp rdx-tn rcx)
     (inst jmp :e SINGLE-WORD-BIGNUM)
 
     (emit-alloc-other nil thread-tn bignum-widetag (+ bignum-digits-offset 2) res)
     (storew rax res bignum-digits-offset other-pointer-lowtag)
     (storew rcx res (1+ bignum-digits-offset) other-pointer-lowtag)
-    (inst clc) (inst ret)
+    (inst ret)
 
     SINGLE-WORD-BIGNUM
     (return-single-word-bignum res res rax)))
@@ -121,13 +120,13 @@
 ;;;; negation
 
 (define-assembly-routine (generic-negate
-                          (:cost 10)
+                          (:cost 30)
                           (:return-style :full-call-no-return)
                           (:policy :safe)
                           (:translate %negate)
                           (:save-p t))
-                         ((:arg x (descriptor-reg any-reg) rdx-offset)
-                          (:res res (descriptor-reg any-reg) rdx-offset))
+                         ((:arg x (descriptor-reg any-reg) (:lisp-reg 0))
+                          (:res res (descriptor-reg any-reg) (:lisp-reg 0)))
   (inst test :byte x fixnum-tag-mask)
   (inst jmp :nz GENERIC)
   (move res x)
@@ -138,7 +137,7 @@
                                     (+ (ash code-constants-offset word-shift)
                                        (- other-pointer-lowtag)))
                         rip-tn))
-  (inst clc) (inst ret)
+  (inst ret)
   GENERIC
   (tail-call-lisp-fun '%negate 1))
 
@@ -154,8 +153,8 @@
                                         (:save-p t)
                                         (:conditional ,test)
                                         (:cost 10))
-                  ((:arg x (descriptor-reg any-reg) rdx-offset)
-                   (:arg y (descriptor-reg any-reg) rdi-offset)
+                  ((:arg x (descriptor-reg any-reg) (:lisp-reg 0))
+                   (:arg y (descriptor-reg any-reg) (:lisp-reg 1))
 
                    (:temp rcx unsigned-reg rcx-offset))
 
@@ -167,12 +166,23 @@
 
                 DO-STATIC-FUN
                 (call-lisp-fun ',static-fn 2)
-                ;; X now holds T or NIL corresponding to the answer but it needs
-                ;; to be returned as :L or :G in EFLAGS. We rely on address of T
-                ;; being less address of NIL (asserted above)
+                ;; X now holds T or NIL corresponding to the answer, but it needs to
+                ;; get returned in EFLAGS according to the stated :CONDITIONAL result.
+                ;; We rely on T having a lower memory address than NIL (asserted above).
+                ;;
+                ;; If doing a non-strict inequality test, the result of TWO-ARG-[<>]=
+                ;; is displaced by 1 from NIL because the math works out as follows:
+                ;; * for :LE, if X is T then 1+X is less-or-equal NIL
+                ;;            if X is NIL then 1+X is not less-or-equal NIL
+                ;; * for :GE, if X is T then NIL is greater-or-equal 1+X
+                ;;            if X is NIL then NIL is not greater-or-equal 1+X
+                ,@(when (member test '(:le :ge)) `((inst inc x)))
+
                 ,@(ecase test
-                    (:l `((inst cmp x null-tn)))
-                    (:g `((inst cmp null-tn x)))))))
+                    ((:l :le) `((inst cmp x null-tn)))
+                    ((:g :ge) `((inst cmp null-tn x)))))))
+  (define-cond-assem-rtn generic-<= <= two-arg-<= :le)
+  (define-cond-assem-rtn generic->= >= two-arg->= :ge)
   (define-cond-assem-rtn generic-< < two-arg-< :l)
   (define-cond-assem-rtn generic-> > two-arg-> :g))
 
@@ -182,8 +192,8 @@
                           (:save-p t)
                           (:conditional :e)
                           (:cost 10))
-                         ((:arg x (descriptor-reg any-reg) rdx-offset)
-                          (:arg y (descriptor-reg any-reg) rdi-offset)
+                         ((:arg x (descriptor-reg any-reg) (:lisp-reg 0))
+                          (:arg y (descriptor-reg any-reg) (:lisp-reg 1))
 
                           (:temp rcx unsigned-reg rcx-offset))
   (both-fixnum-p rcx x y)
@@ -263,7 +273,6 @@
       `(define-vop (,name)
          (:translate logcount)
          (:note ,(format nil "inline ~a logcount" arg-type))
-         (:policy :fast-safe)
          (:args (arg :scs (,arg-sc)))
          (:arg-types ,arg-type)
          (:results (result :scs (unsigned-reg)))
@@ -312,10 +321,60 @@
   (def-it positive-fixnum-count 12 any-reg positive-fixnum)
   (def-it signed-fixnum-count 13 any-reg fixnum :signed t))
 
+#-sb-assembling
+(define-vop (logcount/s128)
+  (:translate logcount)
+  (:args ((lo-x hi-x) :scs (signed-128-reg)))
+  (:arg-refs x-ref)
+  (:arg-types signed-byte-128)
+  (:results (result :scs (unsigned-reg) :from :load))
+  (:result-types positive-fixnum)
+  (:temporary (:sc unsigned-reg) tmp1)
+  (:temporary (:sc unsigned-reg :offset rdx-offset
+               :unused-if (memq :popcnt *backend-subfeatures*))
+              rdx)
+  (:vop-var vop)
+  (:generator 18
+    (let* ((unsignedp (csubtypep (tn-ref-type x-ref)
+                                 (specifier-type 'unsigned-byte)))
+           (lo (if unsignedp lo-x result))
+           (hi (if unsignedp hi-x tmp1)))
+      (unless unsignedp
+        (move tmp1 hi-x)
+        (inst sar tmp1 63)
+        (move result lo-x)
+        (inst xor result tmp1)
+        (inst xor tmp1 hi-x))
+      (flet ((popcnt ()
+               (cond (unsignedp
+                      (zeroize tmp1)
+                      (inst popcnt tmp1 hi)
+                      (zeroize result)
+                      (inst popcnt result lo))
+                     (t
+                      (inst popcnt tmp1 tmp1)
+                      (inst popcnt result result)))
+               (inst add :dword result tmp1)))
+        (if (memq :popcnt *backend-subfeatures*)
+            (popcnt)
+            (assemble ()
+              (test-cpu-feature cpu-has-popcnt)
+              (inst jmp :z slow)
+              (popcnt)
+              (inst jmp done)
+              slow
+              (move rdx hi)
+              (invoke-asm-routine 'call 'logcount vop)
+              (move tmp1 rdx :dword)
+              (move rdx lo)
+              (invoke-asm-routine 'call 'logcount vop)
+              (inst lea :dword result (ea rdx tmp1))
+              done))))))
+
 ;;; General case of EQL
 
 (defconstant cplx-dfloat-real-offs (+ (ash complex-double-float-real-slot word-shift)
-                                   (- other-pointer-lowtag)))
+                                      (- other-pointer-lowtag)))
 (defconstant cplx-dfloat-imag-offs (+ (ash complex-double-float-imag-slot word-shift)
                                    (- other-pointer-lowtag)))
 
@@ -499,12 +558,11 @@
                           (:translate eql)
                           ;; :safe would imply signaling an error
                           ;; if the args are not integer, which this doesn't.
-                          (:policy :fast-safe)
                           (:conditional :e)
                           (:cost 10)
                           (:arg-types (:or integer bignum) *))
-                         ((:arg x (descriptor-reg) rdx-offset)
-                          (:arg y (descriptor-reg any-reg) rdi-offset)
+                         ((:arg x (descriptor-reg) (:lisp-reg 0))
+                          (:arg y (descriptor-reg any-reg) (:lisp-reg 1))
                           (:temp rcx unsigned-reg rcx-offset)
                           (:temp rax unsigned-reg rax-offset))
   (inst cmp x y)

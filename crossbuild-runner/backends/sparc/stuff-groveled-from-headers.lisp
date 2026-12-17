@@ -21,28 +21,11 @@
 (defconstant pollerr 8) ; #x8
 (define-alien-type nfds-t (unsigned 32))
 ;;; types, types, types
-(define-alien-type clock-t (signed 32))
-(define-alien-type dev-t (unsigned 32))
-(define-alien-type gid-t (unsigned 32))
-(define-alien-type ino-t (unsigned 32))
 (define-alien-type mode-t (unsigned 32))
-(define-alien-type nlink-t (unsigned 32))
 (define-alien-type off-t (signed 32))
 (define-alien-type size-t (unsigned 32))
 (define-alien-type ssize-t (signed 32))
 (define-alien-type time-t (signed 32))
-(define-alien-type suseconds-t (signed 32))
-(define-alien-type uid-t (unsigned 32))
-;; Types in src/runtime/wrap.h. See that file for explantion.
-;; Don't use these types for anything other than the stat wrapper.
-(define-alien-type wst-ino-t (unsigned 32))
-(define-alien-type wst-dev-t (unsigned 32))
-(define-alien-type wst-off-t (signed 32))
-(define-alien-type wst-blksize-t (signed 32))
-(define-alien-type wst-blkcnt-t (signed 32))
-(define-alien-type wst-nlink-t (unsigned 32))
-(define-alien-type wst-uid-t (unsigned 32))
-(define-alien-type wst-gid-t (unsigned 32))
 
 ;;; fcntl.h (or unistd.h on OpenBSD and NetBSD)
 (defconstant r_ok 4) ; #x4
@@ -54,7 +37,6 @@
 (defconstant o_rdonly 0) ; #x0
 (defconstant o_wronly 1) ; #x1
 (defconstant o_rdwr 2) ; #x2
-(defconstant o_accmode 6291459) ; #x600003
 (defconstant o_creat 256) ; #x100
 (defconstant o_excl 1024) ; #x400
 (defconstant o_noctty 2048) ; #x800
@@ -87,9 +69,6 @@
 (defconstant wcontinued 8) ; #x8
 (defconstant wnohang 64) ; #x40
 (defconstant wuntraced 4) ; #x4
-
-;;; various ioctl(2) flags
-(defconstant tiocgpgrp 29716) ; #x7414
 
 ;;; signals
 (defconstant sizeof-sigset_t 16) ; #x10
@@ -156,12 +135,3 @@
 
 (defconstant sizeof-timespec 8) ; #x8
 (defconstant sizeof-timeval 8) ; #x8
-
-(in-package "SB-KERNEL")
-
-;;; GENCGC related
-(define-alien-type page-index-t (signed 32))
-(define-alien-type generation-index-t (signed 8))
-
-;;; Our runtime types
-(define-alien-type os-vm-size-t (unsigned 32))

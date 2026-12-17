@@ -1,7 +1,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -117,7 +117,7 @@
           (let ((symbol (sap-ref-lispobj symbolmap (ash i -1))))
             ;; If no symbol, the index is unused (or else there's an unavoidable race)
             (unless (= (get-lisp-obj-address symbol) sb-vm:no-tls-value-marker)
-              (setf (sap-ref-lispobj (sb-thread:current-thread-sap) i) symbol)))))))
+              (setf (sap-ref-lispobj (current-thread-sap) i) symbol)))))))
   thread)
 
 (eval-when (:compile-toplevel)

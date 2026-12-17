@@ -1,12 +1,18 @@
 /*
- * C half of code-component allocator for Lisp with gencgc.
+ * This file contains:
+ *  - System startup-time allocation of spaces.
+ *  - Thread structure allocator.
+ *  - C half of the fallback allocation paths for the Lisp bump allocator.
+ *  - Code-component allocator for Lisp with gencgc.
+ *  - Support routines for the precise consing profiler.
+ *  - And various and sundry other helper routines.
  */
 
 /*
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -22,6 +28,84 @@
 #include "arch.h" // why is this where funcall2 is declared???
 #include "genesis/symbol.h"
 #include "code.h"
+
+/* To the curious reader, I wanted to know the trajectory that development
+ * proceeded down such that SBCL ended up with a "validate.c" file
+ * containing a validate() function which is the indirect progenitor
+ * of the allocate_hardwired_spaces() function below.
+ * It goes something like this: SBCL took validate() from CMUCL which
+ * took it from SPICE Lisp which ran on the PERQ workstation under
+ * CMU's Accent OS.
+ *
+ * The Accent API to obtain memory was ValidateMemory, documented thusly in [1]:
+ *   "ValidateMemory marks a given part of a process address space as valid.
+ *    References to data in this area will succeed and initial reads will return zero."
+ * And it even has MAP_FIXED semantics!
+ *   "Note that ValidateMemory will still return success, even if you have
+ *    previously validated the same space. Using ValidateMemory to validate
+ *    existing addresses may cause the content of those addresses to be overwritten."
+ *
+ * When CMU designed Mach, they changed Validate/Invalidate into
+ * vm_allocate and vm_deallocate, however confusingly CMUCL kept the
+ * user-application names as os_validate and os_invalidate which were
+ * calls to the renamed kernel interfaces.
+ *
+ * More historical tidbits can be found in
+ *  [1] https://bitsavers.trailing-edge.com/pdf/perq/accent_S5/Accent_PgmrsManual_1984/08_AccentKernelInterface.pdf
+ *  [2] https://bitsavers.trailing-edge.com/pdf/perq/accent_lisp/Accent_LISP_System_Interface_198409.pdf
+ *  [3] http://reports-archive.adm.cs.cmu.edu/anon/itc/CMU-ITC-028.pdf
+ *
+ * Page 68 of [2] shows that Lisp could directly call the OS as in their example:
+ *   (defconstant memory-size 1024 "Amount of Memory (in bytes) we validate.")
+ *   (defun memory1 ()
+ *     (multiple-value-bind (gr addr) (validatememory kernelport 0 memory-size -1)
+ *       ...))
+ * and that "validate" was well-entrenched into their jargon.
+ *
+ * And citation [3] says in its paragraph 2.3:
+ *   "Malloc and free are used to allocate space. Lower level notions
+ *    like Unix's sbrk or Accent's ValidateMemory underly [sic] them"
+ */
+bool allocate_hardwired_spaces(bool hard_failp)
+{
+    struct {
+        uword_t start;
+        unsigned size;
+        int id;
+    } preinit_spaces[] = {
+        // x86-64 never needs read-only-space to be preallocated
+#ifndef LISP_FEATURE_X86_64
+        { READ_ONLY_SPACE_START, READ_ONLY_SPACE_SIZE, READ_ONLY_CORE_SPACE_ID },
+#endif
+        // Alien linkage space is preallocated only if not relocatable
+#if !(defined LISP_FEATURE_X86_64 || defined LISP_FEATURE_IMMOBILE_SPACE)
+        { ALIEN_LINKAGE_SPACE_START, ALIEN_LINKAGE_SPACE_SIZE, ALIEN_LINKAGE_TABLE_CORE_SPACE_ID },
+#endif
+#ifndef LISP_FEATURE_RELOCATABLE_STATIC_SPACE
+        { STATIC_SPACE_START, STATIC_SPACE_SIZE, STATIC_CORE_SPACE_ID },
+#endif
+#ifdef LISP_FEATURE_DARWIN_JIT
+        { STATIC_CODE_SPACE_START, STATIC_CODE_SPACE_SIZE, STATIC_CODE_CORE_SPACE_ID },
+#endif
+    };
+    int i;
+    int n_spaces = sizeof preinit_spaces / sizeof preinit_spaces[0];
+    for (i = 0; i< n_spaces; ++i) {
+        if (!preinit_spaces[i].size) continue;
+        if (os_alloc_gc_space(preinit_spaces[i].id,
+                              NOT_MOVABLE,
+                              (os_vm_address_t)preinit_spaces[i].start,
+                              preinit_spaces[i].size)) continue;
+        if (!hard_failp) return 0; // soft fail. Try again after disabling ASLR
+        fprintf(stderr,
+                "failed to allocate %lu bytes at %p\n",
+                (long unsigned)preinit_spaces[i].size, (void*)preinit_spaces[i].start);
+        fprintf(stderr,
+                "(hint: Try \"ulimit -a\"; maybe you should increase memory limits.)\n");
+        exit(1);
+    }
+    return 1;
+}
 
 lispobj* atomic_bump_static_space_free_ptr(int nbytes)
 {
@@ -568,9 +652,8 @@ void gc_heap_exhausted_error_or_lose (sword_t available, sword_t requested)
 
 /* As a helpful reminder of how this calculation arises, the summands should
  * correspond, in the correct order, to the picture below */
-#define THREAD_STRUCT_SIZE \
-  (THREAD_ALIGNMENT_BYTES + \
-   thread_control_stack_size + BINDING_STACK_SIZE + ALIEN_STACK_SIZE + \
+#define THREAD_STRUCT_SIZE(control_stack_size) \
+  (control_stack_size + BINDING_STACK_SIZE + ALIEN_STACK_SIZE + \
    THREAD_CSP_PAGE_SIZE + dynamic_values_bytes + \
    sizeof (struct extra_thread_data) + ALT_STACK_SIZE)
 
@@ -581,13 +664,10 @@ void gc_heap_exhausted_error_or_lose (sword_t available, sword_t requested)
  * The allocated memory will be laid out as depicted below.
  * Left-to-right is in order of lowest to highest address:
  *
- *      ______ spaces as obtained from OS
- *     /   ___ aligned_spaces
- *    /   /
- *  (0) (1)       (2)       (3)       (4)    (5)          (6)
- *   |   | CONTROL | BINDING |  ALIEN  | Trap | thread     |          |
- *   |   |  STACK  |  STACK  |  STACK  | page | structure  | altstack |
- *   |...|------------------------------------------------------------|
+ *      (1)       (2)       (3)       (4)    (5)          (6)
+ *       | CONTROL | BINDING |  ALIEN  | Trap | thread     |          |
+ *       |  STACK  |  STACK  |  STACK  | page | structure  | altstack |
+ *       |------------------------------------------------------------|
  *          2MiB       1MiB     1MiB               (*)         (**)
  *
  *  |              Lisp TLS             |   (**) altstack         |
@@ -601,11 +681,11 @@ void gc_heap_exhausted_error_or_lose (sword_t available, sword_t requested)
  *   (1) = control stack start. default size shown
  *   (2) = binding stack start. size = BINDING_STACK_SIZE
  *   (3) = alien stack start.   size = ALIEN_STACK_SIZE
- *   (4) = C safepoint page.    size = BACKEND_PAGE_BYTES or 0
+ *   (4) = C safepoint page.    size = THREAD_CSP_PAGE_SIZE (0 or 1 page)
  *   (5) = per_thread_data.     size = TLS_SIZE words
  *   (6) = arbitrarily-sized "extra" data and signal stack.
  *
- *   (0) and (1) may coincide; (4) and (5) may coincide
+ *   (4) and (5) may coincide
  *
  *   - Lisp TLS overlaps 'struct thread' so that the first N (~30) words
  *     have preassigned TLS indices.
@@ -618,11 +698,12 @@ void gc_heap_exhausted_error_or_lose (sword_t available, sword_t requested)
  */
 
 struct thread *
-alloc_thread_struct(void* spaces) {
+alloc_thread_struct(void* spaces, unsigned int control_stack_size) {
     /* Allocate the thread structure in one fell swoop as there is no way to recover
-     * from failing to obtain contiguous memory. Note that the OS may have a smaller
-     * alignment granularity than BACKEND_PAGE_BYTES so we may have to adjust the
-     * result to make it conform to our guard page alignment requirement. */
+     * from failing to obtain contiguous memory. */
+    gc_assert(IS_ALIGNED(control_stack_size, os_reported_page_size));
+    gc_assert(IS_ALIGNED(BINDING_STACK_SIZE, os_reported_page_size));
+    gc_assert(IS_ALIGNED(ALIEN_STACK_SIZE, os_reported_page_size));
     bool is_recycled = 0;
     if (spaces) {
         // If reusing memory from a previously exited thread, start by removing
@@ -633,13 +714,10 @@ alloc_thread_struct(void* spaces) {
         is_recycled = 1;
     } else {
         spaces = os_alloc_gc_space(THREAD_STRUCT_CORE_SPACE_ID, MOVABLE,
-                                   NULL, THREAD_STRUCT_SIZE);
+                                   NULL, THREAD_STRUCT_SIZE(control_stack_size));
         if (!spaces) return NULL;
     }
-    /* Aligning up is safe as THREAD_STRUCT_SIZE has
-     * THREAD_ALIGNMENT_BYTES padding. */
-    char *aligned_spaces = PTR_ALIGN_UP(spaces, THREAD_ALIGNMENT_BYTES);
-    char* csp_page = aligned_spaces + thread_control_stack_size +
+    char* csp_page = (char*)spaces + control_stack_size +
                      BINDING_STACK_SIZE + ALIEN_STACK_SIZE;
 
     // Refer to the ASCII art in the block comment above
@@ -662,13 +740,23 @@ alloc_thread_struct(void* spaces) {
     __attribute((unused)) lispobj* tls = (lispobj*)th;
 
     th->os_address = spaces;
-    th->control_stack_start = (lispobj*)aligned_spaces;
+    th->control_stack_start = (lispobj*)spaces;
     th->binding_stack_start=
-        (lispobj*)((char*)th->control_stack_start+thread_control_stack_size);
+        (lispobj*)((char*)th->control_stack_start+control_stack_size);
     th->control_stack_end = th->binding_stack_start;
 
     if (is_recycled) {
-#if GENCGC_IS_PRECISE
+#ifdef LISP_FEATURE_LINUX
+    /* Regardless of GC preciseness, if we can blast the whole range with one syscall,
+     * it's better than memset() - it releases physical pages to the OS, clears stale
+     * conservative roots across all three stacks, and lets us accurately track stack
+     * high-water marks via mincore() or /proc/self/pagemap (PM_PRESENT) no matter
+     * whether this is recycled memory. See also os_alloc_gc_space where we advised
+     * NOHUGEPAGE - that advice survives across this call because the flag bits
+     * on the VMA remain, while this only discards pages */
+        if (madvise(spaces, csp_page - (char*)spaces, MADV_DONTNEED) != 0)
+            lose("madvise failed");
+#elif GENCGC_IS_PRECISE
     /* Clear the entire control stack. Without this I was able to induce a GC failure
      * in a test which hammered on thread creation for hours. The control stack is
      * scavenged before the heap, so a stale word could point to the start (or middle)
@@ -681,8 +769,8 @@ alloc_thread_struct(void* spaces) {
      * and checks if the next is nonzero, looping again if it isn't.
      * There's no reason not to be exactly right here instead of probably right */
         memset((char*)th->control_stack_start, 0,
-               // take off 2 pages because of the soft and hard guard pages
-               thread_control_stack_size - 2*os_vm_page_size);
+               // take off the soft and hard guard pages
+               THREAD_CONTROL_STACK_SIZE(th) - os_vm_page_size - os_reported_page_size);
 #else
     /* This is a little wasteful of cycles to pre-zero the pthread overhead (which in glibc
      * resides at the highest stack addresses) comprising about 5kb, below which is the lisp
@@ -698,6 +786,19 @@ alloc_thread_struct(void* spaces) {
     th->state_word.binding_stack_guard_page_protected = 1;
     th->alien_stack_start=
         (lispobj*)((char*)th->binding_stack_start+BINDING_STACK_SIZE);
+    if (!is_recycled) {
+#if !(defined LISP_FEATURE_WIN32 && defined LISP_FEATURE_C_STACK_IS_CONTROL_STACK)
+        // A thread with no control stack here will run on some other stack
+        if (control_stack_size) {
+            protect_control_stack_hard_guard_page(1, th);
+            protect_control_stack_guard_page(1, th);
+        }
+#endif
+        protect_binding_stack_hard_guard_page(1, th);
+        protect_alien_stack_hard_guard_page(1, th);
+        protect_binding_stack_guard_page(1, th);
+        protect_alien_stack_guard_page(1, th);
+    }
     set_binding_stack_pointer(th,th->binding_stack_start);
     th->this = th;
     th->os_thread = 0;
@@ -765,11 +866,11 @@ alloc_thread_struct(void* spaces) {
      * we use the appropriate SymbolValue macros to access any of the
      * variable quantities from the C runtime.  It's not quite OAOOM,
      * it just feels like it */
-    SetSymbolValue(BINDING_STACK_START,(lispobj)th->binding_stack_start,th);
-    SetSymbolValue(CONTROL_STACK_START,(lispobj)th->control_stack_start,th);
-    SetSymbolValue(CONTROL_STACK_END,(lispobj)th->control_stack_end,th);
+    SYMBOL(BINDING_STACK_START)->value = (lispobj)th->binding_stack_start;
+    SYMBOL(CONTROL_STACK_START)->value = (lispobj)th->control_stack_start;
+    SYMBOL(CONTROL_STACK_END)->value = (lispobj)th->control_stack_end;
 #if defined(LISP_FEATURE_X86) || defined (LISP_FEATURE_X86_64)
-    SetSymbolValue(ALIEN_STACK_POINTER,(lispobj)th->alien_stack_pointer,th);
+    SYMBOL(ALIEN_STACK_POINTER)->value = (lispobj)th->alien_stack_pointer;
 #endif
 #endif
 #ifndef LISP_FEATURE_C_STACK_IS_CONTROL_STACK
@@ -780,7 +881,7 @@ alloc_thread_struct(void* spaces) {
 #if defined LISP_FEATURE_PPC64
     /* Storing a 0 into code coverage mark bytes or GC card mark bytes
      * can be done from the low byte of the thread base register.
-     * The thread alignment is BACKEND_PAGE_BYTES (from thread.h), but seeing as this is
+     * The thread alignment is os_reported_page_size, but seeing as this is
      * a similar-but-different requirement, it pays to double-check */
     if ((lispobj)th & 0xFF) lose("Thread struct not at least 256-byte-aligned");
 #endif
@@ -801,18 +902,25 @@ alloc_thread_struct(void* spaces) {
 #if defined(LISP_FEATURE_WIN32)
     int i;
     for (i = 0; i<NUM_PRIVATE_EVENTS; ++i)
-        thread_private_events(th,i) = CreateEvent(NULL,FALSE,FALSE,NULL);
-    thread_extra_data(th)->synchronous_io_handle_and_flag = 0;
+        extra_data->private_events[i] = CreateEvent(NULL,FALSE,FALSE,NULL);
+    extra_data->synchronous_io_handle_and_flag = 0;
+    extra_data->waiting_in_select = 0;
+    extra_data->wake_read = INVALID_SOCKET;
 #endif
-    th->stepping = 0;
     return th;
+}
+
+void* calc_altstack_end(struct thread* thread) {
+    return (char*)thread + dynamic_values_bytes
+        + sizeof (struct extra_thread_data) + ALT_STACK_SIZE;
 }
 
 void free_thread_struct(struct thread *th)
 {
     struct extra_thread_data *extra_data = thread_extra_data(th);
     if (extra_data->arena_savearea) free(extra_data->arena_savearea);
-    os_deallocate((os_vm_address_t) th->os_address, THREAD_STRUCT_SIZE);
+    os_deallocate((os_vm_address_t) th->os_address,
+                  (char*)calc_altstack_end(th) - (char*)th->os_address);
 }
 
 #ifdef LISP_FEATURE_UNIX
@@ -828,6 +936,3 @@ on_altstack_p(struct thread *th, void *esp)
     return start <= esp && esp < end;
 }
 #endif
-void* calc_altstack_end(struct thread* thread) {
-    return (char*)thread->os_address + THREAD_STRUCT_SIZE;
-}

@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -149,8 +149,9 @@
                               *universal-type*)))
     (push-in tn-next res (ir2-component-wired-tns component))
     res))
-(defun sb-vm::make-wired-tn* (prim-type-name scn offset)
-  (make-wired-tn (primitive-type-or-lose prim-type-name) scn offset))
+
+(defmacro sb-vm::make-wired-tn* (prim-type-name scn offset)
+  `(make-wired-tn (primitive-type-or-lose ,prim-type-name) ,scn ,offset))
 
 ;;; Create a packed TN restricted to the SC with number SCN. Ptype is as
 ;;; for MAKE-WIRED-TN.
@@ -324,7 +325,7 @@
          (res (make-tn 0
                        :constant
                        *backend-t-primitive-type*
-                       (svref *backend-sc-numbers* sb-vm:constant-sc-number)))
+                       (sc-or-lose 'sb-vm::constant)))
          (constants (ir2-component-constants component)))
     (setf (tn-type res) *universal-type*)
     (do ((i 1 (1+ i)))
@@ -404,6 +405,23 @@
         (setf (tn-ref-across prev) more)
         first)
       more))
+
+(defun reference-two-tn-lists (tns1 tns2 write-p)
+  (declare (list tns1 tns2) (type boolean write-p))
+  (if tns1
+      (let* ((first (reference-tn (first tns1) write-p))
+             (prev first))
+        (dolist (tn (rest tns1))
+          (let ((res (reference-tn tn write-p)))
+            (setf (tn-ref-across prev) res)
+            (setq prev res)))
+        (dolist (tn tns2)
+          (let ((res (reference-tn tn write-p)))
+            (setf (tn-ref-across prev) res)
+            (setq prev res)))
+        (setf (tn-ref-across prev) nil)
+        first)
+      (reference-tn-list tns2 write-p)))
 
 ;;; Copy the tn-ref-type of the TNs.
 (defun reference-tn-ref-list (tn-refs write-p &optional more)
@@ -595,20 +613,109 @@
   (let ((sc (tn-sc tn)))
     (unless (and (not (sc-save-p sc))
                  (eq (sb-kind (sc-sb sc)) :unbounded))
-      (dolist (alt (sc-alternate-scs sc)
-                   (error "SC ~S has no :UNBOUNDED :SAVE-P NIL alternate SC."
-                          (sc-name sc)))
-        (when (and (not (sc-save-p alt))
-                   (eq (sb-kind (sc-sb alt)) :unbounded))
-          (cond #-fp-and-pc-standard-save
-                ((let ((save-tn (tn-save-tn tn)))
-                   (when (and save-tn (eq (tn-kind save-tn) :specified-save))
-                     (setf (tn-offset tn) (tn-offset save-tn)
-                           (tn-sc tn) (tn-sc save-tn))
-                     t)))
-                (t
-                 (setf (tn-sc tn) alt)))
+      (let ((alt (the storage-class (sc-unbounded-alternate-sc sc))))
+        (cond #-fp-and-pc-standard-save
+              ((let ((save-tn (tn-save-tn tn)))
+                 (when (and save-tn (eq (tn-kind save-tn) :specified-save))
+                   (setf (tn-offset tn) (tn-offset save-tn)
+                         (tn-sc tn) (tn-sc save-tn))
+                   t)))
+              (t
+               (setf (tn-sc tn) alt)))))))
 
-          (return)))))
-  (values))
-
+(defun template-tagging (vop-info specified)
+  (let ((arg-positions (loop with i = 0
+                             for type in (vop-info-arg-types vop-info)
+                             unless (typep type '(cons (eql :constant)))
+                             collect i
+                             do (incf i)))
+        (arg-tags 0)
+        (result-tags 0)
+        (manual-tag (consp specified)))
+    (when (consp specified)
+      (destructuring-bind (args &optional results) specified
+        (loop for i in arg-positions
+              for tag in args
+              do (setf (ldb (byte 2 (* i 2)) arg-tags)
+                       (ecase tag
+                         (:tagged 1)
+                         (:untagged 2)
+                         ((nil)
+                          0))))
+        (loop for i from 0
+              for tag in results
+              do (setf (ldb (byte 2 (* i 2)) result-tags)
+                       (ecase tag
+                         (:tagged 1)
+                         (:untagged 2)
+                         ((nil)
+                          0)))))
+      (setf specified nil))
+    (let ((untagged 1)
+          (tagged 1)
+          (related (vop-info-related-args vop-info))
+          args
+          results)
+      (flet ((combine ()
+               (cond ((zerop (logxor tagged untagged))
+                      nil)
+                     ((zerop untagged)
+                      :tagged)
+                     (t
+                      :untagged))))
+        (loop for costs in (vop-info-arg-costs vop-info)
+              for i in arg-positions
+              when (logbitp i related)
+              do (let ((untag (or (eql (svref costs sb-vm:signed-reg-sc-number) 0)
+                                  (eql (svref costs sb-vm:unsigned-reg-sc-number) 0)
+                                  #+(or x86-64 arm64)
+                                  (eql (svref costs sb-vm::signed-128-reg-sc-number) 0)))
+                       (tag (or (eql (svref costs sb-vm:any-reg-sc-number) 0)
+                                (eql (svref costs sb-vm:descriptor-reg-sc-number) 0))))
+                   (unless (and tag untag)
+                     (when untag
+                       (setf tagged 0))
+                     (when tag
+                       (setf untagged 0)))
+                   (unless manual-tag
+                     (setf (ldb (byte 2 (* i 2)) arg-tags)
+                           (cond ((and tag untag)
+                                  0)
+                                 (tag
+                                  1)
+                                 (2))))))
+        (setf args (combine))
+        (setf untagged 1
+              tagged 1)
+        (loop for i from 0
+              for costs in (vop-info-result-costs vop-info)
+              do
+              (let ((untag (or (eql (svref costs sb-vm:signed-reg-sc-number) 0)
+                               (eql (svref costs sb-vm:unsigned-reg-sc-number) 0)
+                               #+(or x86-64 arm64)
+                               (eql (svref costs sb-vm::signed-128-reg-sc-number) 0)))
+                    (tag (or (eql (svref costs sb-vm:any-reg-sc-number) 0)
+                             (eql (svref costs sb-vm:descriptor-reg-sc-number) 0))))
+                (when untag
+                  (setf tagged 0))
+                (when tag
+                  (setf untagged 0))
+                (unless manual-tag
+                  (setf (ldb (byte 2 (* i 2)) result-tags)
+                        (cond ((and tag untag)
+                               0)
+                              (tag
+                               1)
+                              (2))))))
+        (setf (vop-info-arg-tags vop-info) arg-tags
+              (vop-info-result-tags vop-info) result-tags)
+        (cond (specified)
+              (t
+               (setf results (combine))
+               (setf specified
+                     (cond ((eq args results)
+                            args)
+                           ((not args)
+                            results)
+                           ((not results)
+                            args)))))))))

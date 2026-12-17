@@ -5,14 +5,14 @@
 
 (defun clear-coverage ()
   "Clear all files from the coverage database. The files will be re-entered
-into the database when the FASL files (produced by compiling
+into the database when the fasl files (produced by compiling
 STORE-COVERAGE-DATA optimization policy set to 3) are loaded again into the
 image."
   (clrhash (code-coverage-hashtable))
   (setf (cdr *code-coverage-info*) nil))
 
 (defun save-coverage ()
-  "Returns an opaque representation of the current code coverage state.
+  "Return an opaque representation of the current code coverage state.
 The only operation that may be done on the state is passing it to
 RESTORE-COVERAGE. The representation is guaranteed to be readably printable.
 A representation that has been printed and read back will work identically
@@ -102,11 +102,11 @@ If DIRECTORY does not exist, it will be created. The main report will be
 printed to the file cover-index.html. The external format of the source
 files can be specified with the EXTERNAL-FORMAT parameter.
 
-If the keyword argument FORM-MODE has the value :CAR, the annotations in
-the coverage report will be placed on the CARs of any cons-forms, while if
-it has the value :WHOLE the whole form will be annotated (the default).
-The former mode shows explicitly which forms were instrumented, while the
-latter mode is generally easier to read.
+If the keyword argument :FORM-MODE has the value :CAR, the annotations
+in the coverage report will be placed on the CARs of any cons-forms,
+while if it has the value :WHOLE the whole form will be annotated (the
+default). The former mode shows explicitly which forms were
+instrumented, while the latter mode is generally easier to read.
 
 The keyword argument IF-MATCHES should be a designator for a function
 of one argument, called for the namestring of each file with code

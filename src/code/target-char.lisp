@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -214,15 +214,15 @@
 ;;; Primary composition information is stored in a hash table local to
 ;;; PRIMARY-COMPOSITION, with (+ (ash codepoint1 21) codepoint2) as
 ;;; keys and the composition as the value
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (sb-c:defknown misc-index (character) (integer 0 #.(- (length sb-unicode::+character-misc-database+) +misc-width+))
+      (sb-c:foldable sb-c:flushable sb-c::no-verify-arg-count)
+    :overwrite-fndb-silently t))
 
 (defun misc-index (char)
   (misc-index-from-char-code (char-code char)
                              sb-unicode::+character-high-pages+
                              sb-unicode::+character-low-pages+))
-
-(aver (csubtypep (global-ftype 'misc-index)
-                 (specifier-type '(sfunction (t) (unsigned-byte 16)))))
-(proclaim `(ftype ,(type-specifier (global-ftype 'misc-index)) misc-index))
 
 (declaim (ftype (sfunction (t) (unsigned-byte 8)) ucd-general-category)
          (inline ucd-general-category))
@@ -439,9 +439,15 @@ is either numeric or alphabetic."
            nil)
           #+sb-unicode
           (t
-           (with-case-info (c1 index cases)
-             (or (= (aref cases index) (char-code c2)) ;; lower case
-                 (= (aref cases (1+ index)) (char-code c2))))))))
+           (with-case-info (c1 index1 cases1)
+             (let ((lower1 (aref cases1 index1)))
+               (or (= lower1 (char-code c2))
+                   (= (aref cases1 (1+ index1)) (char-code c2))
+                   ;; For something like #\LATIN_CAPITAL_LETTER_D_WITH_SMALL_LETTER_Z
+                   ;; uppercase and lowercase do not match the character itslef.
+                   (and (plusp lower1)
+                        (with-case-info (c2 index2 cases2)
+                          (= lower1 (aref cases2 index2)))))))))))
 
 ;;; There are transforms on two-arg-char-equal, don't make it inlinable itself.
 (defun two-arg-char-equal (c1 c2)
@@ -528,7 +534,7 @@ Case is ignored." t))
   "If char is a digit in the specified radix, returns the fixnum for which
 that digit stands, else returns NIL."
   (let ((code (char-code char)))
-    (if (<= code 1632) ;; (loop for code from 127 when (digit-char-p (code-char code)) return code)
+    (if (< code 1632) ;; (loop for code from 127 when (digit-char-p (code-char code)) return code)
         (let ((weight (- code 48)))
           (cond ((minusp weight) nil)
                 ((<= radix 10.)

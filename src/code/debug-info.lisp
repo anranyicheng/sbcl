@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -31,14 +31,22 @@
 ;;;    SC-Offset of primary location (as var-length integer)
 ;;;    [If has save SC, SC-OFFSET of save location (as var-length integer)]
 
-(defconstant compiled-debug-var-uninterned             #b00000001)
+(defconstant compiled-debug-var-uninterned             #b00000001) ;; if -packaged then package-id is stored
 (defconstant compiled-debug-var-packaged               #b00000010)
 (defconstant compiled-debug-var-environment-live       #b00000100)
 (defconstant compiled-debug-var-save-loc-p             #b00001000)
-(defconstant compiled-debug-var-same-name-p            #b00010000)
-(defconstant compiled-debug-var-minimal-p              #b00100000)
-(defconstant compiled-debug-var-deleted-p              #b01000000)
+(defconstant compiled-debug-var-same-name-p            #b00010000) ;; if -packaged => -same-package-p
+(defconstant compiled-debug-common-name-p              #b00100000)
+(defconstant compiled-debug-var-deleted-p              #b01000000) ;; if !-same-name-p => -context-symbol
 (defconstant compiled-debug-var-indirect-p             #b10000000)
+
+(defglobal *common-var-names*
+    #("EXPR" "STREAM" "VALUE" ".DEFAULTING-TEMP." "OBJECT" "KEY" "I" "NAME" "X" "VAL" "TYPE" "INDEX" "A" "STRING" "START" "END" "ARGS" "Y" ".NEXT-METHOD-CALL."
+      "B" "FORMAT-ARG1" "DATA" "RESULT" "ARG" "NEW-VALUE" "COUNT" "BODY" "FORM" "S" "V" "INSTANCE" "N" "FUN" "VAR" "LENGTH" "LIST" "OFFSET" "INPUT" "FORMAT"
+      "ITEM" "ARRAY" "N-SUPPLIED-0" ".PV." "CLASS" "CLASSOID-CELL" "SOURCE" "SIZE" "VECTOR" "SYMBOL" ".REST-ARG." "MODE" "TEST" "CHAR" ".ARG1." "ELEMENT" "THING"
+      "CODE" "PARENT" "SEQ" "FORMAT-ARG3" "STR" "RES" "NEW"))
+
+(declaim (type (simple-vector 63) *common-var-names*))
 
 ;;;; compiled debug blocks
 ;;;;
@@ -56,28 +64,30 @@
 ;;;;    ...more <kind, delta, top level form offset, form-number, live-set>
 ;;;;       tuples...
 
-(defconstant-eqx compiled-debug-block-nsucc-shift 1 #'equalp)
-(defconstant compiled-debug-block-elsewhere-p #b1)
-
-(defconstant-eqx compiled-code-location-kind-byte (byte 3 0) #'equalp)
+(defconstant-eqx compiled-code-location-kind-byte (byte 4 0) #'equalp)
 (defconstant-eqx +compiled-code-location-kinds+
-    #(:unknown-return :known-return :internal-error :non-local-exit
-      :block-start :call-site :single-value-return :non-local-entry)
+    #(:unknown-return :tail-call-site :internal-error :non-local-exit
+      :block-start :call-site :single-value-return :non-local-entry
+      :known-return :local-call-site :assembly-call-site
+      :elsewhere) ;; first elsewhere location, which is also :internal-error
   #'equalp)
 
-(eval-when (:compile-toplevel)
-  (assert (<= (integer-length (1- (length +compiled-code-location-kinds+))) 3)))
+(defconstant compiled-code-location-stepping-mark 15)
 
-;;; Location flags, encoded in the low 4 bits of location kind byte
-(defconstant compiled-code-location-stepping         (ash #b00001 3))
-(defconstant compiled-code-location-context          (ash #b00010 3))
-(defconstant compiled-code-location-live             (ash #b00100 3))
-(defconstant compiled-code-location-zero-form-number (ash #b01000 3))
+(eval-when (:compile-toplevel)
+  (assert (<= (integer-length (1- (length +compiled-code-location-kinds+))) 4))
+  (assert (< (1- (length +compiled-code-location-kinds+)) compiled-code-location-stepping-mark)))
+
+;;; Location flags, encoded in the high 4 bits of location kind byte
+(defconstant compiled-code-location-same-form-number (ash #b00001 4))
+(defconstant compiled-code-location-context          (ash #b00010 4))
+(defconstant compiled-code-location-live             (ash #b00100 4))
 
 ;;; Means the previous live-set is the same. Since -live is implied,
-;;; the -live bit is repurposed to mean that the form-number is also
-;;; the same.
-(defconstant compiled-code-location-equal-live       (ash #b10000 3))
+;;; the -live bit can be repurposed
+(defconstant compiled-code-location-equal-live       (ash #b01000 4))
+(defconstant compiled-code-location-live-delta
+  (logior compiled-code-location-live compiled-code-location-equal-live))
 
 
 ;;;; DEBUG-FUN objects
@@ -90,11 +100,11 @@
                                #-sb-xc-host
                                (:pure t))
   ;; KLUDGE: Courtesy of more than a decade of, ah, organic growth in
-  ;; CMU CL, there are two distinct -- but coupled -- mechanisms to
+  ;; CMUCL, there are two distinct -- but coupled -- mechanisms to
   ;; finding the name of a function. The slot here is one mechanism
-  ;; (used in CMU CL to look up names in the debugger, e.g. in
+  ;; (used in CMUCL to look up names in the debugger, e.g. in
   ;; BACKTRACE). The other mechanism is the NAME slot in function
-  ;; primitive objects (used in CMU CL to look up names elsewhere,
+  ;; primitive objects (used in CMUCL to look up names elsewhere,
   ;; e.g. in CL:FUNCTION-LAMBDA-EXPRESSION and in CL:DESCRIBE).
   ;;
   ;; They're coupled by the way that DEBUG-FUN objects are looked up.
@@ -103,7 +113,7 @@
   ;; object, you compare the name values of each. -- WHN 2001-12-20
   (name (missing-arg) :type (or simple-string cons symbol) :read-only t)
   ;; The kind of function (same as FUNCTIONAL-KIND):
-  (kind nil :type (member nil :optional :external :toplevel :cleanup :more))
+  (kind nil :type (member nil :optional :external :toplevel :cleanup :more :closure))
   ;; a vector of the packed binary representation of variable
   ;; locations in this function. These are in alphabetical order by
   ;; name. This ordering is used in lifetime info to refer to
@@ -193,7 +203,8 @@
   ;; etc.)
   (start-pc (missing-arg) :type index :read-only t)
   ;; The start of elsewhere code for this function (if any.)
-  (elsewhere-pc (missing-arg) :type index :read-only t))
+  (elsewhere-pc (missing-arg) :type index :read-only t)
+  (stepping nil :type boolean))
 
 
 ;;;; packed debug function
@@ -247,7 +258,7 @@
 ;;; the packed debug function:
 (defconstant-eqx packed-debug-fun-kind-byte (byte 3 2) #'equalp)
 (defconstant-eqx packed-debug-fun-kinds
-  #(nil :optional :external :toplevel :cleanup :more) #'equalp)
+  #(nil :optional :external :toplevel :cleanup :more :closure) #'equalp)
 (defconstant packed-debug-fun-returns-standard 0)
 (defconstant packed-debug-fun-returns-specified 1)
 (defconstant packed-debug-fun-returns-fixed 2)
@@ -277,6 +288,7 @@
 
 
 (defconstant packed-debug-fun-previous-name (ash 1 6))
+(defconstant packed-debug-fun-stepping (ash 1 7))
 
 ;;; The following are codes for the marker symbols used to indicate
 ;;; call syntax.
@@ -438,3 +450,13 @@
   ;; The compiler really needs to be made more aware of
   ;; some issues involving recursive structures.
   (parent nil :type (or null source-info) :read-only t))
+
+(defun make-sc+offset (sc-number offset)
+  ;; Both any-reg and descriptor-reg are tagged and are accessed in
+  ;; the same way, combine them to reduce debug info size.
+  (when (eql sc-number sb-vm:any-reg-sc-number)
+    (setf sc-number sb-vm:descriptor-reg-sc-number))
+  (dpb (ash sc-number (- (byte-size (car +sc+offset-scn-bytes+))))
+       (cadr +sc+offset-scn-bytes+)
+       (logior (ash offset (byte-position (car +sc+offset-offset-bytes+)))
+               (logand sc-number (ldb (car +sc+offset-scn-bytes+) -1)))))

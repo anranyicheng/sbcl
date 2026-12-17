@@ -1,7 +1,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -207,7 +207,7 @@
 ;;; that will invoke PPRINT-POP in the right lexical environemnt.
 (defvar *logical-block-popper* nil)
 (declaim (type (or null function) *logical-block-popper*)
-         (always-bound *logical-block-popper*))
+         (always-bound *up-up-and-out-allowed* *logical-block-popper*))
 
 ;;; Used by the expander stuff. This is bindable so that ~<...~:>
 ;;; can change it.
@@ -223,6 +223,7 @@
 ;;; again with it bound to T. If this is T, we don't try to do anything
 ;;; fancy with args.
 (defvar *orig-args-available* nil)
+(declaim (always-bound *expander-next-arg-macro* *orig-args-available*))
 
 ;;; Used by the expander stuff. List of (symbol . offset) for simple args.
 (defvar *simple-args*)
@@ -1488,6 +1489,9 @@
                                         1 (walk-directive-list s args)))))
                    (cond
                      ((directive-atsignp conditional)
+                      ;; This warns for (format t "~@[~]~A" x), which
+                      ;; is not an error if X is true, but no real code
+                      ;; should look like that.
                       (values 1 (max 1 sub-max) remaining))
                      ((loop for p in (directive-params conditional)
                             thereis (or (integerp (cdr p))

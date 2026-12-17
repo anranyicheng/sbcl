@@ -240,12 +240,11 @@
              (split-string
               (with-output-to-string (s)
                (let ((sb-disassem:*disassem-location-column-width* 0))
-                 (disassemble '(lambda (x) (logtest (the fixnum x) #x80))
+                 (disassemble '(lambda (x)
+                                (let ((q (the fixnum (truncate (the fixnum x) 3)))) (logtest q #x80)))
                               :stream s)))
               #\newline))
-      (when (search (format nil "TEST DH, ~D"
-                            (ash (ash #x80 sb-vm:n-fixnum-tag-bits) -8))
-                    line)
+      (when (search "TEST AH, 1" line)
         (setq success t)))
     (assert success)))
 
@@ -590,7 +589,7 @@
 
 (with-test (:name :char-code-is-single-shr)
   (assert-thereis-line '(lambda (x) (char-code (truly-the character x)))
-                       "SHR EDX, 7"))
+                       "SHR EDI, 7"))
 
 (import '(sb-x86-64-asm::get-gpr sb-x86-64-asm::machine-ea))
 ;; to make this pass on different configurations we'd have to add
@@ -1402,18 +1401,15 @@
       (assert (loop for line in lines
                     thereis (search "REPE STOSQ" line))))))
 
-(defconstant arb-qword-const-positive #xFFF0abcdabcd0000)
-(defconstant arb-qword-const-negative (sb-disassem::sign-extend arb-qword-const-positive 64))
-(pushnew :popcnt sb-c:*backend-subfeatures*)
-(defun same-constants-after-collapsing (uw sw)
-  (declare (sb-vm:word uw) (sb-vm:signed-word sw))
-  (values (logcount (logxor uw arb-qword-const-positive))
-          (logcount (logxor sw arb-qword-const-negative))))
+(defun same-constants-after-collapsing ()
+  sb-vm::(inline-vop (((x unsigned-reg))) ()
+           (inst xor x (constantize #xFFF0abcdabcd0000))
+           (inst xor x (constantize (sb-disassem::sign-extend #xFFF0abcdabcd0000 64)))))
 (compile 'same-constants-after-collapsing)
-(defun different-constants (uw sw)
-  (declare (sb-vm:word uw) (sb-vm:signed-word sw))
-  (values (logcount (logxor uw (logior arb-qword-const-positive 1)))
-          (logcount (logxor sw arb-qword-const-negative))))
+(defun different-constants ()
+  sb-vm::(inline-vop (((x unsigned-reg))) ()
+           (inst xor x (constantize #xFFF0abcdabcd0000))
+           (inst xor x (constantize #xFFF0abcdabcd0001))))
 (compile 'different-constants)
 
 (with-test (:name :constantize-equivalence)
@@ -1476,3 +1472,147 @@
                    (search "FROZENTHING" line))
           (setq saw-layout t))))
     (assert (and saw-layout (eql comparisons 1)))))
+
+(with-test (:name :alien-deref-sign-extend-once-only)
+  (let ((lines (disassembly-lines
+                '(lambda ()
+                  (declare (optimize (debug 0)))
+                  (deref (alien-funcall (extern-alien "f" (function (* char)))) 0)))))
+    (assert (eql (loop for line in lines count (search "MOVSX" line)) 1))))
+
+(with-test (:name :alien-deref-indexed)
+  (let ((lines (disassembly-lines
+                '(lambda (i)
+                  (declare (optimize (debug 0)))
+                  (let ((a (alien-funcall (extern-alien "f" (function (* unsigned-int))))))
+                    (deref a (sb-ext:truly-the sb-int:index i)))))))
+    ;; some line should have a MOV instruction with a base and scaled index,
+    ;; it should have a #\+ and #\* operation in the effective address.
+    ;; Since the index is a tagged fixnum, the scale should be 2 which
+    ;; equates to 4 in bytes.
+    (assert
+     (some (lambda (line)
+             (and (search "MOV" line) (search "+R" line) (search "*2]" line)))
+           lines))))
+
+(defstruct test-struct-alpha)
+(defstruct test-struct-beta)
+(defstruct test-struct-gamma)
+
+(with-test (:name :hoist-typecase-layout-id)
+  (let* ((f (compile nil '(lambda (x)
+                           (declare (optimize speed))
+                           (typecase x
+                             (test-struct-alpha 1)
+                             (test-struct-beta 2)
+                             (test-struct-gamma 3)))))
+         (lines (disassembly-lines f))
+         (mem-cmps (loop for line in lines
+                         count (and (search "CMP" line)
+                                    (search "[" line))))
+         (reg-cmps (loop for line in lines
+                         count (and (search "CMP" line)
+                                    (not (search "[" line))))))
+    (assert (eql (funcall f (make-test-struct-alpha)) 1))
+    (assert (eql (funcall f (make-test-struct-beta)) 2))
+    (assert (eql (funcall f (make-test-struct-gamma)) 3))
+    (assert (eql (funcall f "other") nil))
+    (assert (>= reg-cmps 3))
+    (assert (<= mem-cmps 1))))
+
+(with-test (:name :single-struct-typep-fused-cmp)
+  (let* ((f (compile nil '(lambda (x)
+                           (declare (optimize speed))
+                           (if (typep x 'test-struct-alpha) 1 2))))
+         (lines (disassembly-lines f))
+         (mem-cmps (loop for line in lines
+                         count (and (search "CMP" line)
+                                    (search "[" line))))
+         (reg-cmps (loop for line in lines
+                         count (and (search "CMP" line)
+                                    (not (search "[" line))))))
+    (assert (eql (funcall f (make-test-struct-alpha)) 1))
+    (assert (eql (funcall f "other") 2))
+    ;; Must keep the single fused memory CMP and avoid separate register CMPs
+    (assert (= mem-cmps 1))
+    (assert (= reg-cmps 0))))
+
+(with-test (:name :specifically-sized-ea-disp)
+  (let* ((lines
+          (disassembly-lines
+           (compile
+            nil
+            '(lambda ()
+              sb-vm::(inline-vop (((x int-sse-reg))) ()
+               (inst movdqa (ea 0 rdx-tn) x)
+               (inst movdqa (ea :disp8 0 rdx-tn) x)
+               (inst movdqa (ea :disp32 0 rdx-tn) x))))))
+         (found (member "MOVDQA [RDX], XMM0" lines :test #'search))
+         (disp8 (cadr found))
+         (disp32 (caddr found)))
+    (assert (search "660F7F4200       MOVDQA [RDX], XMM0" disp8))
+    (assert (search "660F7F8200000000 MOVDQA [RDX], XMM0" disp32))))
+
+;;; Just smoke-test that self-relative code fixups work in dynamic space
+(with-test (:name :relative-fixup-to-movable-code)
+   (let ((f (let ((sb-c::*compile-to-memory-space* :dynamic))
+              (compile
+               nil
+               '(lambda ()
+                 sb-vm::(values (inline-vop () ((res descriptor-reg))
+                                 (inst lea res (rip-relative-ea
+                                                (make-fixup nil :code-object))))))))))
+     (assert (eq (sb-kernel:fun-code-header f) (funcall f)))))
+
+(with-test (:name :logandc2-constant-bit)
+  (let ((lines
+         (disassembly-lines
+          (compile
+           nil '(lambda (x) (logandc2 (the fixnum x) (ash 1 30)))))))
+    ;; When this LOGAND was emitted using an AND instruction, it needed a RIP-relative
+    ;; unboxed constant of #xFFFFFFFF7FFFFFFE. The BTR instruction avoids that.
+    (assert (loop for L in lines thereis (and (search "BTR" L) (search ", 31" L))))))
+
+(with-test (:name :dx-vector-no-trailing-null-for-numeric-eltype)
+  ;; (make-array n :element-type `(unsigned-byte ,bits)) can stack-allocate
+  ;; without knowing the exact widetag, and its derived widetag type excludes
+  ;; SIMPLE-BASE-STRING-WIDETAG so no trailing-null store should be emitted.
+  (flet ((count-stores-of-nul (form)
+           (loop for line in (disassembly-lines (compile nil form))
+                 count (and (search "MOV QWORD PTR [" line)
+                            (search "], 0" line)))))
+    ;; Dynamic n, numeric element-type: 0 trailing-null stores
+    (assert (= 0 (count-stores-of-nul
+                  '(lambda (n bits fn)
+                     (declare (type sb-int:index n) (type function fn))
+                     (let ((v (make-array n :element-type `(unsigned-byte ,bits))))
+                       (declare (dynamic-extent v))
+                       (funcall fn v))))))
+    ;; Constant n=10, numeric element-type: 0 trailing-null stores
+    (assert (= 0 (count-stores-of-nul
+                  '(lambda (bits fn)
+                     (declare (type function fn))
+                     (let ((v (make-array 10 :element-type `(unsigned-byte ,bits))))
+                       (declare (dynamic-extent v))
+                       (funcall fn v))))))
+    ;; Constant n=0, numeric element-type: only 1 store (the LENGTH=0 header slot)
+    (assert (= 1 (count-stores-of-nul
+                  '(lambda (bits fn)
+                     (declare (type function fn))
+                     (let ((v (make-array 0 :element-type `(unsigned-byte ,bits))))
+                       (declare (dynamic-extent v))
+                       (funcall fn v))))))
+    ;; Dynamic element-type that may be BASE-CHAR: still emits trailing-null store
+    (assert (= 1 (count-stores-of-nul
+                  '(lambda (et fn)
+                     (declare (type function fn))
+                     (let ((v (make-array 10 :element-type et)))
+                       (declare (dynamic-extent v))
+                       (funcall fn v))))))
+    ;; Bounded-length BASE-CHAR (immediate words=1, non-immediate length): still emits it
+    (assert (= 1 (count-stores-of-nul
+                  '(lambda (n fn)
+                     (declare (type (integer 0 7) n) (type function fn))
+                     (let ((v (make-array n :element-type 'base-char)))
+                       (declare (dynamic-extent v))
+                       (funcall fn v))))))))

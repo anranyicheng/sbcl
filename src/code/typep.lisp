@@ -1,7 +1,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -16,7 +16,7 @@
 ;;; type TYPE. This behavior is needed e.g. to test for the validity
 ;;; of numeric subtype bounds read when cross-compiling.)
 (defun typep (object type &optional environment)
-  "Is OBJECT of type TYPE?"
+  "See if OBJECT is of TYPE."
   (declare (type lexenv-designator environment) (ignore environment))
   (declare (explicit-check))
   ;; Actually interpreting types at runtime is done by %TYPEP. The
@@ -64,7 +64,7 @@
                     (let ((dim (car want)))
                       (and (or (eq dim '*) (eq dim (length object)))
                            (not (cdr want)))))))
-          (if (unknown-type-p (array-type-element-type type))
+          (if (contains-unknown-type-p (array-type-element-type type))
               ;; better to fail this way than to get bogosities like
               ;;   (TYPEP (MAKE-ARRAY 11) '(ARRAY SOME-UNDEFINED-TYPE)) => T
               (error "~@<unknown element type in array type: ~2I~_~S~:>"
@@ -102,6 +102,10 @@
     (simd-pack-256-type
      (and (simd-pack-256-p object)
           (logbitp (%simd-pack-256-tag object) (simd-pack-256-type-tag-mask type))))
+    #+sb-simd-pack-512
+    (simd-pack-512-type
+     (and (simd-pack-512-p object)
+          (logbitp (%simd-pack-512-tag object) (simd-pack-512-type-tag-mask type))))
     (character-set-type
      (test-character-type type))
     (negation-type
@@ -278,7 +282,8 @@
          member-type
          character-set-type
          #+sb-simd-pack simd-pack-type
-         #+sb-simd-pack-256 simd-pack-256-type)
+         #+sb-simd-pack-256 simd-pack-256-type
+         #+sb-simd-pack-512 simd-pack-512-type)
      (values (%%typep obj type)
              t))
     (array-type
@@ -340,7 +345,7 @@
 ;;;; which are not needed during self-build.
 
 (defun typexpand-all (type-specifier &optional env)
-  "Takes and expands a type specifier recursively like MACROEXPAND-ALL."
+  "Expand TYPE-SPECIFIER recursively like `SB-CLTL2:MACROEXPAND-ALL`."
   ;; TYPE-SPECIFIER is of type TYPE-SPECIFIER, but it is preferable to
   ;; defer to VALUES-SPECIFIER-TYPE for the check.
   (declare (type lexenv-designator env) (ignore env))
@@ -357,13 +362,13 @@
   (type-specifier (values-specifier-type type-specifier)))
 
 (defun defined-type-name-p (name &optional env)
-  "Returns T if NAME is known to name a type specifier, otherwise NIL."
+  "Return T if NAME is known to name a type specifier, otherwise NIL."
   (declare (symbol name))
   (declare (ignore env))
   (and (info :type :kind name) t))
 
 (defun valid-type-specifier-p (type-specifier &optional env)
-  "Returns T if TYPE-SPECIFIER is a valid type specifier, otherwise NIL.
+  "Return T if TYPE-SPECIFIER is a valid type specifier, otherwise NIL.
 
 There may be different metrics on what constitutes a \"valid type
 specifier\" depending on context. If this function does not suit your
@@ -458,7 +463,7 @@ Experimental."
       (cons
        (let ((car (car x))
              (cdr (cdr x)))
-         (make-cons-type (cond ((eq car x)
+         (make-cons-type (cond ((consp car)
                                 (specifier-type 'cons))
                                ;; Creates complicated unions
                                ((functionp car)
@@ -477,6 +482,10 @@ Experimental."
       (simd-pack (simd-subtype (%simd-pack-tag x) simd-pack))
       #+sb-simd-pack-256
       (simd-pack-256 (simd-subtype (%simd-pack-256-tag x) simd-pack-256))
+      #+sb-simd-pack-512
+      (simd-pack-512 (simd-subtype (%simd-pack-512-tag x) simd-pack-512))
+      #+sb-simd-pack-512
+      (simd-pack-512-mask (specifier-type 'simd-pack-512-mask))
       (t
        (classoid-of x)))))
 

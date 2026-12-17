@@ -6,7 +6,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -568,14 +568,6 @@ GNAME(handle_csp_safepoint_violation):
 	SIZE(GNAME(handle_csp_safepoint_violation))
 #endif /* SB-SAFEPOINT */
 
-	.globl 	GNAME(memory_fault_emulation_trap)
-	TYPE(GNAME(memory_fault_emulation_trap))
-	.align	align_16byte,0x90
-GNAME(memory_fault_emulation_trap):
-	TRAP
-	.byte 	trap_MemoryFaultEmulation
-	SIZE(GNAME(memory_fault_emulation_trap))
-
 #ifdef LISP_FEATURE_WIN32
 	/* The guts of the exception-handling system doesn't use
 	 * frame pointers, which manages to throw off backtraces
@@ -692,48 +684,18 @@ GNAME(post_signal_tramp):
 	.globl GNAME(arch_scrub_control_stack)
 	TYPE(GNAME(arch_scrub_control_stack))
 GNAME(arch_scrub_control_stack):
-	/* We are passed four parameters:
-	 * A (struct thread *) at [ESP+4],
-	 * the address of the guard page at [ESP+8], and
-	 * the address of the hard guard page at [ESP+12].
-         * guard size in [ESP+16]
-	 * We may trash EAX, ECX, and EDX with impunity.
+	/* We are passed the guard page upper bound at [ESP+4].
+	 * We may trash EAX and EDX with impunity.
 	 * [ESP] is our return address, [ESP-4] is the first
 	 * stack slot to scrub. */
 
-	/* We start by setting up our scrub pointer in EAX, our
-	 * guard page upper bound in ECX, and our hard guard
-	 * page upper bound in EDX. */
+	mov	4(%esp), %edx           // EDX = guard page upper bound
 	lea	-4(%esp), %eax
-	mov	16(%esp),%edx
-	mov	%edx, %ecx
-	add	8(%esp), %ecx
-	add	12(%esp), %edx
-
-	/* We need to do a memory operation relative to the
-	 * thread pointer, so put it in %ecx and our guard
-	 * page upper bound in 4(%esp). */
-	xchg	4(%esp), %ecx
 
 	/* Now we begin our main scrub loop. */
 ascs_outer_loop:
-
-	/* If we're about to scrub the hard guard page, exit. */
 	cmp	%edx, %eax
-	jae	ascs_check_guard_page
-	cmp	12(%esp), %eax
-	ja	ascs_finished
-
-ascs_check_guard_page:
-	/* If we're about to scrub the guard page, and the guard
-	 * page is protected, exit. */
-	cmp	4(%esp), %eax
-	jae	ascs_clear_loop
-	cmp	8(%esp), %eax
-	jbe	ascs_clear_loop
-	/* test state_word.control_stack_guard_page_protected */
-	cmpb	$0, THREAD_STATE_WORD_OFFSET(%ecx)
-	jne	ascs_finished
+	jb	ascs_finished
 
 	/* Clear memory backwards to the start of the (4KiB) page */
 ascs_clear_loop:
@@ -742,15 +704,15 @@ ascs_clear_loop:
 	lea	-4(%eax), %eax
 	jnz	ascs_clear_loop
 
-	/* If we're about to hit the hard guard page, exit. */
+	/* If we're about to hit the guard page, exit. */
 	cmp	%edx, %eax
-	jae	ascs_finished
+	jb	ascs_finished
 
 	/* If the next (previous?) 4KiB page contains a non-zero
 	 * word, continue scrubbing. */
 ascs_check_loop:
 	testl	$-1, (%eax)
-	jnz	ascs_outer_loop
+	jnz	ascs_clear_loop
 	test	$0xfff, %eax
 	lea	-4(%eax), %eax
 	jnz	ascs_check_loop

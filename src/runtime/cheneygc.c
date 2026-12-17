@@ -6,7 +6,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -24,7 +24,6 @@
 #include "gc.h"
 #include "globals.h"
 #include "interrupt.h"
-#include "validate.h"
 #include "lispregs.h"
 #include "interr.h"
 #include "genesis/static-symbols.h"
@@ -176,9 +175,8 @@ collect_garbage(generation_index_t ignore)
 #endif
     scavenge_control_stack(th);
 
-    scav_binding_stack((lispobj*)th->binding_stack_start,
-                       (lispobj*)get_binding_stack_pointer(th),
-                       0);
+    bindingstack_vals_visit(th->binding_stack_start, get_binding_stack_pointer(th),
+                            0);
 
     heap_scavenge(((lispobj *)STATIC_SPACE_START),
                   current_static_space_free_pointer);
@@ -196,7 +194,7 @@ collect_garbage(generation_index_t ignore)
     print_garbage(from_space, from_space_free_pointer);
 #endif
 
-    scan_binding_stack();
+    bindingstack_syms_fix();
 
     smash_weak_pointers();
     gc_dispose_private_pages();
@@ -431,6 +429,7 @@ gc_trigger_hit(void *addr)
     }
 }
 
+#if 0 // Most of this file is broken beyond repair
 boolean
 cheneygc_handle_wp_violation(os_context_t *context, void *addr)
 {
@@ -460,6 +459,7 @@ cheneygc_handle_wp_violation(os_context_t *context, void *addr)
     }
     return 0;
 }
+#endif
 
 void gc_show_pte(lispobj obj)
 {

@@ -416,8 +416,7 @@
 
 (with-test (:name :&more-elt-index-too-large)
   (checked-compile-and-assert
-      (:optimize `(:filter ,(lambda (&key safety &allow-other-keys)
-                              (= safety 3))))
+      (:optimize :safe)
       `(lambda (&rest args)
          (elt args 0))
     (() (condition 'sb-kernel:index-too-large-error))))
@@ -647,13 +646,9 @@
 (with-test (:name :reduce-type-derive)
   (macrolet
       ((check (fun expected)
-         `(assert
-           (equal (second
-                   (third
-                    (sb-kernel:%simple-fun-type
-                     (checked-compile '(lambda (x)
-                                        ,fun)))))
-                  ',expected))))
+         `(assert-type
+           (lambda (x) ,fun)
+           ,expected)))
     (check (reduce '+ x)
            t)
     (check (reduce '+ x :end 10)
@@ -690,15 +685,11 @@
 (with-test (:name :find-type-derive)
   (macrolet
       ((check (fun expected)
-         `(assert
-           (type-specifiers-equal
-            (second
-                   (third
-                    (sb-kernel:%simple-fun-type
-                     (checked-compile '(lambda (x y)
-                                        (declare (ignorable x y))
-                                        ,fun)))))
-                  ',expected))))
+         `(assert-type
+           (lambda (x y)
+             (declare (ignorable x y))
+             ,fun)
+           ,expected)))
     (check (find x y) t)
     (check (find 1 y) (or (integer 1 1) null))
     (check (find x y :key #'car) list)
@@ -715,14 +706,11 @@
 (with-test (:name :position-type-derive)
   (macrolet
       ((check (fun expected)
-         `(assert
-           (ctype= (second
-                    (third
-                     (sb-kernel:%simple-fun-type
-                      (checked-compile '(lambda (x y)
-                                         (declare (ignorable x y))
-                                         ,fun)))))
-                   ',expected))))
+         `(assert-type
+           (lambda (x y)
+             (declare (ignorable x y))
+             ,fun)
+           ,expected)))
     (check (position x y) (or (integer 0 (#.(1- array-dimension-limit))) null))
     (check (position x (the (simple-string 10) y)) (or (mod 10) null))
     (check (position x y :end 10) (or (mod 10) null))
@@ -732,18 +720,8 @@
     (check (position x (the (or null (simple-vector 5)) y)) (or null (mod 5)))))
 
 (with-test (:name :string-cmp)
-  (macrolet
-      ((check (fun expected)
-         `(assert
-           (ctype= (second
-                    (third
-                     (sb-kernel:%simple-fun-type
-                      (checked-compile '(lambda (x y)
-                                         (declare (ignorable x y))
-                                         ,fun)))))
-                   ',expected))))
-    (check (string/= (the simple-string x) (the simple-string y) :end2 0)
-           (or (integer 0 0) null))))
+  (assert-type (lambda (x y) (string/= (the simple-string x) (the simple-string y) :end2 0))
+               (or (integer 0 0) null)))
 
 (with-test (:name :reverse-specialized-arrays)
   (loop for saetp across sb-vm:*specialized-array-element-type-properties*
@@ -934,7 +912,7 @@
    (lambda (y j)
      (declare ((or integer simple-string) j))
      (find j y :test #'equalp))
-   (or array number null)))
+   (or vector number null)))
 
 (with-test (:name :sequence-union-types)
   (assert-type
@@ -1089,7 +1067,75 @@
       `(lambda (l)
          (reduce #'append l :end 1 :initial-value '(1) :from-end t))
     (('((a b c) (0))) '(a b c 1) :test #'equal)
-    ((#((a b c) (0))) '(a b c 1) :test #'equal)))
+    ((#((a b c) (0))) '(a b c 1) :test #'equal))
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (seq &key from-end (start 0) end (iv nil ivp) key)
+         (cond ((not key)
+                (if ivp
+                    (reduce #'append seq :from-end from-end :start start :end end
+                                         :initial-value iv)
+                    (reduce #'append seq :from-end from-end :start start :end end)))
+               ((eq key #'car)
+                (assert (not from-end))
+                (if ivp
+                    (reduce #'append seq :start start :end end :initial-value iv :key #'car)
+                    (reduce #'append seq :start start :end end :key #'car)))
+               ((eq key #'identity)
+                (if ivp
+                    (reduce #'append seq :from-end from-end :start start :end end
+                                         :initial-value iv :key #'identity)
+                    (reduce #'append seq :from-end from-end :start start :end end
+                                         :key #'identity)))))
+    (('(3)) 3)
+    ((#(3)) 3)
+    (('(3 (a))) (condition 'type-error))
+    (('((a . 5) 3)) (condition 'type-error))
+    (('(() 3 (a))) (condition 'type-error))
+    (('((a) () 3)) '(a . 3))
+    (('((a) 3)) '(a . 3))
+    (('(3 (a)) :from-end t) (condition 'type-error))
+    (('((a . 5) 3) :from-end t) (condition 'type-error))
+    (('((a) 3) :from-end t) '(a . 3))
+    ((#(3 (a))) (condition 'type-error))
+    ((#((a . 5) 3)) (condition 'type-error))
+    ((#((a) 3)) '(a . 3))
+    ((#(3 (a)) :from-end t) (condition 'type-error))
+    ((#((a . 5) 3) :from-end t) (condition 'type-error))
+    ((#((a) 3) :from-end t) '(a . 3))
+    (((make-array 3 :fill-pointer 2 :initial-contents '(3 (a) 9))) (condition 'type-error))
+    (((make-array 3 :fill-pointer 2 :initial-contents '((a) 3 9))) '(a . 3))
+    (('() :iv 3) 3)
+    (('() :iv 3 :from-end t) 3)
+    ((#() :iv 3) 3)
+    (('(3) :iv '(1)) '(1 . 3))
+    (('(3) :iv '(1) :from-end t) (condition 'type-error))
+    (('((a . 5)) :iv '(1) :from-end t) (condition 'type-error))
+    (('((a)) :iv 3) (condition 'type-error))
+    (('((a)) :iv 3 :from-end t) '(a . 3))
+    (('(3 (a)) :iv '(1)) (condition 'type-error))
+    (('((a . 5) (b)) :iv '(1)) (condition 'type-error))
+    (('((a) 3) :iv '(1)) '(1 a . 3))
+    (('((a) 3) :iv '(1) :from-end t) (condition 'type-error))
+    (('((a) (b . 5)) :iv '(1) :from-end t) (condition 'type-error))
+    ((#(3) :iv '(1) :from-end t) (condition 'type-error))
+    ((#((a) 3) :iv '(1) :from-end t) (condition 'type-error))
+    ((#(3 (a)) :iv '(1)) (condition 'type-error))
+    (('(9 3 (a) 8) :start 1 :end 3) (condition 'type-error))
+    (('(9 (a . 5) 3 8) :start 1 :end 3) (condition 'type-error))
+    (('(9 (a) 3 8) :start 1 :end 3) '(a . 3))
+    ((#(9 3 (a) 8) :start 1 :end 3) (condition 'type-error))
+    ((#(9 (a) 3 8) :start 1 :end 3) '(a . 3))
+    (('(9 3 (a) 8) :start 1 :end 3 :iv '(1)) (condition 'type-error))
+    (('(9 (a) 3 8) :start 1 :end 3 :iv '(1) :from-end t) (condition 'type-error))
+    ((#(9 3 (a) 8) :start 1 :end 3 :iv '(1)) (condition 'type-error))
+    ((#(9 (a) 3 8) :start 1 :end 3 :iv '(1) :from-end t) (condition 'type-error))
+    (('((3) ((a))) :key #'car) (condition 'type-error))
+    (('(((a)) (3)) :key #'car) '(a . 3))
+    ((#((3) ((a))) :key #'car) (condition 'type-error))
+    (('(3) :iv '(1) :from-end t :key #'identity) (condition 'type-error))
+    (('((a) 3) :iv '(1) :from-end t :key #'identity) (condition 'type-error))
+    ((#((a) 3) :iv '(1) :from-end t :key #'identity) (condition 'type-error))))
 
 (with-test (:name :strings-in-sequences)
   (assert-type
@@ -1137,3 +1183,135 @@
      ((v '(1 2)) v)
      ((v #(2 3)) v)
      ((v #9*1) v))))
+
+(with-test (:name :elt-constants-type)
+  (assert-type
+   (lambda (x n)
+     (elt (if x
+              #(1 2)
+              '(1 3))
+          n))
+   (integer 1 3)))
+
+(with-test (:name :concatenate-string-char)
+  (assert (equal
+           (ctu:ir1-named-calls
+            `(lambda (i)
+               (concatenate 'base-string (string (code-char i)))))
+           '(sb-kernel:%concatenate-to-base-string-subseq))))
+
+(with-test (:name :reverse-initialize-vector)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (x y)
+         (reverse (make-array 2 :initial-contents (list x y))))
+    ((1 2) #(2 1) :test #'equalp)))
+
+(with-test (:name :32-position-byte-compare)
+  (checked-compile-and-assert
+   (:optimize :default)
+   `(lambda (x y)
+      (declare ((simple-array (signed-byte 32) (*)) y))
+      (position x y :from-end t))
+   ((2014994190 #a((1) (signed-byte 32) 14)) nil)
+   ((14 #a((1) (signed-byte 32) 14)) 0))
+  (checked-compile-and-assert
+   (:optimize :default)
+   `(lambda (x y)
+      (declare ((simple-array (signed-byte 32) (*)) y))
+      (position x y))
+   ((2014994190 #a((1) (signed-byte 32) 14)) nil)
+   ((14 #a((1) (signed-byte 32) 14)) 0)))
+
+(with-test (:name :count-key-nil)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (s n)
+         (declare ((vector double-float) s))
+         (count 1d0 s :key n))
+    (((make-array 3 :element-type 'double-float
+                    :initial-element 2d0) nil) 0)
+    (((make-array 3 :element-type 'double-float
+                    :initial-element 2d0) #'1-) 3))
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (s)
+         (declare ((vector double-float) s))
+         (count 1d0 s :key nil))
+    (((make-array 3 :element-type 'double-float
+                    :initial-element 1d0)) 3)
+    (((make-array 3 :element-type 'double-float
+                    :initial-element 2d0)) 0)))
+
+(with-test (:name :coerce-reverse)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (s)
+         (coerce (reverse s) 'vector))
+    ((#(1 2 3)) #(3 2 1) :test #'equalp)
+    (('(1 2 3)) #(3 2 1) :test #'equalp))
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (s)
+         (coerce (nreverse s) 'vector))
+    (((vector 1 2 3)) #(3 2 1) :test #'equalp)
+    (((list 1 2 3)) #(3 2 1) :test #'equalp))
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (s)
+         (coerce (reverse s) 'list))
+    ((#(1 2 3)) '(3 2 1) :test #'equal)
+    (('(1 2 3)) '(3 2 1) :test #'equalp))
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (s)
+         (coerce (nreverse s) 'list))
+    (((vector 1 2 3)) '(3 2 1) :test #'equal)
+    (((list 1 2 3)) '(3 2 1) :test #'equal)))
+
+(with-test (:name :assoc-test-type)
+  (checked-compile
+   `(lambda (x)
+      (declare (notinline assoc))
+      (assoc x '(("o" . 1)) :test 'string=)))
+  (checked-compile
+   `(lambda (x)
+      (declare (notinline rassoc))
+      (rassoc x '((1 . "o")) :test #'string=)))
+  (checked-compile
+   `(lambda (x)
+      (declare (notinline rassoc))
+      (rassoc x '(("o" . 1)) :key #'1+)))
+  (checked-compile
+   `(lambda (x)
+      (declare (notinline assoc))
+      (assoc x '((1 . "o")) :key #'1+))))
+
+(with-test (:name :length-remove-duplicates-out-of-range-key)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (s e)
+         (length
+          (remove-duplicates s :end e :key (lambda (x) (assert (< x e)) x))))
+    (((loop for i below 300 collect i) 200) 300)))
+
+(with-test (:name :concatenate-subseq-dx)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (s n)
+         (concatenate 'list
+                      (let ((v (vector n 2 3 4)))
+                        (declare (dynamic-extent v))
+                        (subseq v n))
+                      s))
+    (('(a b c) 2) '(3 4 a b c) :test #'equal)))
+
+(with-test (:name :vector-fill-float-check)
+  (assert-error (fill (opaque-identity (make-array 3 :element-type '(complex double-float)))
+                      (opaque-identity 1d0))
+      type-error))
+
+(with-test (:name :reduce-bound-check)
+  (assert-error (reduce #'+ (opaque-identity '(1 2)) :start 2 :end 3)
+      type-error))
+

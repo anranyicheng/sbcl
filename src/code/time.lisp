@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -102,7 +102,8 @@ format."
 (defconstant +mar-1-1903+ #.(encode-universal-time 0 0 0 1 3 1903 0))
 
 (defun years-since-mar-2000 (utime)
-  "Returns number of complete years since March 1st 2000, and remainder in seconds"
+  "Return number of complete years since March 1st 2000, and remainder in seconds"
+  (declare (integer utime))
   (let* ((days-in-year (* 86400 365))
          (days-in-4year (+ (* 4 days-in-year) 86400))
          (days-in-100year (- (* 25 days-in-4year) 86400))
@@ -110,7 +111,7 @@ format."
          (offset (- utime +mar-1-2000+))
          (year 0))
     (labels ((whole-num (x y inc max)
-               (let ((w (truncate x y)))
+               (let ((w (floor x y)))
                  (when (and max (> w max)) (setf w max))
                  (incf year (* w inc))
                  (* w y))))
@@ -121,6 +122,7 @@ format."
       (values year offset))))
 
 (defun truncate-to-unix-range (utime)
+  (declare (integer utime))
   (let ((unix-time (- utime unix-to-universal-time)))
     (cond
       ((< unix-time (- (ash 1 31)))
@@ -134,45 +136,45 @@ format."
       (t unix-time))))
 
 (defun decode-universal-time (universal-time &optional time-zone)
-  "Converts a universal-time to decoded time format returning the following
+  "Convert a universal-time to decoded time format returning the following
    nine values: second, minute, hour, date, month, year, day of week (0 =
    Monday), T (daylight savings time) or NIL (standard time), and timezone.
    Completely ignores daylight-savings-time when time-zone is supplied."
-  (multiple-value-bind (seconds-west daylight)
+  (multiple-value-bind (seconds-west time-zone daylight)
       (if time-zone
-          (values (* time-zone 60 60) nil)
-          (sb-unix::get-timezone (truncate-to-unix-range universal-time)))
+          (values (* time-zone 60 60) time-zone nil)
+          (multiple-value-bind (seconds-west daylight)
+              (sb-unix::get-timezone (truncate-to-unix-range universal-time))
+            (let ((time-zone (/ seconds-west 60 60)))
+              (values seconds-west
+                      (if daylight
+                          (1+ time-zone)
+                          time-zone)
+                      daylight))))
     (declare (fixnum seconds-west))
     (multiple-value-bind (weeks secs)
         (truncate (+ (- universal-time seconds-west) seconds-offset)
                   seconds-in-week)
-      (let ((weeks (+ weeks weeks-offset)))
-        (multiple-value-bind (t1 second)
-            (truncate secs 60)
-          (let ((tday (truncate t1 minutes-per-day)))
-            (multiple-value-bind (hour minute)
-                (truncate (- t1 (* tday minutes-per-day)) 60)
-              (let* ((t2 (1- (* (+ (* weeks 7) tday november-17-1858) 4)))
-                     (tcent (truncate t2 quarter-days-per-century)))
-                (setq t2 (mod t2 quarter-days-per-century))
-                (setq t2 (+ (- t2 (mod t2 4)) 3))
-                (let* ((year (+ (* tcent 100)
-                                (truncate t2 quarter-days-per-year)))
-                       (days-since-mar0
-                        (1+ (truncate (mod t2 quarter-days-per-year) 4)))
-                       (day (mod (+ tday weekday-november-17-1858) 7))
-                       (t3 (+ (* days-since-mar0 5) 456)))
-                  (cond ((>= t3 1989)
-                         (setq t3 (- t3 1836))
-                         (setq year (1+ year))))
-                  (multiple-value-bind (month t3)
-                      (truncate t3 153)
-                    (let ((date (1+ (truncate t3 5))))
-                      (values second minute hour date month year day
-                              daylight
-                              (if daylight
-                                  (1+ (/ seconds-west 60 60))
-                                  (/ seconds-west 60 60))))))))))))))
+      (multiple-value-bind (t1 second) (truncate secs 60)
+        (multiple-value-bind (tday tday-rem) (truncate t1 minutes-per-day)
+          (multiple-value-bind (hour minute) (truncate tday-rem 60)
+            (let* ((weeks (+ weeks weeks-offset))
+                   (t2 (1- (* (+ (* weeks 7) tday november-17-1858) 4))))
+              (multiple-value-bind (tcent t2) (truncate t2 quarter-days-per-century)
+                (setq t2 (+ (logand t2 -4) 3)) ;; align up
+                (multiple-value-bind (t2-quarter-days t2-quarter-days-rem)
+                    (truncate t2 quarter-days-per-year)
+                  (let* ((year (+ (* tcent 100) t2-quarter-days))
+                         (days-since-mar0 (truncate t2-quarter-days-rem 4))
+                         (day (mod (+ tday weekday-november-17-1858) 7))
+                         (t3 (+ (* days-since-mar0 5) 5 456)))
+                    (cond ((>= t3 1989)
+                           (setq t3 (- t3 1836))
+                           (setq year (1+ year))))
+                    (multiple-value-bind (month t3) (truncate t3 153)
+                      (let ((date (1+ (truncate t3 5))))
+                        (values second minute hour date month year day
+                                daylight time-zone)))))))))))))
 
 (defun pick-obvious-year (year)
   (declare (type (mod 100) year))
@@ -248,7 +250,7 @@ GET-INTERNAL-REAL-TIME.) Initialized to zero on startup.")
   "Total CPU time spent doing garbage collection (as reported by
 GET-INTERNAL-RUN-TIME.) Initialized to zero on startup. It is safe to bind
 this to zero in order to measure GC time inside a certain section of code, but
-doing so may interfere with results reported by eg. TIME.")
+doing so may interfere with results reported by e.g. TIME.")
 (declaim (type index *gc-run-time* *gc-real-time*))
 
 (defun print-time (&key real-time-ms user-run-time-us system-run-time-us
@@ -320,6 +322,11 @@ normally during operations like SLEEP."
   (multiple-value-bind (user sys faults) (get-system-info)
     (values user sys faults (get-bytes-consed))))
 
+;;; On both modern x86-64 (with invariant TSC) and arm64 (CNTVCT_EL0, 1 GHz on Armv8.6+),
+;;; the hardware counter does not actually report "processor cycles" - it ticks at a fixed
+;;; rate rather than a variable frequency depending on the particular core. This is what you
+;;; usually want for profiling.
+;;; And on Linux, reading the physical cycle counter on arm64 may raise SIGILL.
 (defun elapsed-cycles (h0 l0 h1 l1)
   (declare (ignorable h0 l0 h1 l1))
   #+cycle-counter
@@ -329,8 +336,12 @@ normally during operations like SLEEP."
   nil)
 (declaim (inline read-cycle-counter))
 (defun read-cycle-counter ()
-  #+cycle-counter
-  (sb-vm::%read-cycle-counter)
+  ;; AArch64 has a 64-bit register which we're not splitting into two pieces
+  ;; to match the old API. Using the bits as LO works fine.
+  ;; Really though READ-CYCLE-COUNTER for #+64-bit should produce one word
+  ;; rather than being driven by the 32-bit x86 legacy code.
+  #+(and cycle-counter arm64) (values 0 (sb-vm::%read-cycle-counter))
+  #+(and cycle-counter (not arm64)) (sb-vm::%read-cycle-counter)
   #-cycle-counter
   (values 0 0))
 
@@ -362,8 +373,8 @@ normally during operations like SLEEP."
                    (let ((scaled (* 10 fraction)))
                      (loop while (< scaled scale)
                            do (write-char #\0 stream)
-                              (setf scaled (* scaled 10)))))
-               (format stream "~D" fraction))
+                              (setf scaled (* scaled 10)))
+                     (format stream "~D" fraction))))
              (%zeroes ()
                (let ((scaled (/ scale 10)))
                  (write-char #\0 stream)
@@ -388,10 +399,10 @@ normally during operations like SLEEP."
 ;;; The guts of the TIME macro. Compute overheads, run the (compiled)
 ;;; function, report the times.
 (defun call-with-timing (timer function &rest arguments)
-  "Calls FUNCTION with ARGUMENTS, and gathers timing information about it.
-Then calls TIMER with keyword arguments describing the information collected.
-Calls TIMER even if FUNCTION performs a non-local transfer of control. Finally
-returns values returned by FUNCTION.
+  "Call FUNCTION with ARGUMENTS, and gather timing information about it.
+Then call TIMER with keyword arguments describing the information collected.
+Call TIMER even if FUNCTION performs a non-local transfer of control. Finally
+return values returned by FUNCTION.
 
   :USER-RUN-TIME-US
       User run time in microseconds.
@@ -416,7 +427,8 @@ returns values returned by FUNCTION.
       Number of calls to EVAL. (Omitted if zero.)
 
   :LAMBDAS-CONVERTED
-      Number of lambdas converted. (Omitted if zero.)
+      Number of (potentially compiler introduced) lambdas converted to
+      IR. (Omitted if zero.)
 
   :PAGE-FAULTS
       Number of page faults. (Omitted if zero.)

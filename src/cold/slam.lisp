@@ -5,7 +5,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -73,7 +73,12 @@
                            (concatenate 'string (stem-remap-target stem)
                                         ".trace")
                            srcname))))
-        (target-compile-stem stem flags)))))
+        (handler-bind ((simple-error (lambda (c)
+                                       (when (eql (search "Duplicate vop name"
+                                                          (simple-condition-format-control c))
+                                                  0)
+                                         (continue c)))))
+         (target-compile-stem stem flags))))))
 
 (when (and (eq (car sb-thread::*thread-local-specials*) :not-final)
            (not (equal (cdr sb-thread::*thread-local-specials*)

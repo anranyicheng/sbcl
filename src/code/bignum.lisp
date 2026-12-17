@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -13,7 +13,7 @@
 
 ;;;; notes
 
-;;; comments from CMU CL:
+;;; comments from CMUCL:
 ;;;   These symbols define the interface to the number code:
 ;;;       add-bignums multiply-bignums negate-bignum subtract-bignum
 ;;;       multiply-bignum-and-fixnum multiply-fixnums
@@ -102,6 +102,11 @@
 (defconstant digit-size sb-vm:n-word-bits)
 
 (defconstant all-ones-digit most-positive-word)
+
+(eval-when (:compile-toplevel)
+  ;; DECLAIM would also eval this form at load-time (cold-init-time) which
+  ;; is too soon to actually work.
+  (sb-xc:proclaim '(muffle-conditions compiler-note)))
 
 #+bignum-assertions
 (progn
@@ -140,7 +145,7 @@
     bignum))
 
 (defun index-out-of-bounds (bignum i)
-  (error "out-of-bounds bignum set @ ~x[~d], len=~d~%"
+  (error "out-of-bounds bignum set @ ~x[~d], len=~d"
          (sb-kernel:get-lisp-obj-address bignum) i (%bignum-length bignum)))
 
 (declaim (inline %bignum-set))
@@ -290,7 +295,6 @@
 (defun %normalize-bignum (result len)
   (declare (type bignum result)
            (type bignum-length len)
-           (muffle-conditions compiler-note)
            (inline %normalize-bignum-buffer))
   #+bignum-assertions (aver (= (%bignum-length result) len))
   (let ((newlen (%normalize-bignum-buffer result len)))
@@ -308,6 +312,25 @@
               result))
         result)))
 
+;;; Return T if the least significant N-BITS bits of BIGNUM are all
+;;; zero, else NIL. If the integer-length of BIGNUM is less than N-BITS,
+;;; the result is NIL, too.
+(declaim (inline bignum-lower-bits-zero-p))
+(defun bignum-lower-bits-zero-p (bignum n-bits length)
+  (declare (type bignum bignum)
+           ((and (integer 1) bignum-length) length)
+           (type bit-index n-bits))
+  (multiple-value-bind (n-full-digits n-bits-partial-digit)
+      (floor n-bits digit-size)
+    (declare (type bignum-length n-full-digits))
+    (when (> length n-full-digits)
+      (dotimes (index n-full-digits)
+        (declare (type bignum-index index))
+        (unless (zerop (%bignum-ref bignum index))
+          (return-from bignum-lower-bits-zero-p nil)))
+      (zerop (logand (1- (ash 1 n-bits-partial-digit))
+                     (%bignum-ref bignum n-full-digits))))))
+
 (declaim (inline bignum-buffer-integer-length))
 (defun bignum-buffer-integer-length (bignum len)
   (declare (type bignum bignum))
@@ -317,6 +340,20 @@
              (type bignum-element-type digit))
     (+ (integer-length (%fixnum-digit-with-correct-sign digit))
        (* len-1 digit-size))))
+
+(defun negative-bignum-abs-integer-length (bignum)
+  (declare (type bignum bignum)
+           (optimize speed))
+  (let* ((len (%bignum-length bignum))
+         (len-1 (1- len))
+         (digit (%bignum-ref bignum len-1)))
+    (declare (type bignum-length len len-1)
+             (type bignum-element-type digit))
+    (let ((signed-len (+ (integer-length (%fixnum-digit-with-correct-sign digit))
+                         (* len-1 digit-size))))
+      (if (bignum-lower-bits-zero-p bignum signed-len len)
+          (1+ signed-len)
+          signed-len))))
 
 ;;;; addition
 
@@ -359,7 +396,7 @@
       (multiple-value-bind (v carry)
           (%add-with-carry (%bignum-ref a 0) (ldb (byte sb-vm:n-word-bits 0) b) 0)
         (setf (%bignum-ref res 0) v)
-        (do ((sign-digit-b (ash b (- 1 digit-size)))
+        (do ((sign-digit-b (ldb (byte digit-size 0) (ash b (- 1 digit-size))))
              (i 1 (1+ i)))
             ((= i len-a)
              (setf (%bignum-ref res len-a)
@@ -414,7 +451,7 @@
       (let* ((borrow 1)
              (len-b 1)
              (a-sign (%sign-digit a len-a))
-             (b-sign (ash b (- 1 digit-size))))
+             (b-sign (ldb (byte digit-size 0) (ash b (- 1 digit-size)))))
         (declare (type bignum-element-type a-sign b-sign))
         (dotimes (i len-res)
           (declare (type bignum-index i))
@@ -445,7 +482,7 @@
                          len-b res)
       (let* ((len-a 1)
              (borrow 1)
-             (a-sign (ash a (- 1 digit-size)))
+             (a-sign (ldb (byte digit-size 0) (ash a (- 1 digit-size))))
              (b-sign (%sign-digit b len-b)))
         (declare (type bignum-element-type a-sign b-sign))
         (dotimes (i len-res)
@@ -481,84 +518,101 @@
                         %normalize-bignum-buffer))
 
 ;;;; multiplication
+(declaim (inline %subtract-bignum-in-place))
+(defun %subtract-bignum-in-place (a b offset len)
+  (declare (type bignum a b)
+           (type bignum-length offset len)
+           (optimize speed (safety 0)))
+  (let ((borrow 1))
+    (declare (type (integer 0 1) borrow))
+    (dotimes (i len)
+      (declare (type bignum-index i))
+      (let ((a-idx (the bignum-index (+ offset i))))
+        (multiple-value-bind (diff new-borrow)
+            (%subtract-with-borrow (%bignum-ref a a-idx)
+                                   (%bignum-ref b i)
+                                   borrow)
+          (setf (%bignum-ref a a-idx) diff)
+          (setf borrow new-borrow))))))
 
+;;; See x86-64-vm.lisp for variants with mulx
 (defun multiply-bignums (a b)
   (declare (type bignum a b)
            (optimize speed (safety 0)))
-  (let* ((a-plusp (bignum-plus-p a))
-         (b-plusp (bignum-plus-p b))
-         (a (if a-plusp a (negate-bignum-not-fully-normalized a)))
-         (b (if b-plusp b (negate-bignum-not-fully-normalized b)))
-         (len-a (%bignum-length a))
+  (let* ((len-a (%bignum-length a))
          (len-b (%bignum-length b))
          (len-res (+ len-a len-b))
-         (res (%allocate-bignum len-res))
-         (negate-res (not (eq a-plusp b-plusp))))
-    (declare (type bignum-length len-a len-b len-res))
+         (res (%allocate-bignum len-res)))
     (when (> len-a len-b)
       (rotatef a b)
       (rotatef len-a len-b))
+    (sb-c::if-vop-existsp (:named sb-vm::bignum-multiply-loop)
+      (sb-sys:%primitive sb-vm::bignum-multiply-loop a len-a b len-b res)
 
-    ;; The partial result is zero on the first iteration,
-    ;; so don't include it. And no need to zero when allocating it.
-    (let ((x (%bignum-ref a 0)))
-      (sb-c::if-vop-existsp (:named sb-vm::bignum-mult-and-add-word-loop)
-        (sb-sys:%primitive sb-vm::bignum-mult-and-add-word-loop b x len-b res)
+      ;; The partial result is zero on the first iteration,
+      ;; so don't include it. And no need to zero when allocating it.
+      (let ((x (%bignum-ref a 0)))
         (let ((carry-digit 0))
           (declare (fixnum carry-digit))
           (dotimes (index len-b)
             (declare (type bignum-index index))
-            (setf (values carry-digit
-                          (%bignum-ref res index))
+            (setf (values carry-digit (%bignum-ref res index))
                   (%multiply-and-add (%bignum-ref b index) x carry-digit)))
-          (setf (%bignum-ref res len-b) carry-digit))))
-
-    (loop for i of-type bignum-index from 1 below len-a
-          do
-          (let ((x (%bignum-ref a i))
-                (k i)
-                (carry-digit 0))
-            (declare (type bignum-index k))
-            (dotimes (j len-b)
-              (setf (values carry-digit (%bignum-ref res k))
-                    (%multiply-and-add x
-                                       (%bignum-ref b j)
-                                       (%bignum-ref res k)
-                                       carry-digit))
-              (incf k))
-            (setf (%bignum-ref res k) carry-digit)))
-    (when negate-res (negate-bignum-in-place res))
+          (setf (%bignum-ref res len-b) carry-digit))
+        (loop for i of-type bignum-index from 1 below len-a
+              do
+              (let ((x (%bignum-ref a i)))
+                (let ((k i)
+                      (carry-digit 0))
+                  (declare (type bignum-index k))
+                  (dotimes (j len-b)
+                    (setf (values carry-digit (%bignum-ref res k))
+                          (%multiply-and-add x
+                                             (%bignum-ref b j)
+                                             (%bignum-ref res k)
+                                             carry-digit))
+                    (incf k))
+                  (setf (%bignum-ref res k) carry-digit))))))
+    (unless (bignum-plus-p a)
+      (%subtract-bignum-in-place res b len-a len-b))
+    (unless (bignum-plus-p b)
+      (%subtract-bignum-in-place res a len-b len-a))
     (%normalize-bignum res len-res)))
 
 (defun multiply-bignum-and-fixnum (bignum fixnum)
   (declare (type bignum bignum) (type fixnum fixnum)
            (optimize speed (safety 0)))
-  (let* ((bignum-plus-p (bignum-plus-p bignum))
-         (fixnum-plus-p (not (minusp fixnum)))
-         (bignum (if bignum-plus-p bignum (negate-bignum-not-fully-normalized bignum)))
-         (bignum-len (%bignum-length bignum))
-         (fixnum (if fixnum-plus-p fixnum (- fixnum)))
-         (result (%allocate-bignum (1+ bignum-len))))
-    (declare (type bignum bignum result)
-             (type bignum-element-type fixnum))
-    (sb-c::if-vop-existsp (:named sb-vm::bignum-mult-and-add-word-loop)
-      (sb-sys:%primitive sb-vm::bignum-mult-and-add-word-loop bignum fixnum bignum-len result)
-      (let ((carry-digit 0))
-        (declare (fixnum carry-digit))
-        (dotimes (index bignum-len)
-          (declare (type bignum-index index))
-          (setf (values carry-digit
-                        (%bignum-ref result index))
-                (%multiply-and-add (%bignum-ref bignum index) fixnum carry-digit)))
-        (setf (%bignum-ref result bignum-len) carry-digit)))
-    (unless (eq bignum-plus-p fixnum-plus-p)
-      (negate-bignum-in-place result))
-    (%normalize-bignum result (1+ bignum-len))))
+  (cond ((eql fixnum 1)
+         bignum)
+        ((eql fixnum -1)
+         (- bignum))
+        (t
+         (let* ((bignum-len (%bignum-length bignum))
+                (abs-fixnum (abs fixnum))
+                (result (%allocate-bignum (1+ bignum-len))))
+           (declare (type bignum bignum result)
+                    (type bignum-element-type abs-fixnum))
+           (sb-c::if-vop-existsp (:named sb-vm::bignum-mult-and-add-word-loop)
+             (sb-sys:%primitive sb-vm::bignum-mult-and-add-word-loop bignum abs-fixnum bignum-len result)
+             (let ((carry-digit 0))
+               (declare (fixnum carry-digit))
+               (dotimes (index bignum-len)
+                 (declare (type bignum-index index))
+                 (setf (values carry-digit
+                               (%bignum-ref result index))
+                       (%multiply-and-add (%bignum-ref bignum index) abs-fixnum carry-digit)))
+               (setf (%bignum-ref result bignum-len) carry-digit)))
+           (unless (bignum-plus-p bignum)
+             (setf (%bignum-ref result bignum-len)
+                   (logand (- (%bignum-ref result bignum-len) abs-fixnum)
+                           most-positive-word)))
+           (when (minusp fixnum)
+             (negate-bignum-in-place result))
+           (%normalize-bignum result (1+ bignum-len))))))
 
 (sb-c::unless-vop-existsp (:named sb-vm::*/signed=>integer)
   (defun multiply-fixnums (a b)
     (declare (fixnum a b))
-    (declare (muffle-conditions compiler-note)) ; returns lispobj, so what.
     (let* ((a-minusp (minusp a))
            (b-minusp (minusp b)))
       (multiple-value-bind (high low)
@@ -708,7 +762,6 @@
 ;;; paper, but uses some clever bit-twiddling nicked from Nickle to do it.
 (declaim (inline bmod))
 (defun bmod (u v)
-  (declare (muffle-conditions compiler-note)) ; returns lispobj, so what.
   (let ((ud (%bignum-ref u 0))
         (vd (%bignum-ref v 0))
         (umask 0)
@@ -1087,6 +1140,128 @@
 (defun bignum-abs-buffer (bignum len)
   (unless (%bignum-0-or-plusp bignum len)
     (negate-bignum-buffer-in-place bignum len)))
+
+(defun bignum-abs= (a b)
+  (declare (type bignum a b)
+           (optimize speed (safety 0)))
+  (let* ((len-a (%bignum-length a))
+         (len-b (%bignum-length b))
+         (a-top (%bignum-ref a (1- len-a)))
+         (b-top (%bignum-ref b (1- len-b))))
+    (cond
+      ;; Same sign needs simple comparisons
+      ((not (logbitp (1- digit-size) (logxor a-top b-top)))
+       (and (= len-a len-b)
+            (= a-top b-top)
+            (do ((i (- len-a 2) (1- i)))
+                ((minusp i) t)
+              (unless (= (%bignum-ref a i) (%bignum-ref b i))
+                (return nil)))))
+      (t
+       (multiple-value-bind (p len-p n len-n)
+           (if (minusp (sb-c::mask-signed-field digit-size a-top))
+               (values b len-b a len-a)
+               (values a len-a b len-b))
+         ;; Lengths must either be equal or the positive number must
+         ;; be sign-extended with a zero digit.
+         (let ((len-p-1 (1- len-p)))
+           (cond ((= len-p-1 len-n)
+                  (unless (zerop (%bignum-ref p len-p-1))
+                    (return-from bignum-abs= nil))
+                  (decf len-p-1))
+                 ((/= len-p len-n)
+                  (return-from bignum-abs= nil)))
+           ;; Negation is the same as (+ (lognot x) 1),
+           ;; adding 1 will carry on until it finds the first 0 bit.
+           ;; Going from top to bottom, find the first digit that is
+           ;; not a complement, the remaning digits have to be zero.
+           (sb-c::if-vop-existsp (:named sb-vm::bignum-neg-equal-loop)
+             (sb-sys:%primitive sb-vm::bignum-neg-equal-loop p n len-n)
+             (do ((i len-p-1))
+                 ((minusp i) nil)
+               (let ((p-digit (%bignum-ref p i))
+                     (n-digit (%bignum-ref n i)))
+                 (decf i)
+                 (unless (= (logxor n-digit all-ones-digit) p-digit)
+                   (return
+                     (and (not (zerop p-digit))
+                          (zerop (logand (+ p-digit n-digit) all-ones-digit))
+                          (loop for j from i downto 0
+                                always (zerop (logior (%bignum-ref p j)
+                                                      (%bignum-ref n j))))))))))))))))
+
+(defun bignum-abs< (a b)
+  (declare (type bignum a b)
+           (optimize speed (safety 0)))
+  (let* ((len-a (%bignum-length a))
+         (len-b (%bignum-length b))
+         (a-top (%bignum-ref a (1- len-a)))
+         (b-top (%bignum-ref b (1- len-b))))
+    (cond
+      ;; Same sign is easy
+      ((not (logbitp (1- digit-size) (logxor a-top b-top)))
+       (cond ((< len-a len-b) t)
+             ((> len-a len-b) nil)
+             (t
+              (when (minusp (sb-c::mask-signed-field digit-size a-top))
+                (rotatef a b)
+                (rotatef a-top b-top))
+              (cond ((< a-top b-top) t)
+                    ((> a-top b-top) nil)
+                    (t
+                     (do ((i (- len-a 2) (1- i)))
+                         ((minusp i) nil)
+                       (let ((a-digit (%bignum-ref a i))
+                             (b-digit (%bignum-ref b i)))
+                         (unless (= a-digit b-digit)
+                           (return (< a-digit b-digit))))))))))
+      (t
+       (if (minusp (sb-c::mask-signed-field digit-size a-top))
+           ;; (< -a b) => (> b -a) => (> b (1+ (lognot a)))
+           ;; => (and (> b (lognot a)) (/= b (1+ (lognot a))))
+           (let ((len-b-1 (1- len-b)))
+             (cond ((= len-b-1 len-a)
+                    (unless (zerop (%bignum-ref b len-b-1))
+                      (return-from bignum-abs< t))
+                    (decf len-b-1))
+                   ((> len-a len-b)
+                    (return-from bignum-abs< nil))
+                   ((/= len-b len-a)
+                    (return-from bignum-abs< t)))
+             (do ((i len-b-1))
+                 ((minusp i) nil)
+               (let* ((p-digit (%bignum-ref b i))
+                      (n-digit (%bignum-ref a i))
+                      (m-digit (logxor n-digit all-ones-digit)))
+                 (decf i)
+                 ;; Similar to bignum-abs=, find the first unequal
+                 ;; complement and see which way it goes.
+                 ;; The negative A case also needs to check for equality.
+                 (unless (= m-digit p-digit)
+                   (return
+                     (and (> p-digit m-digit)
+                          (not (and (zerop (logand (+ p-digit n-digit) all-ones-digit))
+                                    (loop for j from i downto 0
+                                          always (zerop (logior (%bignum-ref b j)
+                                                                (%bignum-ref a j))))))))))))
+
+           ;; (< a -b) => (< a (1+ (lognot b))) => (<= a (lognot b))
+           (let ((len-a-1 (1- len-a)))
+             (cond ((= len-a-1 len-b)
+                    (unless (zerop (%bignum-ref a len-a-1))
+                      (return-from bignum-abs< nil))
+                    (decf len-a-1))
+                   ((> len-b len-a)
+                    (return-from bignum-abs< t))
+                   ((/= len-a len-b)
+                    (return-from bignum-abs< nil)))
+             (do ((i len-a-1))
+                 ((minusp i) t)
+               (let ((p-digit (%bignum-ref a i))
+                     (m-digit (logxor (%bignum-ref b i) all-ones-digit)))
+                 (decf i)
+                 (unless (= m-digit p-digit)
+                   (return (< p-digit m-digit)))))))))))
 
 ;;;; shifting
 
@@ -1133,8 +1308,7 @@
 ;;; locals established by the macro.
 (defun bignum-ashift-right (bignum count)
   (declare (type bignum bignum)
-           (type unsigned-byte count)
-           (muffle-conditions compiler-note))
+           (type unsigned-byte count))
   (let ((bignum-len (%bignum-length bignum)))
     (cond ((fixnump count)
            (multiple-value-bind (digits n-bits) (truncate count digit-size)
@@ -1365,30 +1539,9 @@
 
 ;;;; float conversion
 
-;;; Return T if the least significant N-BITS bits of BIGNUM are all
-;;; zero, else NIL. If the integer-length of BIGNUM is less than N-BITS,
-;;; the result is NIL, too.
-(declaim (inline bignum-lower-bits-zero-p))
-(defun bignum-lower-bits-zero-p (bignum n-bits length)
-  (declare (type bignum bignum)
-           ((and (integer 1) bignum-length) length)
-           (type bit-index n-bits))
-  (multiple-value-bind (n-full-digits n-bits-partial-digit)
-      (floor n-bits digit-size)
-    (declare (type bignum-length n-full-digits))
-    (when (> length n-full-digits)
-      (dotimes (index n-full-digits)
-        (declare (type bignum-index index))
-        (unless (zerop (%bignum-ref bignum index))
-          (return-from bignum-lower-bits-zero-p nil)))
-      (zerop (logand (1- (ash 1 n-bits-partial-digit))
-                     (%bignum-ref bignum n-full-digits))))))
-
 (declaim (inline bignum-negate-last-two))
 (defun bignum-negate-last-two (bignum &optional (len (%bignum-length bignum)))
-  (declare (bignum-length len)
-           #+sb-xc
-           (muffle-conditions compiler-note))
+  (declare (bignum-length len))
   (sb-c::if-vop-existsp (:named sb-vm::bignum-negate-last-two-loop)
     (sb-sys:%primitive sb-vm::bignum-negate-last-two-loop bignum len)
     (let* ((last1 0)
@@ -1405,28 +1558,6 @@
               (return)))
       (values last1 last2))))
 
-;;; Make a single or double float with the specified significand,
-;;; exponent and sign.
-;;; FIXME: how are these not the same as {SINGLE,DOUBLE}-FROM-BITS ???
-#-64-bit
-(declaim (inline double-float-from-bits))
-#-64-bit
-(defun double-float-from-bits (bits exp plusp)
-  (declare (fixnum exp))
-  ;; "float to pointer coercion -> return value"
-  (declare (muffle-conditions compiler-note))
-  (let ((hi (dpb exp
-                 sb-vm:double-float-hi-exponent-byte
-                 (logandc2 (ecase sb-vm:n-word-bits
-                             (32 (%bignum-ref bits 2))
-                             (64 (ash (%bignum-ref bits 1) -32)))
-                           (ash sb-vm:double-float-hidden-bit -32))))
-        (lo (logand #xffffffff (%bignum-ref bits 1))))
-    (sb-kernel:make-double-float (if plusp
-                           hi
-                           (logior hi (ash -1 sb-vm:float-sign-shift)))
-                       lo)))
-
 ;;; Convert Bignum to a float in the specified Format, rounding to the best
 ;;; approximation.
 #-64-bit
@@ -1436,32 +1567,32 @@
            (if plusp
                bignum
                (negate-bignum-not-fully-normalized bignum)))
-         (len (bignum-integer-length x))
+         (int-len (bignum-buffer-integer-length x (%bignum-length x)))
          (digits sb-vm:double-float-digits)
          (keep (+ digits digit-size))
-         (shift (- keep len))
+         (shift (- keep int-len))
          (shifted
            (if (minusp shift)
                (bignum-ashift-right x (- shift))
                (bignum-ashift-left x shift)))
          (low (%bignum-ref shifted 0))
          (round-bit (ash 1 (1- digit-size))))
-    (declare (type bignum-length len digits keep)
+    (declare (type bignum-length int-len digits keep)
              (fixnum shift))
     (labels ((round-up ()
                (let ((rounded (add-bignums shifted round-bit)))
                  (if (> (integer-length rounded) keep)
-                     (float-from-bits (bignum-ashift-right rounded 1) (1+ len))
-                     (float-from-bits rounded len))))
+                     (float-from-bits (bignum-ashift-right rounded 1) (1+ int-len))
+                     (float-from-bits rounded int-len))))
              (float-from-bits (bits len)
-               (declare (type bignum-length len))
-               (double-float-from-bits bits
-                                       (check-exponent len
-                                                       sb-vm:double-float-bias
-                                                       sb-vm:double-float-normal-exponent-max)
-                                       plusp))
+               (sb-kernel::double-from-bits
+                (if plusp 0 1)
+                (check-exponent len
+                                sb-vm:double-float-bias
+                                sb-vm:double-float-normal-exponent-max)
+                (bignum-ashift-right bits digit-size)))
              (check-exponent (exp bias max)
-               (declare (type bignum-length len))
+               (declare (type bignum-length int-len))
                (let ((exp (+ exp bias)))
                  (when (> exp max)
                    (return-from bignum-to-double-float
@@ -1469,15 +1600,14 @@
                                   1d300
                                   -1d300))))
                  exp)))
-      (cond ((not (logtest round-bit low)) (float-from-bits shifted len))
+      (cond ((not (logtest round-bit low)) (float-from-bits shifted int-len))
             ((and (= low round-bit)
-                  (dotimes
-                      (i (- (%bignum-length x) (ceiling keep digit-size)) t)
-                    (unless (zerop (%bignum-ref x i)) (return nil))))
+                  (or (not (minusp shift))
+                      (bignum-lower-bits-zero-p x (- shift) (%bignum-length x))))
              (let ((next (%bignum-ref shifted 1)))
                (if (oddp next)
                    (round-up)
-                   (float-from-bits shifted len))))
+                   (float-from-bits shifted int-len))))
             (t (round-up))))))
 
 (macrolet
@@ -1486,6 +1616,7 @@
          (flet ((const (name)
                   (package-symbolicate :sb-vm type '- name)))
            `(defun ,name (bignum)
+              (declare (muffle-conditions compiler-note))
               (let ((bignum-length (%bignum-length bignum)))
                 ;; word-sized bignums shouldn't reach here
                 (declare ((integer 2) bignum-length))
@@ -1795,9 +1926,7 @@
   (declare (type bit-index byte-pos)
            (type (integer 0 #.sb-vm:n-word-bits) byte-size-left)
            (bignum bignum)
-           (optimize speed)
-           #+sb-xc
-           (muffle-conditions compiler-note))
+           (optimize speed))
   (multiple-value-bind (word-index bit-index) (floor byte-pos digit-size)
     (let ((one (%bignum-ref bignum word-index)))
       (cond ((<= bit-index byte-size-left) ; contained in one word
@@ -1894,9 +2023,9 @@
 ;;; eliminated. This improves the performance on some CL-BENCH tests
 ;;; by up to 50%, which is probably signigicant enough to justify the
 ;;; reduction in readability that was introduced. --JES, 2004-08-07
-(defun bignum-truncate (x y)
+(declaim (inline %bignum-truncate))
+(defun %bignum-truncate (x y compute-q compute-rem)
   (declare (type bignum x y))
-  (declare (muffle-conditions compiler-note)) ; returns lispobj, so what.
   (let (truncate-x truncate-y)
     (labels
         ;; This returns a guess for the next division step. Y1 is the
@@ -1964,7 +2093,8 @@
            (declare (type bignum-length len-x len-y))
            (let* ((len-q (- len-x len-y))
                   ;; Add one for extra sign digit in case high bit is on.
-                  (q (%allocate-bignum (1+ len-q)))
+                  (q (when compute-q
+                       (%allocate-bignum (1+ len-q))))
                   (k (1- len-q))
                   (y1 (%bignum-ref truncate-y (1- len-y)))
                   (y2 (%bignum-ref truncate-y (- len-y 2)))
@@ -1976,17 +2106,19 @@
                       (type bignum-index k i i-1 i-2 low-x-digit)
                       (type bignum-element-type y1 y2))
              ;; DO NOT ASSUME THAT %ALLOCATE-BIGNUM PREZEROS
-             (setf (%bignum-ref q len-q) 0)
+             (when compute-q
+               (setf (%bignum-ref q len-q) 0))
              (loop
-              (setf (%bignum-ref q k)
-                    (try-bignum-truncate-guess
-                     ;; This modifies TRUNCATE-X. Must access
-                     ;; elements each pass.
-                     (bignum-truncate-guess y1 y2
-                                            (%bignum-ref truncate-x i)
-                                            (%bignum-ref truncate-x i-1)
-                                            (%bignum-ref truncate-x i-2))
-                     len-y low-x-digit))
+              (let ((digit (try-bignum-truncate-guess
+                            ;; This modifies TRUNCATE-X. Must access
+                            ;; elements each pass.
+                            (bignum-truncate-guess y1 y2
+                                                   (%bignum-ref truncate-x i)
+                                                   (%bignum-ref truncate-x i-1)
+                                                   (%bignum-ref truncate-x i-2))
+                            len-y low-x-digit)))
+                (when compute-q
+                  (setf (%bignum-ref q k) digit)))
               (cond ((zerop k) (return))
                     (t (decf k)
                        (decf low-x-digit)
@@ -2088,8 +2220,7 @@
            (declare (type bignum-length len-x len-y)
                     (type (integer 0 (#.digit-size)) shift))
            (cond ((zerop shift)
-                  (bignum-replace truncate-x x :end1 len-x)
-                  (bignum-replace truncate-y y :end1 len-y))
+                  (bignum-replace truncate-x x :end1 len-x))
                  (t
                   (bignum-ashift-left-unaligned x 0 shift (1+ len-x)
                                                 truncate-x)
@@ -2102,66 +2233,72 @@
       ;; to shift it to account for the initial Y shift. After we
       ;; multiple bind q and r, we first fix up the signs and then
       ;; return the normalized results.
-      (let* ((x-plusp (bignum-plus-p x))
+      (let* ((orig-x x)
+             (x-plusp (bignum-plus-p x))
              (y-plusp (bignum-plus-p y))
              (x (if x-plusp x (negate-bignum-not-fully-normalized x)))
              (y (if y-plusp y (negate-bignum-not-fully-normalized y)))
              (len-x (%bignum-length x))
              (len-y (%bignum-length y)))
+        (when (plusp (bignum-compare y x))
+          (return-from %bignum-truncate
+            (cond (compute-q (values 0 (and compute-rem orig-x)))
+                  (compute-rem orig-x)
+                  (t nil))))
         (multiple-value-bind (q r)
-            (cond ((plusp (bignum-compare y x))
-                   (let ((res (%allocate-bignum len-x)))
-                     (dotimes (i len-x)
-                       (setf (%bignum-ref res i) (%bignum-ref x i)))
-                     (values 0 res)))
-                  (t
-                   (let ((len-x+1 (1+ len-x)))
-                     ;; TODO: someone who understands this algorithm could probably figure out
-                     ;; whether these allocations can prezero fewer words.
-                     (setf truncate-x (alloc-zeroing len-x+1))
-                     (setf truncate-y (alloc-zeroing (1+ len-y)))
-                     (let ((y-shift (shift-y-for-truncate y)))
-                       (shift-and-store-truncate-buffers x len-x y
-                                                         len-y y-shift)
-                       (values (return-quotient-leaving-remainder len-x+1
-                                                                  len-y)
-                               ;; Now that RETURN-QUOTIENT-LEAVING-REMAINDER
-                               ;; has executed, we just tidy up the remainder
-                               ;; (in TRUNCATE-X) and return it.
-                               (cond
-                                 ((zerop y-shift)
-                                  (let ((res (%allocate-bignum len-y)))
-                                    (declare (type bignum res))
-                                    (bignum-replace res truncate-x :end2 len-y)
-                                    (%normalize-bignum res len-y)))
-                                 (t
-                                  (shift-right-unaligned
-                                   truncate-x 0 y-shift len-y
-                                   ((= j res-len-1)
-                                    (setf (%bignum-ref res j)
-                                          (%ashr (%bignum-ref truncate-x i)
-                                                 y-shift))
-                                    (%normalize-bignum res res-len))
-                                   res))))))))
-          (let ((quotient (cond ((eq x-plusp y-plusp) q)
-                                ((typep q 'fixnum) (the fixnum (- q)))
-                                (t (negate-bignum-in-place q))))
-                (rem (cond (x-plusp r)
-                           ((typep r 'fixnum) (the fixnum (- r)))
-                           (t (negate-bignum-in-place r)))))
-            (values (if (typep quotient 'fixnum)
-                        quotient
-                        (%normalize-bignum quotient (%bignum-length quotient)))
-                    (if (typep rem 'fixnum)
-                        rem
-                        (%normalize-bignum rem (%bignum-length rem))))))))))
+            (let ((len-x+1 (1+ len-x))
+                  (y-shift (shift-y-for-truncate y)))
+              ;; TODO: someone who understands this algorithm could probably figure out
+              ;; whether these allocations can prezero fewer words.
+              (setf truncate-x (alloc-zeroing len-x+1))
+              (setf truncate-y (if (zerop y-shift)
+                                   y
+                                   (alloc-zeroing (1+ len-y))))
+              (shift-and-store-truncate-buffers x len-x y len-y y-shift)
+              (values (return-quotient-leaving-remainder len-x+1 len-y)
+                      (if compute-rem
+                          ;; Now that RETURN-QUOTIENT-LEAVING-REMAINDER
+                          ;; has executed, we just tidy up the remainder
+                          ;; (in TRUNCATE-X) and return it.
+                          (cond
+                            ((zerop y-shift)
+                             (%normalize-bignum truncate-x len-y))
+                            (t
+                             (shift-right-unaligned
+                              truncate-x 0 y-shift len-y
+                              ((= j res-len-1)
+                               (setf (%bignum-ref truncate-x j)
+                                     (%ashr (%bignum-ref truncate-x i)
+                                            y-shift))
+                               (%normalize-bignum truncate-x res-len)))))
+                          (loop for j of-type bignum-index from 0 below len-y
+                                always (zerop (%bignum-ref truncate-x j))))))
+          (let ((rem (if compute-rem
+                         (let ((rem (cond (x-plusp r)
+                                          ((typep r 'fixnum) (the fixnum (- r)))
+                                          (t (negate-bignum-in-place r)))))
+                           (if (typep rem 'fixnum)
+                               rem
+                               (%normalize-bignum rem (%bignum-length rem))))
+                         r)))
+            (if compute-q
+                (let ((quotient (cond ((eq x-plusp y-plusp) q)
+                                      (t (negate-bignum-in-place q)))))
+                  (values (%normalize-bignum quotient (%bignum-length quotient))
+                          rem))
+                rem)))))))
+
+(defun bignum-truncate (x y)
+  (declare (type bignum x y)
+           (optimize speed (safety 0)))
+  (%bignum-truncate x y t t))
 
 ;;; Divide X by Y when Y fits in a word.
-(defun bignum-truncate-single-digit (x y)
+(declaim (inline %bignum-truncate-single-digit))
+(defun %bignum-truncate-single-digit (x y compute-q compute-rem)
   (declare (type bignum x)
-           (type (or word sb-vm:signed-word) y)
+           (type boolean compute-q compute-rem)
            (optimize (safety 0)))
-  (declare (muffle-conditions compiler-note)) ; returns lispobj, so what.
   (labels
       ((bignum-truncate-single-digit (x len-x y)
          (declare (type bignum-length len-x)
@@ -2179,39 +2316,48 @@
                     ;; normalization logic further down would avoid
                     ;; mutilating X.  Just go ahead and cons, consing's
                     ;; cheap.
-                    (values (copy-bignum x len-x) 0))
+                    (values (if compute-q (copy-bignum x len-x) nil)
+                            (if compute-rem 0 t)))
                    (t
                     (let ((n-bits (1- (integer-length y))))
                       (values
-                       (shift-right-unaligned x 0 n-bits len-x
-                                              ((= j res-len-1)
-                                               (setf (%bignum-ref res j)
-                                                     (%ashr (%bignum-ref x i) n-bits))
-                                               res)
-                                              res)
-                       (logand (%bignum-ref x 0) (1- y))))))
+                       (when compute-q
+                         (shift-right-unaligned x 0 n-bits len-x
+                                                ((= j res-len-1)
+                                                 (setf (%bignum-ref res j)
+                                                       (%ashr (%bignum-ref x i) n-bits))
+                                                 res)
+                                                res))
+                       (let ((rem-bits (logand (%bignum-ref x 0) (1- y))))
+                         (if compute-rem
+                             rem-bits
+                             (zerop rem-bits)))))))
              (cond ((sb-c::when-vop-existsp (:translate %half-bigfloor)
                       (typep y 'half-bignum-element-type))
                     (do ((i (1- (* len-x 2)) (1- i))
-                         (q (%allocate-bignum len-x))
+                         (q (when compute-q (%allocate-bignum len-x)))
                          (r 0))
                         ((minusp i)
-                         (values q r))
+                         (values q (if compute-rem r (zerop r))))
                       (declare (type half-bignum-element-type r))
                       (multiple-value-bind (q-digit r-digit)
                           (%half-bigfloor r (%half-bignum-ref x i) y)
                         (declare (type half-bignum-element-type q-digit r-digit))
-                        (setf (%half-bignum-ref q i) q-digit)
+                        (when compute-q
+                          (setf (%half-bignum-ref q i) q-digit))
                         (setf r r-digit))))
                    (t
                     (do ((i (1- len-x) (1- i))
-                         (q (%allocate-bignum len-x))
+                         (q (when compute-q (%allocate-bignum len-x)))
                          (r 0))
                         ((minusp i)
-                         (values q r))
-                      (setf (values (%bignum-ref q i)
-                                    r)
-                            (%bigfloor r (%bignum-ref x i) y))))))))
+                         (values q (if compute-rem r (zerop r))))
+                      (if compute-q
+                          (setf (values (%bignum-ref q i)
+                                        r)
+                                (%bigfloor r (%bignum-ref x i) y))
+                          (setf r
+                                (nth-value 1 (%bigfloor r (%bignum-ref x i) y))))))))))
     (let* ((x-plusp (bignum-plus-p x))
            (y-plusp t)
            (x (if x-plusp x (negate-bignum-not-fully-normalized x)))
@@ -2229,25 +2375,91 @@
                        (t
                         y)))
                 (t
-                 y)))
+                 (the word y))))
            (len-x (%bignum-length x)))
       (declare (word y))
       (multiple-value-bind (q r)
           (bignum-truncate-single-digit x len-x y)
-        (let ((quotient (cond ((eq x-plusp y-plusp) q)
-                              (t (negate-bignum-in-place q))))
-              (rem (cond (x-plusp r)
-                         ((typep r 'fixnum) (the fixnum (- r)))
-                         (t (- r)))))
-          (values (%normalize-bignum quotient (%bignum-length quotient))
-                  rem))))))
+        (let ((rem (if compute-rem
+                       (cond (x-plusp r)
+                             ((typep r 'fixnum) (the fixnum (- r)))
+                             (t (- r)))
+                       r)))
+          (if compute-q
+              (let ((quotient (let ((q1 (cond ((eq x-plusp y-plusp) q)
+                                              (t (negate-bignum-in-place q)))))
+                                (%normalize-bignum q1 (%bignum-length q1)))))
+                (values quotient rem))
+              rem))))))
+
+(defun bignum-truncate-single-digit (x y)
+  (declare (optimize speed (safety 0)))
+  (%bignum-truncate-single-digit x y t t))
+
+(defun integer-divisible-p (number divisor)
+  (declare (optimize speed (safety 0)))
+  (macrolet ((single-digit-bignum-p (x)
+               #+(or x86-64 x86 ppc64 arm64)
+               `(or (typep ,x 'word)
+                    (typep ,x 'sb-vm:signed-word))
+               ;; Other backends don't have native double-word/word division,
+               ;; and their bigfloor implementation doesn't handle
+               ;; full-width divisors.
+               #-(or x86-64 x86 ppc64 arm64)
+               `(or (typep ,x '(unsigned-byte ,(1- sb-vm:n-word-bits)))
+                    (typep ,x '(integer ,(- 1 (expt 2 (- sb-vm:n-word-bits 1)))
+                                ,(1- (expt 2 (- sb-vm:n-word-bits 1))))))))
+    (sb-kernel::number-dispatch ((number integer) (divisor integer))
+      ((fixnum fixnum)
+       (zerop (rem number divisor)))
+      ((fixnum bignum)
+       (or (zerop number)
+           (and (= number most-negative-fixnum)
+                (= divisor (- most-negative-fixnum)))))
+      ((bignum fixnum)
+       (%bignum-truncate-single-digit number divisor nil nil))
+      ((bignum bignum)
+       (if (single-digit-bignum-p divisor)
+           (%bignum-truncate-single-digit number divisor nil nil)
+           (%bignum-truncate number divisor nil nil))))))
+
+(defun integer-truncate-divisible-p (number divisor)
+  (declare (optimize speed (safety 0)))
+  (macrolet ((single-digit-bignum-p (x)
+               #+(or x86-64 x86 ppc64 arm64)
+               `(or (typep ,x 'word)
+                    (typep ,x 'sb-vm:signed-word))
+               ;; Other backends don't have native double-word/word division,
+               ;; and their bigfloor implementation doesn't handle
+               ;; full-width divisors.
+               #-(or x86-64 x86 ppc64 arm64)
+               `(or (typep ,x '(unsigned-byte ,(1- sb-vm:n-word-bits)))
+                    (typep ,x '(integer ,(- 1 (expt 2 (- sb-vm:n-word-bits 1)))
+                                ,(1- (expt 2 (- sb-vm:n-word-bits 1))))))))
+    (sb-kernel::number-dispatch ((number integer) (divisor integer))
+      ((fixnum fixnum)
+       (multiple-value-bind (q r) (truncate number divisor)
+         (values q (zerop r))))
+      ((fixnum bignum)
+       (cond ((zerop number)
+              (values 0 t))
+             ((and (= number most-negative-fixnum)
+                   (= divisor (- most-negative-fixnum)))
+              (values -1 t))
+             (t
+              (values 0 nil))))
+      ((bignum fixnum)
+       (%bignum-truncate-single-digit number divisor t nil))
+      ((bignum bignum)
+       (if (single-digit-bignum-p divisor)
+           (%bignum-truncate-single-digit number divisor t nil)
+           (%bignum-truncate number divisor t nil))))))
 
 ;;; This is used by %output-integer-in-base for repeatedly dividing a
 ;;; bignum by a base into a preallocated quotient bignum.
 (declaim (inline bignum-truncate-single-digit-to))
 (defun bignum-truncate-single-digit-to (x y q len)
-  (declare (muffle-conditions compiler-note)
-           (type bignum x q)
+  (declare (type bignum x q)
            (type word y)
            (bignum-index len)
            (optimize speed (safety 0)))
@@ -2298,6 +2510,11 @@
                `(defun ,(symbolicate 'unary-truncate- type '-to-bignum-div) (quot number divisor)
                   (declare (inline ,decode))
                   (if (zerop divisor)
+                      ;; Considering that this whole file silences compiler notes, it seems like a
+                      ;; DECLARE shouldn't be needed here. But I think block compilation causes
+                      ;; MAYBE-EMIT-COERCE-EFFICIENCY-NOTE to occur at a time when some specials
+                      ;; aren't bound as they are during earlier phases, resulting in
+                      ;; get-handled-conditions doing the wrong thing.
                       (locally (declare (muffle-conditions compiler-note))
                         (error 'division-by-zero :operation 'truncate
                                                  :operands (list number divisor)))
@@ -2325,7 +2542,7 @@
 (defun truncate-double-float-to-bignum-truncating-div (quot number divisor)
   (declare (inline sb-kernel:integer-decode-double-float))
   (if (zerop divisor)
-      (locally (declare (muffle-conditions compiler-note)) (error 'division-by-zero :operation 'truncate :operands (list number divisor)))
+      (error 'division-by-zero :operation 'truncate :operands (list number divisor))
       (multiple-value-bind (bits exp sign)
           (sb-kernel:integer-decode-double-float quot)
         (let ((truncated
@@ -2397,7 +2614,7 @@
                                       bits)))
                         (multiple-value-bind (digits remaining) (truncate exp digit-size)
                           (dotimes (i digits)
-                            do (mixf result 0))
+                            (mixf result 0))
                           ;; Taken from bignum-ashift-left-fixnum.
                           (let* ((right-half (ldb (byte digit-size 0)
                                                   (ash bits remaining)))
@@ -2440,7 +2657,8 @@
 ;;; to be used post-build. It references the BIGNUM-NEGATE-LOOP macro,
 ;;; which had been deliberately excluded from the target due to a surrounding
 ;;; (EVAL-WHEN (:COMPILE-TOPLEVEL :EXECUTE) ...) form.
-(let ((s 'negate-bignum-buffer-in-place))
+#-sb-devel
+(dolist (s '(negate-bignum-buffer-in-place %bignum-truncate %bignum-truncate-single-digit))
   (clear-info :function :inlining-data s)
   (clear-info :function :inlinep s)
   (clear-info :source-location :declaration s))

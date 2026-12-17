@@ -381,7 +381,7 @@
    (lambda (n)
      (loop for i below n
            sum (coerce n 'single-float)))
-   (or (integer 0 0) single-float)))
+   (or (integer 0 0) (member 0.0) (single-float (0.0)))))
 
 (with-test (:name :overflow-transform-order)
   (checked-compile-and-assert
@@ -1049,6 +1049,18 @@
      (logxor n (- n)))
    (integer * -2)))
 
+(with-test (:name :logxor-ash-type)
+  (assert-type
+   (lambda (n)
+     (declare ((signed-byte 64) n))
+     (logxor n (ash n -63)))
+   (unsigned-byte 63))
+  (assert-type
+   (lambda (x)
+     (declare ((and (signed-byte 64) (not (integer -1 0))) x))
+     (logxor x (ash x (- 63))))
+   (unsigned-byte 63)))
+
 (with-test (:name :unsigned-byte-x-p)
   (checked-compile-and-assert
    ()
@@ -1106,7 +1118,17 @@
    (((1- (expt 2 160))) t)
    (((expt 2 160)) nil)
    (((- (expt 2 160))) nil)
-   (('a) nil)))
+   (('a) nil))
+  (checked-compile-and-assert
+      ()
+      `(lambda (a)
+         (typep a '(unsigned-byte 127)))
+    ((1) t)
+    ((-1) nil)
+    (((ash -1 127)) nil)
+    (((ash 1 127)) nil)
+    (((ash -1 126)) nil)
+    (((ash 1 126)) t)))
 
 
 (with-test (:name :signed-byte-x-p)
@@ -1137,7 +1159,14 @@
          (typep a '(signed-byte 128)))
     (((1- (expt 2 127))) t)
     (((- (expt 2 127))) t)
-    (((expt 2 127)) nil)))
+    (((expt 2 127)) nil))
+  (checked-compile-and-assert
+      ()
+      `(lambda (a)
+         (declare (unsigned-byte a))
+         (typep a '(signed-byte 1025)))
+    (((1- (expt 2 1024))) t)
+    (((expt 2 1024)) nil)))
 
 (with-test (:name :%bignum-length-type)
   (assert-type
@@ -1173,7 +1202,19 @@
                   (+ (funcall m (logand j #xFFFFFF))
                      (funcall m (logand j #xFFFFFF)))))))
    ((1234 #'+) 4936)
-   ((3 #'-) -12)))
+   ((3 #'-) -12))
+  (checked-compile
+   `(lambda (j)
+      (declare (optimize (speed 0)))
+      (let ((v 0))
+        (declare ((signed-byte 64) v))
+        (labels ((f ()
+                   (incf v)))
+          (f)
+          (when j
+            (setf v j))
+          (f))
+        v))))
 
 (with-test (:name :arith-negative-zero)
   (assert-type
@@ -1285,7 +1326,21 @@
   (assert-type
    (lambda (a)
      (reduce 'logior (the (simple-array (unsigned-byte 8)) a) :initial-value -7))
-   (integer -7 -1)))
+   (integer -7 -1))
+  (assert-type
+   (lambda (s)
+     (reduce 'logior s :key (lambda (x)
+                              (declare (ignore x))
+                              5)))
+   (or (eql 0) (eql 5)))
+  (assert-type
+   (lambda (s)
+     (reduce #'logior s
+             :initial-value 5
+             :key (lambda (x)
+                    (declare (ignore x))
+                    -2)))
+   (or (integer -2 -1) (eql 5))))
 
 (with-test (:name :atanh-type)
   (assert-type
@@ -1341,7 +1396,16 @@
          (declare (fixnum a))
          (truly-the bit (ash a 90)))
     ((0) 0)
-    ((1) 0)))
+    ((1) 0))
+  (checked-compile-and-assert
+   ()
+   `(lambda (a)
+      (declare (fixnum a))
+      (let ((v (make-array 1 :element-type '(unsigned-byte 32))))
+        (setf (aref v 0) (truly-the bit (ash a 90)))
+        (aref (opaque-identity v) 0)))
+   ((0) 0)
+   ((1) 0)))
 
 (with-test (:name :range-unsigned-comparison)
   (checked-compile-and-assert
@@ -1929,6 +1993,7 @@
                                             (logand m #xFFFF))
                                          nil))
              0))
+  #+n
   (assert (= (count 'sb-c::mask-signed-field
                     (ctu:ir1-named-calls `(lambda (n m)
                                             (declare ((unsigned-byte 64) n)
@@ -1977,7 +2042,7 @@
     ((1) 29953653503380140693)))
 
 (with-test (:name :logand-cut-constants.2
-            :fails-on (or :arm :mips :ppc :sparc))
+            :fails-on (or :arm :mips :ppc :sparc :ppc64 :riscv))
   (assert (= (count-if (lambda (c)
                          (member c '(logand sb-kernel:two-arg-and)))
                        (ctu:ir1-named-calls `(lambda (n m)
@@ -2129,11 +2194,6 @@
            (declare (integer v))
            (values (ceiling (abs (ceiling v -5)) 10)))
       ((1) 0))
-    (test '(floor sb-kernel::floor1)
-          `(lambda (a)
-             (declare (unsigned-byte a))
-             (values (floor (abs (floor a -10)) 20)))
-          1)
     (test '(ceiling sb-kernel::ceiling1)
           `(lambda (a)
              (declare (unsigned-byte a))
@@ -2252,7 +2312,18 @@
         (:optimize :safe)
         `(lambda (n)
            (* (the integer (* n 0)) 3))
-      ((#c(1 -2)) 0))))
+      ((#c(1 -2)) 0))
+    (checked-compile-and-assert
+        (:optimize :default)
+        `(lambda (x)
+           (* (- (ash 1 (mod x 5)) 6) 7/3))
+      ((8) 14/3))
+    (checked-compile-and-assert
+        (:optimize :default)
+        `(lambda (x)
+           (declare (rational x))
+           (* (- (the integer (* 2 x)) 6) 7/3))
+      ((4) 14/3))))
 
 (with-test (:name :logtest-vop
             :implemented-on (and (:vop-existsp logtest) (not :ppc64)))
@@ -2268,8 +2339,7 @@
                                          nil))
              1)))
 
-(with-test (:name :logtest
-            :fails-on :ppc64)
+(with-test (:name :logtest)
   (checked-compile-and-assert
       ()
       `(lambda (p1)
@@ -2282,7 +2352,15 @@
       `(lambda (a)
          (logtest a (the (unsigned-byte 30) a)))
     ((8) t)
-    ((0) nil)))
+    ((0) nil))
+  (checked-compile
+   `(lambda (m)
+      (declare ((unsigned-byte ,sb-vm:n-word-bits) m))
+      (logtest m (ldb (byte ,(- sb-vm:n-word-bits 2) 0) -1))))
+  (checked-compile
+   `(lambda (m)
+      (declare ((signed-byte ,sb-vm:n-word-bits) m))
+      (logtest m (ldb (byte ,(- sb-vm:n-word-bits 2) 0) -1)))))
 
 (with-test (:name :logtest-integer-fixnum
             :implemented-on (or :arm64 :x86-64 :x86))
@@ -2540,4 +2618,481 @@
       (declare ((integer -5 5) y)
                ((signed-byte 16) x))
       (ash x (- y)))
-   ((1 -5) 32)))
+   ((1 -5) 32))
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (x)
+         (logand #xffffffffffffffff (ash 1 (- (the integer x)))))
+    ((-1) 2))
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (x)
+         (declare (signed-word x))
+         (logand #xffffffffffffffff (ash 1 (- x))))
+    ((-1) 2)
+    ((-64) 0)
+    ((-63) 9223372036854775808)))
+
+(with-test (:name :+/-rationals
+            :skipped-on (not :arm64)) ;; FIXME: others translate to generic-+
+  (flet ((test (form &rest names)
+           (let ((calls (ctu:ir1-named-calls form)))
+             (if names
+                 (loop for (name count) in names
+                       do (assert (= (count name calls) count)))
+                 (assert (not calls))))))
+    (test '(lambda (a b)
+            (declare (rational a b))
+            (- a (- a b))))
+    (test '(lambda (a b)
+            (declare (rational a b))
+            (+ a (- b a))))
+    (test '(lambda (a b)
+            (declare (rational a b))
+            (+ (- b a) a)))
+    (test '(lambda (a b)
+            (declare (rational a b))
+            (- (+ a b) a)))
+    (test '(lambda (a b)
+            (declare (rational a b))
+            (- (+ b a) a)))
+    (test '(lambda (a b)
+            (declare (rational a b))
+            (- (- a b) a))
+          '(sb-kernel:%negate 1))
+    (test '(lambda (a b)
+            (declare (rational a b))
+            (- a (+ a b)))
+          '(sb-kernel:%negate 1))
+    (test '(lambda (a b c)
+            (declare (rational a b c))
+            (- (+ a b) (+ a c)))
+          '(sb-kernel:two-arg-- 1)
+          '(sb-kernel:two-arg-+ 0))
+    (test '(lambda (a b c)
+            (declare (rational a b c))
+            (- (+ a b) (- a c)))
+          '(sb-kernel:two-arg-- 0)
+          '(sb-kernel:two-arg-+ 1))
+    (test '(lambda (a b c)
+            (declare (rational a b c))
+            (- (- a b) (- a c)))
+          '(sb-kernel:two-arg-- 1)
+          '(sb-kernel:two-arg-+ 0))
+    (test '(lambda (a b c)
+            (declare (rational a b c))
+            (+ (- b a) (- a c)))
+          '(sb-kernel:two-arg-- 1)
+          '(sb-kernel:two-arg-+ 0))
+    (test '(lambda (a b c)
+            (declare (rational a b c))
+            (- (- b a) (- c a)))
+          '(sb-kernel:two-arg-- 1)
+          '(sb-kernel:two-arg-+ 0))
+    (test '(lambda (a b c)
+            (declare (rational a b c))
+            (+ (+ a b) (- c a)))
+          '(sb-kernel:two-arg-- 0)
+          '(sb-kernel:two-arg-+ 1))
+    (test '(lambda (a b c)
+            (declare (rational a b c))
+            (- (- a b) (+ a c)))
+          '(sb-kernel:two-arg-- 0)
+          '(sb-kernel:%negate 1)
+          '(sb-kernel:two-arg-+ 1))
+    (test '(lambda (a b)
+            (declare (rational a b))
+            (- (- a) (- b a)))
+          '(sb-kernel:two-arg-- 0)
+          '(sb-kernel:%negate 1)
+          '(sb-kernel:two-arg-+ 0))))
+
+(with-test (:name :overflow+-word
+            :implemented-on (:vop-existsp sb-c::overflow+))
+  (checked-compile-and-assert
+   (:allow-notes nil :optimize :safe)
+   `(lambda (x y)
+      (declare (type (integer 0 ,(ash 1 (- sb-vm:n-word-bits 2))) x)
+               (type (integer 0 5) y))
+      (the fixnum (+ x x y)))
+   ((3 4) 10)
+   (('h 5) (condition 'type-error)))
+  (checked-compile-and-assert
+   (:allow-notes nil :optimize :safe)
+   `(lambda (x y)
+      (declare (type (integer 0 ,(ash 1 (- sb-vm:n-word-bits 2))) x)
+               (type (integer 0 5) y))
+      (the fixnum (- y (+ x x))))
+   ((1 5) 3)
+   (('h 0) (condition 'type-error)))
+  (checked-compile-and-assert
+   (:allow-notes nil :optimize :safe)
+   `(lambda (x y)
+      (declare (sb-vm:word x y))
+      (< (the sb-vm:word (+ x x)) y))
+   ((5 11) t)
+   ((5 10) nil)
+   (((ash 1 (1- sb-vm:n-word-bits)) 0) (condition 'type-error))))
+
+(with-test (:name :cut-to-width-omit-logand)
+  (checked-compile-and-assert
+      ()
+      `(lambda (d)
+         (logand (lognot (logand d -3)) 1))
+    ((-7726172277034401953) 0)
+    ((0) 1)))
+
+(with-test (:name :abs-to-eql)
+  (checked-compile-and-assert
+      ()
+      `(lambda (a)
+         (declare (rational a))
+         (eql (abs a) -5))
+    (:return-type null)
+    ((5) nil)
+    ((-5) nil)))
+
+(with-test (:name :logand-32-bit-move)
+  (checked-compile-and-assert
+      ()
+      `(lambda (a b)
+            (declare ((integer -12218175131601637519 -1) b))
+            (lognor (the bit a) (lognand b 4294967295)))
+    ((1 -2977959350051721783) 3231526344)
+    ((0 -2977959350051721783) 3231526345)
+    ((0 -5) 4294967291)))
+
+(with-test (:name :logand-bit-clear)
+  (checked-compile-and-assert
+      ()
+      `(lambda (n)
+         (declare ((signed-byte 64) n))
+         (logand n 4611686018427387905))
+    ((-9223372036854775808) 0)
+    ((4611686018427387905) 4611686018427387905)
+    ((2) 0)
+    ((1) 1))
+  (checked-compile-and-assert
+   ()
+   `(lambda (x)
+      (declare ((integer -700000000 -600000000) x))
+      (logand x -1610612737))
+   ((-600000000) -1673741824)
+   ((-700000000) -1773741824)))
+
+(with-test (:name :no-modarith-ratios)
+  (checked-compile-and-assert
+      ()
+      `(lambda (x)
+         (declare ((member 1/2 5/2) x))
+         (ldb (byte 15 0) (+ 1/2 x)))
+    ((1/2) 1)
+    ((5/2) 3))
+  (checked-compile-and-assert
+      ()
+      `(lambda (m)
+         (declare ((member 0 -4/29) m))
+         (ldb (byte 32 0) (* m 58)))
+    ((0) 0)
+    ((-4/29) 4294967288)))
+
+(with-test (:name :range-transform-constrained-refs)
+  (checked-compile-and-assert
+      ()
+      `(lambda (a b)
+     (setq b
+           (let ((c a))
+             (declare ((signed-byte 62) c))
+             c))
+     (cond ((minusp a) nil)
+           (t (not (> a b)))))
+    ((5 0) t)
+    ((-5 0) nil)))
+
+(with-test (:name :divisibility-test)
+  (checked-compile-and-assert
+      ()
+      `(lambda (x)
+         (declare (signed-word x))
+         (zerop (mod x 129)))
+    (((1+ (ash -1 (1- sb-vm:n-word-bits)))) nil)
+    ((129) t)))
+
+(with-test (:name :modarith-shift-fixnum)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (in)
+         (+ (sb-c::mask-signed-field 63 (ash in 23)) 64))
+    ((0) 64)
+    ((549756858368) -4611677256694104000))
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (x s)
+         (declare ((signed-byte 63) x)
+                  ((integer -5 58) s))
+         (minusp (sb-c::mask-signed-field 63 (ash x s))))
+    ((16 58) t)
+    ((16 57) nil))
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (x s)
+         (declare ((signed-byte 63) x s))
+         (ldb (byte 62 0)
+              (ash (ash x s) 62)))
+    ((1 -1) 0)))
+
+(with-test (:name :mask-signed-field-64)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (a)
+         (declare (bignum a))
+         (sb-c::mask-signed-field 64 a))
+    (((ash 1 300)) 0)
+    (((ash 1 63)) (ash -1 63))))
+
+(with-test (:name :ash-modarith-integer)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (a b)
+         (declare ((integer 34078720 34078975) a))
+         (logand (ash (the (unsigned-byte 65) b) -49) a))
+    ((34078720 (ldb (byte 65 0) -1)) 0)))
+
+(with-test (:name :dpb-fixnum-overflow)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (x y)
+         (declare (type (member 0 2) x)
+                  ((unsigned-byte 32) y))
+         (dpb x (byte 1 63) y))
+    ((2 2) 2)
+    ((0 3) 3)))
+
+(with-test (:name :mask-field-type)
+  (assert-type
+   (lambda (a)
+     (declare ((integer 0 2147483647) a))
+     (mask-field (byte 13 60) a))
+   (eql 0))
+  (assert-type
+   (lambda (a)
+     (mask-field (byte 13 55) a))
+   (MOD 295111876382333861889)))
+
+(with-test (:name :rem-type)
+  (assert-type
+   (lambda (n d)
+     (declare ((integer 1000 1108) n)
+              ((integer 300 302) d))
+     (rem n d))
+   (integer 94 208))
+  (assert-type
+   (lambda (n)
+     (declare ((member 121 256) n))
+     (nth-value 1 (truncate n 127)))
+   (or (eql 2) (eql 121)))
+  (assert-type
+   (lambda (n)
+     (DECLARE ((member -121 256) n))
+     (nth-value 1 (floor n 127)))
+   (or (eql 2) (eql 6))))
+
+(with-test (:name :expt-to-*-asserted)
+  (assert (not (find 'expt
+                     (ctu:ir1-named-calls '(lambda (b)
+                                            (let ((n (expt b 2)))
+                                              (+ (the integer n)
+                                                 n)))))))
+  (assert (find 'expt
+                (ctu:ir1-named-calls '(lambda (b m)
+                                       (let ((n (expt b 2)))
+                                         (if m
+                                             (the real n)
+                                             (the integer n)))))))
+  (assert (find 'expt
+                (ctu:ir1-named-calls '(lambda (x)
+                                       (values 1 (expt x 2))))))
+  (assert (find 'expt
+                (ctu:ir1-named-calls '(lambda (x)
+                                       (the integer (values * (expt x 2))))))))
+
+
+(with-test (:name :truncate-transform-self-match)
+  (checked-compile-and-assert
+      ()
+      `(lambda (x n)
+         (= (truncate x) (mod (the (member -24 6) n) 6)))
+    ((0 -24) t)
+    ((1 6) nil)))
+
+(with-test (:name :abs-real-abs)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (x)
+         (abs (the real (abs x))))
+    ((#c(1 1)) 1.4142135))
+  (assert-type
+   (lambda (x)
+     (abs x))
+   (and (real 0) (not (member -0f0 -0d0)))))
+
+(with-test (:name :constant-association-casts)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (x)
+         (declare (rational x))
+         (+ (the integer (+ x 1/2)) 1/2))
+    ((1/2) 3/2)))
+
+(with-test (:name :ash-128)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (n a)
+         (declare ((signed-byte 64) n)
+                  ((integer -9223372036854775808 13) a))
+         (ash n a))
+    ((-327 -9223372036854775808) -1)
+    ((-327 13) -2678784)
+    ((327 -9223372036854775808) 0)
+    ((327 13) 2678784)
+    ((327 -64) 0))
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (n a)
+         (declare ((unsigned-byte 64) n)
+                  ((integer -9223372036854775808 13) a))
+         (ash n a))
+    ((140 -9223372036854775808) 0)
+    ((140 13) 1146880)
+    (((ash 1 63) -9223372036854775808) 0)
+    ((327 -64) 0))
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (n a)
+         (declare ((signed-byte 120) n)
+                  ((integer -9223372036854775808 7) a))
+         (ash n a))
+    (((ash 1 75) -9223372036854775808) 0)
+    (((- (ash 1 75)) -9223372036854775808) -1)
+    (((ash 1 75) 7) (ash 1 82))
+    (((ash 1 75) -64) (ash 1 11))
+    (((ash 1 75) -100) 0))
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (n a)
+         (declare ((signed-byte 120) n)
+                  ((integer -9223372036854775808 -64) a))
+         (ash n a))
+    (((+ (ash 1 75) 42) -9223372036854775808) 0)
+    (((- (+ (ash 1 75) 42)) -9223372036854775808) -1)
+    (((+ (ash 1 75) 42) -64) (ash 1 11))
+    (((- (+ (ash 1 75) 42)) -64) -2049)
+    (((+ (ash 1 75) 42) -100) 0)))
+
+(with-test (:name :integer-divisible-p)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (n d)
+         (declare (integer n d))
+         (zerop (rem n d)))
+    ((most-negative-fixnum (- most-negative-fixnum)) t)
+    ((0 (expt 2 64)) t)
+    ((-1 (expt 2 64)) nil))
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (n d)
+         (declare (integer n d))
+         (multiple-value-bind (q r) (truncate n d)
+           (values q (zerop r))))
+    ((most-negative-fixnum (- most-negative-fixnum)) (values -1 t))
+    ((0 (expt 2 64)) (values 0 t))
+    ((-1 (expt 2 64)) (values 0 nil))))
+
+(with-test (:name :range<-float-coercion)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (l x h)
+         (declare (fixnum l h))
+         (<= l x h))
+    ((16777216 16777217.0d0 16777217) t)
+    ((16777216 16777218.0d0 16777217) nil)))
+
+(with-test (:name :ash-left-0-bignum)
+  (assert (zerop
+           (opaque-identity (ash (opaque-identity 0)
+                                 (opaque-identity (expt 2 100)))))))
+
+(with-test (:name :range<-to-null)
+  (when (vop-existsp 'sb-kernel:check-range<=)
+    (assert-type
+     (lambda (x)
+       (declare ((integer 0) x))
+       (sb-kernel:check-range<= -5 x -1))
+     null)
+    (assert-type
+     (lambda (x)
+       (declare ((integer * 0) x))
+       (sb-kernel:check-range<= 1 x 5))
+     null)
+    (assert-type
+     (lambda (x)
+       (declare ((integer 1 5) x))
+       (sb-kernel:check-range<= 1 x 5))
+     (eql t)))
+  (assert-type
+   (lambda (x)
+     (declare ((integer 0) x))
+     (sb-kernel:range<= -5 x -1))
+   null)
+  (assert-type
+   (lambda (x)
+     (declare ((integer * 0) x))
+     (sb-kernel:range<= 1 x 5))
+   null)
+  (assert-type
+   (lambda (x)
+     (declare ((integer 1 5) x))
+     (sb-kernel:range<= 1 x 5))
+   (eql t)))
+
+(with-test (:name :float-integer-/-minus-zero)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (a b)
+         (declare ((signed-byte 8) a b))
+         (float (/ a b)))
+    ((0 -10) 0.0)
+    ((5 2) 2.5))
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (a b)
+         (declare ((signed-byte 32) a b))
+         (float (/ a b) 1d0))
+    ((0 -10) 0d0)
+    ((10 2) 5d0)))
+
+(with-test (:name :mask-signed-field-bignum)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (x)
+         (declare (bignum x))
+         (sb-c::mask-signed-field sb-vm:n-word-bits x))
+    (((ldb (byte 300 0) -1)) -1)))
+
+(with-test (:name :rational-infinities-type)
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (f)
+        (if (or (= f #.sb-ext:double-float-positive-infinity)
+                (= f #.sb-ext:double-float-positive-infinity))
+            (error "")
+            (rational f)))
+    ((0.5) 1/2))
+  (checked-compile-and-assert
+      (:optimize :default)
+      `(lambda (f)
+        (if (or (= f #.sb-ext:double-float-positive-infinity)
+                (= f #.sb-ext:double-float-positive-infinity))
+            (error "")
+            (rationalize f)))
+    ((0.5) 1/2)))

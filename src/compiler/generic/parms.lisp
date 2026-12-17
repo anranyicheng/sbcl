@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -93,7 +93,6 @@
          (small-space-forms
           (mapcan
            (lambda (name-and-size)
-             (declare (notinline member)) ; no xperfecthash
              (destructuring-bind (space size) name-and-size
                (let* ((relocatable
                        (member space `(#+relocatable-static-space ,@'(safepoint static)
@@ -165,7 +164,6 @@
     ;; On these it's called through the internal errors mechanism
     #-(or arm arm64 x86-64) undefined-alien-fun-error
     sb-di::handle-breakpoint
-    sb-di::handle-single-step-trap
     #+win32 sb-kernel::handle-win32-exception
     #+sb-safepoint sb-thread::run-interruption
     enter-alien-callback
@@ -232,8 +230,6 @@
     #-sb-thread *control-stack-start* ; ditto
     #-sb-thread *control-stack-end*   ; ditto
 
-    #-sb-thread *stepping*
-
     ;; threading support
     #+sb-thread sb-thread::*starting-threads*
     *free-tls-index* ; always exists for benefit of C runtime
@@ -295,7 +291,7 @@
 
 (defconstant-eqx common-static-fdefns
     `(;; This is the standard set of assembly routines that need to call into lisp.
-      ;; A few backends add TWO-ARG-/= and others to this, in their {arch}/parms
+      ;; A few backends add TWO-ARG-<= and others to this, in their {arch}/parms
       two-arg-+
       two-arg--
       two-arg-*

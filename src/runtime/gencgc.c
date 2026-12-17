@@ -6,7 +6,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -33,7 +33,6 @@
 #include "interr.h"
 #include "globals.h"
 #include "interrupt.h"
-#include "validate.h"
 #include "lispregs.h"
 #include "arch.h"
 #include "gc.h"
@@ -71,10 +70,6 @@ int gencgc_verbose = 0;
 /*
  * GC structures and variables
  */
-
-/* the total bytes allocated. These are seen by Lisp DYNAMIC-USAGE. */
-os_vm_size_t bytes_allocated = 0;
-os_vm_size_t auto_gc_trigger = 0;
 
 /* the source and destination generations. These are set before a GC starts
  * scavenging. */
@@ -574,7 +569,7 @@ struct new_area {
 static struct new_area *new_areas;
 static int new_areas_index;
 int new_areas_index_hwm; // high water mark
-
+int new_unboxed_areas = 0;
 /* Add a new area to new_areas. */
 static void
 add_new_area(page_index_t first_page, size_t offset, size_t size)
@@ -711,6 +706,8 @@ gc_close_region(struct alloc_region *alloc_region, int page_type)
         /* Add the region to the new_areas if requested. */
         if (boxed_type_p(page_type))
             add_new_area(first_page, orig_first_page_bytes_used, region_size);
+        else
+            new_unboxed_areas = 1;
 
     } else if (!orig_first_page_bytes_used) {
         /* The first page is completely unused. Unallocate it */
@@ -804,7 +801,10 @@ void *gc_alloc_large(sword_t nbytes, int page_type)
                   et_bzeroing);
 
     /* Add the region to the new_areas if requested. */
-    if (boxed_type_p(page_type)) add_new_area(first_page, 0, nbytes);
+    if (boxed_type_p(page_type))
+        add_new_area(first_page, 0, nbytes);
+    else
+        new_unboxed_areas = 1;
 
     // page may have not needed zeroing, but first word was stored,
     // turning the putative object temporarily into a page filler object.
@@ -1222,7 +1222,10 @@ copy_potential_large_object(lispobj object, sword_t nwords,
 
         /* Add the region to the new_areas if requested. */
         gc_in_situ_live_nwords += nbytes>>WORD_SHIFT;
-        if (boxed_type_p(page_type)) add_new_area(first_page, 0, nbytes);
+        if (boxed_type_p(page_type))
+            add_new_area(first_page, 0, nbytes);
+        else
+            new_unboxed_areas = 1;
 
         return object;
     }
@@ -1441,9 +1444,20 @@ static lispobj conservative_root_p(lispobj addr, page_index_t addr_page_index)
         return 0;
     }
 
-    /* For non-code, the pointer's lowtag and widetag must correspond.
+    /* Boxed pages are especially easy to handle: a pointer that points to a word holding a
+     * good widetag where compute_lispobj reconstructs the pointer in 'addr' is accepted
+     * as an unambiguous pointer, even if accidentally taking raw bits to be a descriptor.
      * The putative object header can safely be read even if it turns out
      * that the pointer is not valid, because 'addr' was in bounds for the page.
+     */
+    if (page->type == PAGE_TYPE_BOXED) {
+        unsigned char widetag = widetag_of(native_pointer(addr));
+        if (other_immediate_lowtag_p(widetag) && widetag_good_for_boxed_page_p(widetag)
+            && compute_lispobj(native_pointer(addr)) == addr)
+            return addr;
+        return 0;
+    }
+    /* For all other page types, the pointer's lowtag and widetag must correspond.
      * Note that this can falsely pass if looking at the interior of an unboxed
      * array that masquerades as a Lisp object header by random chance. */
     if (widetag_of(native_pointer(addr)) != FILLER_WIDETAG
@@ -1498,6 +1512,24 @@ static lispobj conservative_root_p(lispobj addr, page_index_t addr_page_index)
         && widetag_of(object_start) != FILLER_WIDETAG)
         return addr;
     return 0;
+}
+#endif
+
+#ifdef LISP_FEATURE_X86_64
+lispobj dynamic_space_obj_from_ambiguous_ptr(void* word, page_index_t page)
+{
+
+    lispobj result = 0;
+    lispobj object = conservative_root_p((lispobj)word, page);
+    if (object) {
+        if (object != AMBIGUOUS_POINTER)
+            return object;
+        lispobj* found = search_dynamic_space(word);
+        if (found && widetag_of(found) != FILLER_WIDETAG
+            && compute_lispobj(found) == (lispobj)word)
+            result = (lispobj)word;
+    }
+    return result;
 }
 #endif
 
@@ -1767,6 +1799,17 @@ void deposit_filler(char* from, char* to) {
     gc_assert((nwords - 1) <= 0x7FFFFF);
     page_index_t page = find_page_index(from);
     gc_assert(find_page_index(to-1) == page);
+
+    /* With boxed pages, clobbering stale object headers guarantees that any word satisfying
+     * widetag_good_for_boxed_page_p is live. This makes it trivial to detect stack words that
+     * point to objects without having to iterate from page_scan_start looking for a match.
+     * We could walk the dead range with precision, stomping on only the headers words, however
+     * using a blunt tool is ok too, so just zero-fill. Stepping by objects at this point is
+     * tricky because forwarded resized objects leave a gap at their old size, not their new
+     * size. After zero-filling, we also place a filler object.
+     */
+    if (page_table[page].type == PAGE_TYPE_BOXED) memset(from, 0, nbytes);
+
     *(lispobj*)from = make_filler_header(nwords);
     long unsigned last_card;
     switch (page_table[page].type) {
@@ -2679,6 +2722,7 @@ scavenge_newspace(generation_index_t generation)
     /* Turn on the recording of new areas. */
     gc_assert(new_areas_index == 0);
     new_areas = new_areas_1;
+    new_unboxed_areas = 0;
 
     /* Start with a full scavenge. */
     if (GC_LOGGING) fprintf(gc_activitylog(), "newspace full scav\n");
@@ -2689,7 +2733,7 @@ scavenge_newspace(generation_index_t generation)
 
     while (1) {
         if (GC_LOGGING) fprintf(gc_activitylog(), "newspace loop\n");
-        if (!new_areas_index && !immobile_scav_queue_count) { // possible stopping point
+        if (!new_areas_index && !new_unboxed_areas && immobile_worklist_is_empty()) { // possible stopping point
             if (!test_weak_triggers(0, 0))
                 break; // no work to do
             // testing of triggers can't detect whether any triggering object
@@ -2697,8 +2741,13 @@ scavenge_newspace(generation_index_t generation)
             // from the pending list. So check again if allocations occurred,
             // which is only if not all triggers referenced already-live objects.
             gc_close_collector_regions(0); // update new_areas from regions
-            if (!new_areas_index && !immobile_scav_queue_count)
+            if (!new_areas_index && immobile_worklist_is_empty()) {
+                if (new_unboxed_areas) {
+                    new_unboxed_areas = 0;
+                    continue;
+                }
                 break; // still no work to do
+            }
         }
         /* Move the current to the previous new areas */
         struct new_area *previous_new_areas = new_areas;
@@ -2710,8 +2759,9 @@ scavenge_newspace(generation_index_t generation)
         /* Prepare to record new areas. Alternate between using new_areas_1 and 2 */
         new_areas = (new_areas == new_areas_1) ? new_areas_2 : new_areas_1;
         new_areas_index = 0;
+        new_unboxed_areas = 0;
 
-        scavenge_immobile_newspace();
+        drain_immobile_space_worklist();
         /* Check whether previous_new_areas had overflowed. */
         if (previous_new_areas_index >= NUM_NEW_AREAS) {
 
@@ -3146,8 +3196,7 @@ static void pin_call_chain_and_boxed_registers(struct thread* th) {
 #endif
 
 #if !GENCGC_IS_PRECISE
-extern void visit_context_registers(void (*proc)(os_context_register_t, void*),
-                                    os_context_t *context, void*);
+static void visit_thread_stack_ranges(struct thread*, void*);
 static void NO_SANITIZE_ADDRESS NO_SANITIZE_MEMORY
 conservative_stack_scan(struct thread* th,
                         __attribute__((unused)) generation_index_t gen,
@@ -3205,9 +3254,11 @@ conservative_stack_scan(struct thread* th,
 # elif defined(LISP_FEATURE_SB_THREAD)
 
 #ifdef LISP_FEATURE_NONSTOP_FOREIGN_CALL
-    lispobj* csp = th->control_stack_pointer;
+    lispobj* csp = (lispobj *) csp_around_foreign_call(th);
+    if (!csp)
+        csp = th->control_stack_pointer;
     if (csp)
-      esp = (void*) csp;
+        esp = (void*) csp;
 #endif
 
     int i;
@@ -3240,32 +3291,7 @@ conservative_stack_scan(struct thread* th,
             esp, (int)(th->control_stack_end - (lispobj*)esp),
             (th == get_sb_vm_thread()) ? " CURRENT":""); */
 
-    // Words on the stack which point into the stack are likely
-    // frame pointers or alien or DX object pointers. In any case
-    // there's no need to call preserve_pointer on them since
-    // they definitely don't point to the heap.
-    // See the picture at alloc_thread_struct() as a reminder.
-#ifdef LISP_FEATURE_UNIX
-    lispobj exclude_from = (lispobj)th->control_stack_start;
-    lispobj exclude_to = (lispobj)th + dynamic_values_bytes;
-#define potential_heap_pointer(word) !(exclude_from <= word && word < exclude_to)
-#else
-    // We can't use the heuristic of excluding words that appear to point into
-    // 'struct thread' on win32 because ... I don't know why.
-    // See https://groups.google.com/g/sbcl-devel/c/8s7mrapq56s/m/UaAjYPqKBAAJ
-#define potential_heap_pointer(word) 1
-#endif
-
-    lispobj* ptr;
-    for (ptr = esp; ptr < th->control_stack_end; ptr++) {
-        lispobj word = *ptr;
-        // Also note that we can eliminate small fixnums from consideration
-        // since there is no memory on the 0th page.
-        // (most OSes don't let users map memory there, though they used to).
-        if (word >= BACKEND_PAGE_BYTES && potential_heap_pointer(word)) {
-            preserve_pointer(word, 0);
-        }
-    }
+    visit_thread_stack_ranges(th, esp);
 }
 #endif
 
@@ -3306,6 +3332,30 @@ __attribute__((unused)) static void check_contiguity()
         while (!page_ends_contiguous_block_p(last, page_table[first].gen)) ++last;
         first = last + 1;
       }
+}
+
+
+static void maybe_pin_csp_guard_page (__attribute__((unused)) struct thread* th) {
+    /* Normally the pages are unprotected in sig_stop_for_gc_handler,
+     * except if things weren't stopped. */
+#if defined LISP_FEATURE_NONSTOP_FOREIGN_CALL || defined LISP_FEATURE_SB_SAFEPOINT
+    if (th->state_word.control_stack_guard_page_protected)
+        return;
+    lispobj* return_page = (lispobj *) CONTROL_STACK_RETURN_GUARD_PAGE(th);
+    lispobj* addr;
+
+    /* Don't bother unprotecting/reprotecting the pages, just pin everything. */
+#ifdef LISP_FEATURE_STACK_GROWS_DOWNWARD_NOT_UPWARD
+    lispobj* return_page_end = (lispobj *)((os_vm_address_t)return_page + STACK_GUARD_SIZE);
+    for (addr = return_page; addr < return_page_end; addr++)
+        pin_exact_root(*addr);
+#else
+    lispobj* guard_page = (lispobj *) CONTROL_STACK_GUARD_PAGE(th);
+    for (addr = return_page; addr < guard_page; addr++)
+        pin_exact_root(*addr);
+#endif
+
+#endif
 }
 
 static void finish_code_metadata();
@@ -3428,6 +3478,7 @@ garbage_collect_generation(generation_index_t generation, int raise,
 #elif defined reg_LINK_RETURN
             pin_call_chain_and_boxed_registers(th);
 #endif
+            maybe_pin_csp_guard_page(th);
         }
     }
 
@@ -3440,11 +3491,16 @@ garbage_collect_generation(generation_index_t generation, int raise,
     }
 #endif
 
-    // Thread creation optionally no longer synchronizes the creating and
-    // created thread. When synchronized, the parent thread is responsible
-    // for pinning the start function for handoff to the created thread.
-    // When not synchronized, The startup parameters are pinned via this list
-    // which will always be NIL if the feature is not enabled.
+    /* A nascent thread no longer depends on its creator thread to ensure liveness
+     * of the critically important heap objects needed to start itself up, such as
+     * the initial function and arguments. We used to rely on synchronized ownership
+     * transfer of those objects, and a semaphore signaling that hand-off was complete.
+     * (The crux of the problem is that a thread prior to being linked via all_threads
+     * lacks any GC state, especially stack roots.)
+     * Currently the startup is mediated through SB-THREAD::*STARTING-THREADS* which
+     * transiently contains data for zero or more new threads. Not only must data be
+     * kept live, but objects must be pinned (not moved) until the native thread
+     * constructor and new_thread_trampoline have reached a stable state */
 #ifdef STARTING_THREADS
     lispobj pin_list = SYMBOL(STARTING_THREADS)->value;
     for ( ; pin_list != NIL ; pin_list = CONS(pin_list)->cdr ) {
@@ -3521,23 +3577,33 @@ garbage_collect_generation(generation_index_t generation, int raise,
     {
         struct thread *th;
         for_each_thread(th) {
-            scav_binding_stack((lispobj*)th->binding_stack_start,
-                               (lispobj*)get_binding_stack_pointer(th),
-                               compacting_p() ? 0 : gc_mark_obj);
+            bindingstack_vals_visit(th->binding_stack_start, get_binding_stack_pointer(th),
+                                    compacting_p() ? 0 : gc_mark_obj);
             /* do the tls as well */
             lispobj* from = &th->lisp_thread;
-            lispobj* to = (lispobj*)(SymbolValue(FREE_TLS_INDEX,0) + (char*)th);
+            lispobj* to = (lispobj*)(SYMBOL(FREE_TLS_INDEX)->value + (char*)th);
             sword_t nwords = to - from;
             if (compacting_p())
                 scavenge(from, nwords);
             else
                 gc_mark_range(from, nwords);
+#ifdef LISP_FEATURE_TLS_BASED_MV_RETURN
+            from = th->mv_return_values;
+            nwords = thread_mv_cell_count(th);
+            if (compacting_p())
+                scavenge(from,nwords);
+            else
+                gc_mark_range(from, nwords);
+#endif
         }
     }
 
     if (!compacting_p()) {
 #ifdef LISP_FEATURE_PERMGEN
         remember_all_permgen();
+#endif
+#ifdef LISP_FEATURE_SYSTEM_TLABS
+        gc_scavenge_arenas(enqueue_static_like_range);
 #endif
         extern void execute_full_mark_phase();
         extern void execute_full_sweep_phase();
@@ -3566,8 +3632,7 @@ garbage_collect_generation(generation_index_t generation, int raise,
     if (TEXT_SPACE_START) heap_scavenge((lispobj*)TEXT_SPACE_START, text_space_highwatermark);
 #endif
 #ifdef LISP_FEATURE_SYSTEM_TLABS
-    extern void gc_scavenge_arenas();
-    gc_scavenge_arenas();
+    gc_scavenge_arenas(heap_scavenge);
 #endif
 
     /* All generations but the generation being GCed need to be
@@ -3661,7 +3726,7 @@ garbage_collect_generation(generation_index_t generation, int raise,
     scavenge_newspace(new_space);
     if (save_lisp_gc_iteration == 2) finish_code_metadata();
 
-    scan_binding_stack();
+    bindingstack_syms_fix();
     smash_weak_pointers();
     /* Return private-use pages to the general pool so that Lisp can have them */
     gc_dispose_private_pages();
@@ -3852,18 +3917,6 @@ collect_garbage(generation_index_t last_gen)
 
     ensure_region_closed(code_region, PAGE_TYPE_CODE);
     if (gencgc_verbose > 2) fprintf(stderr, "[%d] BEGIN gc(%d)\n", n_lisp_gcs, last_gen);
-
-#ifdef LISP_FEATURE_IMMOBILE_SPACE
-  if (ENABLE_PAGE_PROTECTION) {
-      // Unprotect the in-use ranges. Any page could be written during scavenge
-#ifndef LISP_FEATURE_ARM64
-      // ARM64 does not use fixedobj space (FIXEDOBJ_SPACE_START=0).
-      os_protect((os_vm_address_t)FIXEDOBJ_SPACE_START,
-                 (lispobj)fixedobj_free_pointer - FIXEDOBJ_SPACE_START,
-                 OS_VM_PROT_ALL);
-#endif
-  }
-#endif
 
     lispobj* cur_thread_approx_stackptr =
         (lispobj*)ALIGN_DOWN((uword_t)&last_gen, N_WORD_BYTES);
@@ -4748,8 +4801,6 @@ static uword_t verify_range(lispobj* start, lispobj* end, void* arg)
     }
     return 0;
 }
-
-extern void save_gc_crashdump(char *, lispobj*);
 
 static int count_immobile_objects(__attribute__((unused)) int gen, int res[3])
 {

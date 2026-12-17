@@ -1073,3 +1073,9 @@ Form: C   Context: EVAL; lexically bound
 
 (test-util:with-test (:name :symbol-macrolet-declarations)
   (assert (eql (symbol-macrolet-special 10) 10)))
+
+(test-util:with-test (:name (defmethod sb-sys:%primitive)
+                      :skipped-on :interpreter)
+  (eval '(defmethod primitive-in-method ()
+           (sb-sys:%primitive sb-c:current-stack-pointer)))
+  (eval '(primitive-in-method)))

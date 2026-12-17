@@ -3,7 +3,7 @@
 # This software is part of the SBCL system. See the README file for
 # more information.
 #
-# This software is derived from the CMU CL system, which was
+# This software is derived from the CMUCL system, which was
 # written at Carnegie Mellon University and released into the
 # public domain. The software is in the public domain and is
 # provided with absolutely no warranty. See the COPYING and CREDITS
@@ -72,15 +72,18 @@ endif
 
 COMMON_SRC = alloc.c arena.c backtrace.c breakpoint.c coalesce.c	\
 	coreparse.c dynbind.c funcall.c gc-common.c globals.c		\
-	hopscotch.c interr.c interrupt.c largefile.c main.c		\
+	hopscotch.c interr.c interrupt.c main.c				\
 	math.c monitor.c murmur_hash.c os-common.c parse.c              \
-	perfecthash.c print.c time.c                                    \
+	print.c time.c                                                  \
 	regnames.c runtime.c safepoint.c save.c                         \
 	sc-offset.c search.c stringspace.c thread.c stop-the-world.c    \
-	validate.c var-io.c vars.c wrap.c
+	var-io.c vars.c wrap.c
 
 ifndef LISP_FEATURE_WIN32
 COMMON_SRC += run-program.c sprof.c
+endif
+ifdef LISP_FEATURE_LARGEFILE
+COMMON_SRC += largefile.c
 endif
 
 C_SRC = $(COMMON_SRC) ${ARCH_SRC} ${OS_SRC} ${GC_SRC}

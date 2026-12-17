@@ -84,24 +84,23 @@
   (declare (type (alien (* os-context-t)) context))
   (let* ((pc (context-pc context))
          (instruction (sap-ref-32 pc 0))
-         (trap-number (ldb (byte 8 5) instruction))
-         (error-number (cond
-                         ((>= trap-number sb-vm:error-trap)
-                          (prog1
-                              (- trap-number sb-vm:error-trap)
-                            (setf trap-number sb-vm:error-trap)))
-                         (t
-                          (prog1 (sap-ref-8 pc 4)
-                            (setf pc (sap+ pc 1))))))
-         (first-arg (ldb (byte 8 13) instruction))
-         (first-offset (ldb (byte 5 0) first-arg))
-         (first-sc (ldb (byte 2 5) first-arg)))
-    (declare (type system-area-pointer pc))
+         (trap-number (ldb trap-code-byte instruction)))
     (if (= trap-number invalid-arg-count-trap)
         (values #.(error-number-or-lose 'invalid-arg-count-error)
                 '(#.arg-count-sc)
                 trap-number)
-        (let ((length (sb-kernel::error-length error-number)))
+        (let* ((error-number (cond
+                               ((>= trap-number sb-vm:error-trap)
+                                (prog1
+                                    (- trap-number sb-vm:error-trap)
+                                  (setf trap-number sb-vm:error-trap)))
+                               (t
+                                (prog1 (sap-ref-8 pc 4)
+                                  (setf pc (sap+ pc 1))))))
+               (first-arg (ldb trap-arg-byte instruction))
+               (first-offset (ldb (byte 5 0) first-arg))
+               (first-sc (ldb (byte 2 5) first-arg))
+               (length (sb-kernel::error-length error-number)))
           (declare (type (unsigned-byte 8) length))
           (unless (or (= first-arg zr-offset)
                       (zerop length))
@@ -120,6 +119,26 @@
                                               first-offset)
                               args))
                     trap-number))))))
+
+;;; Return the target of the call instruction in the current signal
+;;; context.
+(defun context-call-site-target (context instruction)
+  (declare (type (alien (* os-context-t)) context))
+  (with-pinned-context-code-object (context)
+    (let* ((pc (context-pc context))
+           (instruction (or instruction (sap-ref-32 pc 0))))
+      (cond ((= (ldb (byte 6 26) instruction) #b100101)
+             ;; B, BL: target = PC + sign_extend(imm26) * 4
+             (sap+ pc (* 4 (sb-disassem:sign-extend
+                            (ldb (byte 26 0) instruction)
+                            26))))
+            ((= (ldb (byte 7 25) instruction) #b1101011)
+             ;; BR, BLR: target = register Rn
+             (int-sap (context-register context
+                                        (ldb (byte 5 5) instruction))))
+            (t
+             (error "Unrecognized call instruction: ~x, pc: ~x"
+                    instruction pc))))))
 
 ;;; Undo the effects of XEP-ALLOCATE-FRAME
 ;;; and point PC to FUNCTION
@@ -154,7 +173,7 @@
     void
     (dst (* char))
     (src (* char))
-    (char signed))
+    (n size-t))
 
   (define-alien-routine jit-copy-code-constants
     void

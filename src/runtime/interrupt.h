@@ -2,7 +2,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -13,6 +13,7 @@
 #define _INCLUDE_INTERRUPT_H_
 
 #include "runtime.h"
+#include "os.h"
 #include <signal.h> // for NSIG
 #include <stdbool.h>
 #include <string.h>
@@ -56,15 +57,16 @@ extern void maybe_save_gc_mask_and_block_deferrables(os_context_t *context);
  *   about arguments, and it needs to be able to pass a frobbable
  *   context to the callee...
  *
- *   There are cases when nesting handlers is exactly what we want:
- *   eg. SIGINT.
+ *   There are cases when nesting handlers is exactly what we want
+ *   (e.g. SIGINT).
  *
  *   There are cases when we probably want to drop duplicate signals
- *   on the floor if they arrive before the previous one has been handled.
- *   Eg. SIGPROF.
+ *   on the floor if they arrive before the previous one has been
+ *   handled (e.g. SIGPROF).
  *
  *   There are cases when we probably want to handle duplicate signals
- *   after the previous handler has returned, not before. Eg. SIGALARM.
+ *   after the previous handler has returned, not before (e.g.
+ *   SIGALARM).
  *
  * -- NS 2007-01-29
  */
@@ -118,6 +120,7 @@ extern bool handle_guard_page_triggered(os_context_t *,os_vm_address_t);
 /* assembly language stub that executes trap_PendingInterrupt */
 extern void do_pending_interrupt(void);
 #endif
+extern char* memory_fault_emulation_trap;
 
 #ifdef LISP_FEATURE_SB_THREAD
 extern void sig_stop_for_gc_handler(int, siginfo_t*, os_context_t*);
@@ -137,6 +140,9 @@ extern void handle_trap(os_context_t *context, int trap);
 #ifndef LISP_FEATURE_WIN32
 extern void lisp_memory_fault_error(os_context_t *context,
                                     os_vm_address_t addr);
+extern void handle_guard_or_memfault(int signal, siginfo_t *info,
+                                     os_context_t *context,
+                                     os_vm_address_t addr);
 #endif
 
 #include "thread.h"
@@ -154,13 +160,10 @@ void thruption_handler(int signal, siginfo_t *info, os_context_t *context);
 # endif
 #endif
 
-#ifdef LISP_FEATURE_WIN32
-# define REAL_SIGSET_SIZE_BYTES (4)
-#else
+#ifdef LISP_FEATURE_UNIX
 /* FIXME: do not rely on NSIG being a multiple of 8.
  * In fact it is *not* a multiple of 8 - it it 65 on x86-64-linux */
 # define REAL_SIGSET_SIZE_BYTES ((NSIG/8))
-#endif
 
 static inline void sigcopyset(sigset_t *to, sigset_t *from) {
 #ifdef ADDRESS_SANITIZER
@@ -168,5 +171,6 @@ static inline void sigcopyset(sigset_t *to, sigset_t *from) {
 #endif
     memcpy(to, from, REAL_SIGSET_SIZE_BYTES);
 }
+#endif
 
 #endif

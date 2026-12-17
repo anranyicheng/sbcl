@@ -1,5 +1,5 @@
 ;;;; Gray streams implementation for SBCL, based on the Gray streams
-;;;; implementation for CMU CL, based on the stream-definition-by-user
+;;;; implementation for CMUCL, based on the stream-definition-by-user
 ;;;; proposal by David N. Gray.
 
 ;;;; This software is part of the SBCL system. See the README file for
@@ -28,8 +28,8 @@
 (!def-stream-generic stream-element-type (stream)
   (:documentation
    "Return a type specifier for the kind of object returned by the
-  STREAM. The class FUNDAMENTAL-CHARACTER-STREAM provides a default method
-  which returns CHARACTER."))
+  STREAM. The class SB-GRAY:FUNDAMENTAL-CHARACTER-STREAM provides a
+  default method which returns CHARACTER."))
 
 (defmethod stream-element-type ((stream fundamental-character-stream))
   'character)
@@ -125,9 +125,9 @@
 
 (defgeneric stream-peek-char (stream)
   (:documentation
-   "This is used to implement PEEK-CHAR; this corresponds to PEEK-TYPE of NIL.
-  It returns either a character or :EOF. The default method calls
-  STREAM-READ-CHAR and STREAM-UNREAD-CHAR."))
+   "This is used to implement PEEK-CHAR; this corresponds to `PEEK-TYPE`
+  of NIL. It returns either a character or :EOF. The default method
+  calls STREAM-READ-CHAR and STREAM-UNREAD-CHAR."))
 
 (defmethod stream-peek-char ((stream fundamental-character-input-stream))
   (let ((char (stream-read-char stream)))
@@ -229,7 +229,7 @@
    "Return the column number where the next character
   will be written, or NIL if that is not meaningful for this stream.
   The first column on a line is numbered 0. This function is used in
-  the implementation of PPRINT and the FORMAT ~T directive. For every
+  the implementation of PPRINT and the FORMAT `~T` directive. For every
   character output stream class that is defined, a method must be
   defined for this function, although it is permissible for it to
   always return NIL."))
@@ -237,7 +237,7 @@
 (defmethod stream-line-column ((stream fundamental-character-output-stream))
    nil)
 
-;;; STREAM-LINE-LENGTH is a CMU CL extension to Gray streams.
+;;; STREAM-LINE-LENGTH is a CMUCL extension to Gray streams.
 ;;; FIXME: Should we support it? Probably not..
 (defgeneric stream-line-length (stream)
   (:documentation "Return the stream line length or NIL."))
@@ -281,15 +281,15 @@
 
 (defgeneric stream-terpri (stream)
   (:documentation
-   "Writes an end of line, as for TERPRI. Returns NIL. The default
-  method does (STREAM-WRITE-CHAR stream #\NEWLINE)."))
+   "Write an end of line, like TERPRI, and return NIL. The default
+  method does (STREAM-WRITE-CHAR stream `#\\Newline`)."))
 
 (defmethod stream-terpri ((stream fundamental-character-output-stream))
   (stream-write-char stream #\Newline))
 
 (defgeneric stream-fresh-line (stream)
   (:documentation
-   "Outputs a new line to the Stream if it is not positioned at the
+   "Output a new line to STREAM if it is not positioned at the
   beginning of a line. Returns T if it output a new line, nil
   otherwise. Used by FRESH-LINE. The default method uses
   STREAM-START-LINE-P and STREAM-TERPRI."))
@@ -301,7 +301,7 @@
 
 (defgeneric stream-finish-output (stream)
   (:documentation
-   "Attempts to ensure that all output sent to the Stream has reached
+   "Attempt to ensure that all output sent to STREAM has reached
   its destination, and only then returns false. Implements
   FINISH-OUTPUT. The default method does nothing."))
 
@@ -310,7 +310,7 @@
 
 (defgeneric stream-force-output (stream)
   (:documentation
-   "Attempts to force any buffered output to be sent. Implements
+   "Attempt to force any buffered output to be sent. Implements
   FORCE-OUTPUT. The default method does nothing."))
 
 (defmethod stream-force-output ((stream fundamental-output-stream))
@@ -327,11 +327,12 @@
 (defgeneric stream-advance-to-column (stream column)
   (:documentation
    "Write enough blank space so that the next character will be
-  written at the specified column. Returns true if the operation is
-  successful, or NIL if it is not supported for this stream. This is
-  intended for use by by PPRINT and FORMAT ~T. The default method uses
-  STREAM-LINE-COLUMN and repeated calls to STREAM-WRITE-CHAR with a
-  #\SPACE character; it returns NIL if STREAM-LINE-COLUMN returns NIL."))
+   written at the specified column. Returns true if the operation is
+   successful, or NIL if it is not supported for this stream. This is
+   intended for use by by PPRINT and FORMAT `~T`. The default method
+   uses STREAM-LINE-COLUMN and repeated calls to STREAM-WRITE-CHAR
+   with a #\\SPACE character; it returns NIL if STREAM-LINE-COLUMN
+   returns NIL."))
 
 (defmethod stream-advance-to-column ((stream fundamental-character-output-stream)
                                      column)

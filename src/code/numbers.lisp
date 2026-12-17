@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -155,7 +155,19 @@
 ;;;; (Granted that the difference between very clever and charmingly naivve
 ;;;; can sometimes be sliced exceedingly thing...)
 
-(macrolet ((define-arith (op init doc)
+(macrolet ((define-arith-list (name op init)
+             `(defun ,name (numbers)
+                (declare (explicit-check))
+                (unless (consp numbers)
+                  (when numbers (bogus-arg-to-values-list-error numbers))
+                  (return-from ,name ,init))
+                (let ((result (the number (car numbers))))
+                  (do ((cur (cdr numbers) (cdr cur)))
+                      ((atom cur)
+                       (when cur (bogus-arg-to-values-list-error cur))
+                       result)
+                    (setq result (,op result (car cur)))))))
+           (define-arith (op init doc)
              `(defun ,op (&rest numbers)
                 (declare (explicit-check))
                 ,doc
@@ -164,6 +176,8 @@
                       (do-rest-arg ((n) numbers 1 result)
                         (setq result (,op result n))))
                     ,init))))
+  (define-arith-list +-list + 0)
+  (define-arith-list *-list * 1)
   (define-arith + 0
     "Return the sum of its arguments. With no args, returns 0.")
   (define-arith * 1
@@ -216,31 +230,56 @@
         (complex (,op (realpart x) y) (,op (imagpart x) 0)))
 
        (((foreach fixnum bignum) ratio)
-        (let* ((dy (denominator y))
-               (n (,op (* x dy) (numerator y))))
-          (%make-ratio n dy)))
-       ((ratio integer)
-        (let* ((dx (denominator x))
-               (n (,op (numerator x) (* y dx))))
-          (%make-ratio n dx)))
+        (if (= x 0)
+            (,op y)
+            (dispatch-ratio (y ny dy (dispatch-type x))
+              (let ((n (,op (* x dy) ny)))
+                (%make-ratio n dy)))))
+       ((ratio (foreach fixnum bignum))
+        (if (= y 0)
+            x
+            (dispatch-ratio (x nx dx (dispatch-type y))
+              (let ((n (,op nx (* y dx))))
+                (%make-ratio n dx)))))
        ((ratio ratio)
-        (let* ((nx (numerator x))
-               (dx (denominator x))
-               (ny (numerator y))
-               (dy (denominator y))
-               (g1 (gcd dx dy)))
-          (if (eql g1 1)
-              (%make-ratio (,op (* nx dy) (* dx ny)) (* dx dy))
-              (let* ((t2 (truncate dx g1))
-                     (t1 (,op (* nx (truncate dy g1)) (* t2 ny)))
-                     (g2 (gcd t1 g1)))
-                (cond ((eql t1 0) 0)
-                      ((eql g2 1)
-                       (%make-ratio t1 (* t2 dy)))
-                      (t (let* ((nn (truncate t1 g2))
-                                (t3 (truncate dy g2))
-                                (nd (if (eql t2 1) t3 (* t2 t3))))
-                           (if (eql nd 1) nn (%make-ratio nn nd))))))))))))
+        (dispatch-two-ratios
+            (nx (numerator x))
+            (ny (numerator y))
+            (dx (denominator x))
+            (dy (denominator y))
+            (if (eql dx dy)
+                (let ((t1 (,op nx ny)))
+                  (if (eql t1 0)
+                      0
+                      (let ((g2 (gcd t1 dx)))
+                        (if (eql g2 1)
+                            (%make-ratio t1 dx)
+                            (let ((nn (truncate t1 g2))
+                                  (nd (truncate dx g2)))
+                              (if (eql nd 1)
+                                  nn
+                                  (%make-ratio nn nd)))))))
+
+                (let ((g1 (gcd dx dy)))
+                  (if (eql g1 1)
+                      (%make-ratio (,op (* nx dy) (* dx ny)) (* dx dy))
+                      (let* ((t2 (truncate dx g1))
+                             (ty1 (truncate dy g1))
+                             (t1 (,op (* nx ty1) (* t2 ny))))
+                        (if (eql t1 0)
+                            0
+                            (let ((g2 (gcd t1 g1)))
+                              (cond ((eql g2 1)
+                                     (%make-ratio t1 (* t2 dy)))
+                                    ((eql g2 g1)
+                                     (let* ((nn (truncate t1 g1))
+                                            (nd (if (eql t2 1) ty1 (* t2 ty1))))
+                                       (if (eql nd 1) nn (%make-ratio nn nd))))
+                                    (t
+                                     (let* ((nn (truncate t1 g2))
+                                            (t3 (* (truncate g1 g2) ty1))
+                                            (nd (if (eql t2 1) t3 (* t2 t3))))
+                                       (if (eql nd 1) nn (%make-ratio nn nd))))))))))))))))
 
 (two-arg-+/- two-arg-+ + add-bignums)
 (two-arg-+/- two-arg-- - subtract-bignum)
@@ -248,17 +287,28 @@
 (defun two-arg-* (x y)
   (declare (explicit-check))
   (flet ((integer*ratio (x y)
-           (if (eql x 0) 0
-               (let* ((ny (numerator y))
-                      (dy (denominator y))
-                      (gcd (gcd x dy)))
-                 (if (eql gcd 1)
-                     (%make-ratio (* x ny) dy)
-                     (let ((nn (* (truncate x gcd) ny))
-                           (nd (truncate dy gcd)))
-                       (if (eql nd 1)
-                           nn
-                           (%make-ratio nn nd)))))))
+           (cond ((eql x 0)
+                  0)
+                 ((eql x 1)
+                  y)
+                 ((= x -1)
+                  (%make-ratio (- (numerator y)) (denominator y)))
+                 (t
+                  (let* ((ny (numerator y))
+                         (dy (denominator y)))
+                    (cond ((= ny 1)
+                           (/ x dy))
+                          ((= ny -1)
+                           (/ (- x) dy))
+                          (t
+                           (let ((gcd (gcd x dy)))
+                             (if (eql gcd 1)
+                                 (%make-ratio (* x ny) dy)
+                                 (let ((nn (* (truncate x gcd) ny))
+                                       (nd (truncate dy gcd)))
+                                   (if (eql nd 1)
+                                       nn
+                                       (%make-ratio nn nd)))))))))))
          (complex*real (x y)
            (canonical-complex (* (realpart x) y) (* (imagpart x) y))))
     (number-dispatch ((x number) (y number))
@@ -414,11 +464,12 @@ The second returned value is the remainder."
     (number-dispatch ((number real) (divisor real))
       ((fixnum fixnum) (truncate number divisor))
       ((fixnum bignum)
-       (if (single-digit-bignum-p divisor)
-           (bignum-truncate-single-digit (make-small-bignum number) divisor)
-           (bignum-truncate (make-small-bignum number) divisor)))
+       (if (and (= number most-negative-fixnum)
+                (= divisor (- most-negative-fixnum)))
+           (values -1 0)
+           (values 0 number)))
       ((ratio (foreach (eql 1) fixnum bignum))
-       (dispatch-ratio (number numerator denominator)
+       (dispatch-ratio (number numerator denominator (dispatch-type divisor))
          (multiple-value-bind (q rem) (truncate numerator
                                                 (* denominator divisor))
            (values q (%make-ratio rem denominator)))))
@@ -466,13 +517,13 @@ The second returned value is the remainder."
   (macrolet ((truncate-float (rtype)
                `(floor (coerce number ',rtype) (coerce divisor ',rtype)))
              (single-digit-bignum-p (x)
-               #+(or x86-64 x86 ppc64)
+               #+(or x86-64 x86 ppc64 arm64)
                `(or (typep ,x 'word)
                     (typep ,x 'sb-vm:signed-word))
                ;; Other backends don't have native double-word/word division,
                ;; and their bigfloor implementation doesn't handle
                ;; full-width divisors.
-               #-(or x86-64 x86 ppc64)
+               #-(or x86-64 x86 ppc64 arm64)
                `(or (typep ,x '(unsigned-byte ,(1- sb-vm:n-word-bits)))
                     (typep ,x '(integer ,(- 1 (expt 2 (- sb-vm:n-word-bits 1)))
                                 ,(1- (expt 2 (- sb-vm:n-word-bits 1)))))))
@@ -486,12 +537,13 @@ The second returned value is the remainder."
     (number-dispatch ((number real) (divisor real))
       ((fixnum fixnum) (floor number divisor))
       ((fixnum bignum)
-       (fixup
-        (if (single-digit-bignum-p divisor)
-            (bignum-truncate-single-digit (make-small-bignum number) divisor)
-            (bignum-truncate (make-small-bignum number) divisor))))
+       (if (if (minusp number)
+               (plusp divisor)
+               (and (plusp number) (minusp divisor)))
+           (values -1 (+ number divisor))
+           (values 0 number)))
       ((ratio (foreach (eql 1) fixnum bignum))
-       (dispatch-ratio (number numerator denominator)
+       (dispatch-ratio (number numerator denominator (dispatch-type divisor))
          (let* ((q-num numerator)
                 (q-den (* denominator divisor))
                 (rem-den denominator))
@@ -547,13 +599,13 @@ The second returned value is the remainder."
   (macrolet ((truncate-float (rtype)
                `(ceiling (coerce number ',rtype) (coerce divisor ',rtype)))
              (single-digit-bignum-p (x)
-               #+(or x86-64 x86 ppc64)
+               #+(or x86-64 x86 ppc64 arm64)
                `(or (typep ,x 'word)
                     (typep ,x 'sb-vm:signed-word))
                ;; Other backends don't have native double-word/word division,
                ;; and their bigfloor implementation doesn't handle
                ;; full-width divisors.
-               #-(or x86-64 x86 ppc64)
+               #-(or x86-64 x86 ppc64 arm64)
                `(or (typep ,x '(unsigned-byte ,(1- sb-vm:n-word-bits)))
                     (typep ,x '(integer ,(- 1 (expt 2 (- sb-vm:n-word-bits 1)))
                                 ,(1- (expt 2 (- sb-vm:n-word-bits 1)))))))
@@ -567,12 +619,17 @@ The second returned value is the remainder."
     (number-dispatch ((number real) (divisor real))
       ((fixnum fixnum) (ceiling number divisor))
       ((fixnum bignum)
-       (fixup
-        (if (single-digit-bignum-p divisor)
-            (bignum-truncate-single-digit (make-small-bignum number) divisor)
-            (bignum-truncate (make-small-bignum number) divisor))))
+       (cond ((and (= number most-negative-fixnum)
+                   (= divisor (- most-negative-fixnum)))
+              (values -1 0))
+             ((if (minusp number)
+                  (minusp divisor)
+                  (and (plusp number) (plusp divisor)))
+              (values 1 (- number divisor)))
+             (t
+              (values 0 number))))
       ((ratio (foreach (eql 1) fixnum bignum))
-       (dispatch-ratio (number numerator denominator)
+       (dispatch-ratio (number numerator denominator (dispatch-type divisor))
          (let* ((q-num numerator)
                 (q-den (* denominator divisor))
                 (rem-den denominator))
@@ -647,8 +704,8 @@ The second returned value is the remainder."
   (mod number divisor))
 
 (defun round (number &optional (divisor 1))
-  "Rounds number (or number/divisor) to nearest integer.
-  The second returned value is the remainder."
+  "Round NUMBER divided by DIVISOR to nearest integer.
+  The second return value is the remainder."
   (declare (explicit-check)
            (maybe-inline round))
   (macrolet ((round-float (rtype)
@@ -899,6 +956,30 @@ The second returned value is the remainder."
   (def <= "Return T if arguments are in strictly non-decreasing order, NIL otherwise.")
   (def >= "Return T if arguments are in strictly non-increasing order, NIL otherwise."))
 
+(macrolet
+    ((define-cmp-list (name op &aux (inequality (neq op '=))
+                                    (elt-type (if inequality 'real 'number)))
+       `(defun ,name (numbers)
+          (declare (explicit-check))
+          (unless (consp numbers)
+            (when numbers (bogus-arg-to-values-list-error numbers))
+            (sb-int:%program-error "~S called with invalid number of arguments: ~S" ',op 0))
+          (let ((n1 (the ,elt-type (car numbers))))
+            (do ((list (cdr numbers) (cdr list)))
+                ((atom list) (when list (bogus-arg-to-values-list-error list)) t)
+              (let ((n2 (car list)))
+                (if (,op n1 n2)
+                    ,(if inequality '(setf n1 n2) nil)
+                    (return (do ((list (cdr list) (cdr list)))
+                                ((atom list)
+                                 (when list (bogus-arg-to-values-list-error list)) nil)
+                              (the ,elt-type (car list)))))))))))
+  (define-cmp-list =-list =)
+  (define-cmp-list <-list <)
+  (define-cmp-list >-list >)
+  (define-cmp-list <=-list <=)
+  (define-cmp-list >=-list >=))
+
 (defun max (number &rest more-numbers)
   "Return the greatest of its arguments; among EQUALP greatest, return
 the first."
@@ -918,6 +999,23 @@ the first."
     (do-rest-arg ((arg) more-numbers 0 n)
       (when (< arg n)
         (setf n arg)))))
+
+(macrolet ((define-minmax-list (name cmp orig)
+             `(defun ,name (numbers)
+                (declare (explicit-check))
+                (unless (consp numbers)
+                  (when numbers (bogus-arg-to-values-list-error numbers))
+                  (sb-int:%program-error "~S called with invalid number of arguments: ~S" ',orig 0))
+                (let ((n (the real (car numbers))))
+                  (do ((cur (cdr numbers) (cdr cur)))
+                      ((atom cur)
+                       (when cur (bogus-arg-to-values-list-error cur))
+                       n)
+                    (let ((arg (car cur)))
+                      (when (,cmp arg n)
+                        (setf n arg))))))))
+  (define-minmax-list max-list > max)
+  (define-minmax-list min-list < min))
 
 #+64-bit
 (defmacro float-bignum-= (float bignum type)
@@ -1101,18 +1199,16 @@ the first."
          nil
          (make-fixnum-float-comparer ,op x y (dispatch-type y))))
       (((foreach single-float double-float) fixnum)
-       (if (eql y 0)
-           (,op x (coerce 0 '(dispatch-type x)))
-           (with-float-inf-or-nan-test x
-             ,infinite-x-finite-y
-             nil
-             (make-fixnum-float-comparer ,(case op
-                                            (> '<)
-                                            (< '>)
-                                            (>= '<=)
-                                            (<= '>=)
-                                            (= '=))
-                                         y x (dispatch-type x)))))
+       (with-float-inf-or-nan-test x
+         ,infinite-x-finite-y
+         nil
+         (make-fixnum-float-comparer ,(case op
+                                        (> '<)
+                                        (< '>)
+                                        (>= '<=)
+                                        (<= '>=)
+                                        (= '=))
+                                     y x (dispatch-type x))))
       ((double-float single-float)
        (,op x (coerce y 'double-float)))
       (((foreach single-float double-float #+long-float long-float) ratio)
@@ -1180,7 +1276,7 @@ the first."
                    :infinite-y-finite-x
                    (,op (coerce 0 '(dispatch-type y)) y))
                   (((foreach fixnum bignum) ratio)
-                   (dispatch-ratio (y numerator denominator)
+                   (dispatch-ratio (y numerator denominator (dispatch-type y))
                        (,(case op
                            (<= '<)
                            (>= '>)
@@ -1188,7 +1284,7 @@ the first."
                         x (,ratio-arg2 numerator
                                        denominator))))
                   ((ratio (foreach fixnum bignum))
-                   (dispatch-ratio (x numerator denominator)
+                   (dispatch-ratio (x numerator denominator (dispatch-type x))
                      (,(case op
                          (<= '<)
                          (>= '>)
@@ -1229,6 +1325,29 @@ the first."
     ((bignum bignum)
      (>= (bignum-compare x y) 0))))
 
+;;; If comparing two floating-point numbers for equality, we never signal
+;;; invalid operation on quiet NaNs.
+;;;  The requirement that = must act as a quiet comparison is not explicit in the
+;;;  ANSI Common Lisp standard text itself, but rather stems from IEEE Std 754 and the
+;;;  standard X3J13 issue write-up that added FLOATING-POINT-INVALID-OPERATION to Common Lisp.
+;;;   * IEEE 754 defines equality comparison (e.g. == in C, per C Annex F) using the
+;;;     quiet operation compareQuietEqual (or compareQuietNotEqual):
+;;;       Returns false (or true for not-equal) if an operand is NaN. It _must_ _not_ signal the
+;;;       invalid operation exception when encountering quiet NaNs. It only signals an invalid
+;;;       operation exception if an operand is a signaling NaN.
+;;;   * In contrast, ordered comparisons (<, <=, >, >=) are defined by IEEE 754 to
+;;;     signal invalid-operation on _any_ NaN (which may raise SIGFPE depending on control bits).
+;;;   * The ANSI Common Lisp standard does not mention NaNs by name because the committee
+;;;     deliberately avoided mandating IEEE 754 hardware. However, the rationale and exact semantics
+;;;     for the floating-point conditions were imported directly from IEEE 754 via committee issue
+;;;     FLOATING-POINT-CONDITION-NAMES.
+;;;       The condition type FLOATING-POINT-INVALID-OPERATION represents the invalid operation
+;;;       exception defined by IEEE 754.
+;;;   Because ANSI CL aligns the definition of FLOATING-POINT-INVALID-OPERATION directly with the
+;;;   IEEE 754 invalid operation exception, and IEEE 754 strictly prohibits compareQuietEqual
+;;;   from signaling an invalid operation exception on quiet NaNs, any Common Lisp implementation
+;;;   claiming IEEE-conforming float arithmetic must implement '=' using quiet comparison semantics.
+;;;   And since SBCL pushes :ieee-floating-point onto *FEATURES*, we claim IEEE conformance.
 (defun two-arg-= (x y)
   (declare (explicit-check))
   (number-dispatch ((x number) (y number))
@@ -1280,10 +1399,10 @@ the first."
                                  nil)
                                 ((= quot high)
                                  (and (minusp ,float)
-                                      (/= ,float (float quot))))
+                                      (/= ,float (float quot ,float))))
                                 ((= quot low)
                                  (and (plusp ,float)
-                                      (/= ,float (float quot))))
+                                      (/= ,float (float quot ,float))))
                                 (t)))
                         (<=
                          `(cond ((or (> quot ,high)
@@ -1292,10 +1411,10 @@ the first."
                                 ((= quot high)
                                  (or (and (minusp ,float)
                                           (/= low high))
-                                     (= ,float (float quot))))
+                                     (= ,float (float quot ,float))))
                                 ((= quot low)
                                  (or (plusp ,float)
-                                     (= ,float (float quot))))
+                                     (= ,float (float quot ,float))))
                                 (t)))
                         (<<=
                          `(cond ((or (> quot ,high)
@@ -1304,10 +1423,10 @@ the first."
                                  nil)
                                 ((= quot high)
                                  (or (minusp ,float)
-                                     (= ,float (float quot))))
+                                     (= ,float (float quot ,float))))
                                 ((= quot low)
                                  (and (plusp ,float)
-                                      (/= ,float (float quot))))
+                                      (/= ,float (float quot ,float))))
                                 (t)))
                         (<=<
                          `(cond ((or (> quot ,high)
@@ -1316,10 +1435,10 @@ the first."
                                  nil)
                                 ((= quot high)
                                  (and (minusp ,float)
-                                      (/= ,float (float quot))))
+                                      (/= ,float (float quot ,float))))
                                 ((= quot low)
                                  (or (plusp ,float)
-                                     (= ,float (float quot))))
+                                     (= ,float (float quot ,float))))
                                 (t)))))))))
            (def-range (name op &optional (low-op op) (high-op op))
              `(progn
@@ -1355,7 +1474,13 @@ the first."
 (sb-c::when-vop-existsp (:translate check-range<=)
   (defun check-range<= (low x high)
     (when (typep x 'fixnum)
-      (range<= low x high))))
+      (range<= low x high)))
+  (defun check-range<<= (low x high)
+    (when (typep x 'fixnum)
+      (range<<= low x high)))
+  (defun check-range<=< (low x high)
+    (when (typep x 'fixnum)
+      (range<=< low x high))))
 
 
 ;;;; logicals
@@ -1451,7 +1576,8 @@ and the number of 0 bits if INTEGER is negative."
     ((bignum (foreach fixnum bignum)) (minusp integer))))
 
 (defun ash (integer count)
-  "Shifts integer left by count places preserving sign. - count shifts right."
+  "Shift INTEGER left by COUNT places preserving sign. Negative COUNT
+  shifts right."
   (declare (explicit-check))
   (etypecase integer
     (fixnum
@@ -1470,8 +1596,10 @@ and the number of 0 bits if INTEGER is negative."
                                     (ash (truly-the fixnum integer) count)))))))
            ((minusp (the integer count))
             (if (minusp integer) -1 0))
+           ((eql integer 0)
+            0)
            (t
-            (bignum-ashift-left (make-small-bignum integer) count))))
+            (error "can't represent result of left shift"))))
     (bignum
      (if (plusp (the integer count))
          (bignum-ashift-left integer count)
@@ -1485,20 +1613,12 @@ and the number of 0 bits if INTEGER is negative."
     ((bignum)
      (bignum-ashift-right integer count))))
 
-(sb-c::when-vop-existsp (:translate ash-left-add)
-  (defun ash-left-add (integer count add)
-    (etypecase integer
-      (fixnum
-       (ash-left-add (truly-the fixnum integer) count add))
-      (bignum
-       (sb-bignum::bignum-ashift-left-add integer count add))))
-
-  (defun ash-left-word-add (integer add)
-    (etypecase integer
-      (fixnum
-       (ash-left-word-add integer add))
-      (bignum
-       (sb-bignum::bignum-ashift-left-add integer sb-vm:n-word-bits add)))))
+(defun ash-left-add (integer count add)
+  (etypecase integer
+    (fixnum
+     (+ (ash (truly-the fixnum integer) count) add))
+    (bignum
+     (sb-bignum::bignum-ashift-left-add integer count add))))
 
 (defun ash-right-two-words (word2 word1 count)
   (logand most-positive-word
@@ -1750,9 +1870,10 @@ and the number of 0 bits if INTEGER is negative."
 ;;; about "small bignum" zeros.
 (defun two-arg-gcd (u v)
   (declare (muffle-conditions compiler-note)
-           (inline fixnum-gcd))
-  (cond ((eql u 0) (abs v))
-        ((eql v 0) (abs u))
+           (inline fixnum-gcd)
+           (explicit-check))
+  (cond ((eql u 0) (abs (the integer v)))
+        ((eql v 0) (abs (the integer u)))
         (t
          (number-dispatch ((u integer) (v integer))
            ((fixnum fixnum)
@@ -1771,42 +1892,61 @@ and the number of 0 bits if INTEGER is negative."
 (defun integer-/-integer (x y)
   (declare (explicit-check)
            (inline fixnum-gcd))
-  (if (and (typep x 'fixnum) (typep y 'fixnum))
-      (cond ((= y 0)
-             (error 'division-by-zero
-                    :operands (list x y)
-                    :operation '/))
-            ((= x 0)
-             0)
-            (t
-             (let ((abs-x (abs x))
-                   (abs-y (abs y)))
-               (if (> abs-y abs-x)
-                   ;; It is a ratio, truncate anyway, leaving less work for GCD.
-                   (multiple-value-bind (quo rem) (truncate y x)
-                     (if (zerop rem)
-                         (build-ratio 1 (truly-the (not (integer 0 1)) quo))
-                         (let* ((gcd (gcd x rem)))
-                           (multiple-value-bind (num den)
-                               (if (eql gcd 1)
-                                   (values x y)
-                                   (values (truncate x gcd) (truncate y gcd)))
-                             (build-ratio num (truly-the (not (integer 0 1)) den))))))
-                   (multiple-value-bind (quo rem) (truncate x y)
-                     (if (zerop rem)
-                         quo
-                         (let* ((gcd (gcd y rem)))
-                           (multiple-value-bind (num den)
-                               (if (eql gcd 1)
-                                   (values x y)
-                                   (values (truncate x gcd) (truncate y gcd)))
-                             (build-ratio num (truly-the (not (integer 0 1)) den))))))))))
-      (let ((gcd (gcd x y)))
-        (multiple-value-bind (num den)
-            (if (eql gcd 1)
-                (values x y)
-                (values (truncate x gcd) (truncate y gcd)))
-          (build-ratio num den)))))
+  (cond ((and (typep x 'fixnum) (typep y 'fixnum))
+         (cond ((= y 0)
+                (error 'division-by-zero
+                       :operands (list x y)
+                       :operation '/))
+               ((= x 0)
+                0)
+               (t
+                (let ((abs-x (abs x))
+                      (abs-y (abs y)))
+                  (if (> abs-y abs-x)
+                      ;; It is a ratio, truncate anyway, leaving less work for GCD.
+                      (multiple-value-bind (quo rem) (truncate y x)
+                        (if (zerop rem)
+                            (build-ratio 1 (truly-the (not (integer 0 1)) quo))
+                            (let ((gcd (gcd x rem)))
+                              (multiple-value-bind (num den)
+                                  (if (eql gcd 1)
+                                      (values x y)
+                                      (values (truncate x gcd) (truncate y gcd)))
+                                (build-ratio num (truly-the (not (integer 0 1)) den))))))
+                      (multiple-value-bind (quo rem) (truncate x y)
+                        (if (zerop rem)
+                            quo
+                            (let ((gcd (gcd y rem)))
+                              (multiple-value-bind (num den)
+                                  (if (eql gcd 1)
+                                      (values x y)
+                                      (values (truncate x gcd) (truncate y gcd)))
+                                (build-ratio num (truly-the (not (integer 0 1)) den)))))))))))
+        ((progn
+           (the integer x)
+           (eql y 1))
+         x)
+        ((eql y -1)
+         (- x))
+        ((progn
+           (the integer y)
+           (eql x 1))
+         (cond ((minusp y)
+                (%make-ratio -1 (- y)))
+               (t
+                (%make-ratio 1 y))))
+        ((= x -1)
+         (cond ((minusp y)
+                (%make-ratio 1 (- y)))
+               (t
+                (%make-ratio -1 y))))
+        (t
+         (let ((gcd (gcd x y)))
+           (multiple-value-bind (num den)
+               (if (eql gcd 1)
+                   (values x y)
+                   (values (truncate x gcd) (truncate y gcd)))
+             (build-ratio num den))))))
 
 (defun two-arg-/ (x y)
   (declare (explicit-check))
@@ -1831,32 +1971,81 @@ and the number of 0 bits if INTEGER is negative."
                         (/ (imagpart x) y)))
 
     ((ratio ratio)
-     (let* ((nx (numerator x))
-            (dx (denominator x))
-            (ny (numerator y))
-            (dy (denominator y))
-            (g1 (gcd nx ny))
-            (g2 (gcd dx dy)))
-       (build-ratio (* (maybe-truncate nx g1) (maybe-truncate dy g2))
-                    (* (maybe-truncate dx g2) (maybe-truncate ny g1)))))
+     (dispatch-two-ratios
+         (nx (numerator x))
+         (dx (denominator x))
+         (ny (numerator y))
+         (dy (denominator y))
+         (cond ((= ny 1)
+                (* x dy))
+               ((= ny -1)
+                (* x (- dy)))
+               ((= dx dy)
+                (cond ((= nx ny)
+                       1)
+                      ((and (fixnump nx)
+                            (eq (- nx) ny))
+                       -1)
+                      (t
+                       (/ nx ny))))
+               (t
+                (let ((g1 (gcd nx ny))
+                      (g2 (gcd dx dy)))
+                  (build-ratio (* (maybe-truncate nx g1) (maybe-truncate dy g2))
+                               (* (maybe-truncate dx g2) (maybe-truncate ny g1))))))))
 
     ((integer integer)
      (integer-/-integer x y))
 
     ((integer ratio)
-     (if (zerop x)
-         0
-         (let* ((ny (numerator y))
-                (dy (denominator y))
-                (gcd (gcd x ny)))
-           (build-ratio (* (maybe-truncate x gcd) dy)
-                        (maybe-truncate ny gcd)))))
 
+     (cond ((= x 0)
+            0)
+           ((= x 1)
+            (let ((ny (numerator y))
+                  (dy (denominator y)))
+              (cond ((= ny 1)
+                     dy)
+                    ((= ny -1)
+                     (- dy))
+                    ((minusp ny)
+                     (%make-ratio (- dy) (- ny)))
+                    (t
+                     (%make-ratio dy ny)))))
+           ((= x -1)
+            (let ((ny (numerator y))
+                  (dy (denominator y)))
+              (cond ((= ny 1)
+                     (- dy))
+                    ((= ny -1)
+                     dy)
+                    ((minusp ny)
+                     (%make-ratio dy (- ny)))
+                    (t
+                     (%make-ratio (- dy) ny)))))
+           (t
+            (let* ((ny (numerator y))
+                   (dy (denominator y))
+                   (gcd (gcd x ny)))
+              (build-ratio (* (maybe-truncate x gcd) dy)
+                           (maybe-truncate ny gcd))))))
     ((ratio integer)
-     (let* ((nx (numerator x))
-            (gcd (gcd nx y)))
-       (build-ratio (maybe-truncate nx gcd)
-                    (* (maybe-truncate y gcd) (denominator x)))))))
+     (cond ((= y 1)
+            x)
+           ((= y -1)
+            (%make-ratio (- (numerator x)) (denominator x)))
+           ((= y 0)
+            (error 'division-by-zero
+                   :operands (list x y)
+                   :operation '/))
+           (t
+            (let ((nx (numerator x))
+                  (dx (denominator x)))
+              (if (= nx 1)
+                  (build-ratio 1 (* dx y))
+                  (let ((gcd (gcd nx y)))
+                    (build-ratio (maybe-truncate nx gcd)
+                                 (* (maybe-truncate y gcd) dx))))))))))
 
 ;;; This uses the algorithm employed by python in
 ;;; https://github.com/python/cpython/blob/3.13/Modules/mathmodule.c#L1494
@@ -1966,7 +2155,7 @@ and the number of 0 bits if INTEGER is negative."
       (do-mfuns sb-c::*untagged-unsigned-modular-class*)
       (do-mfuns sb-c::*untagged-signed-modular-class*)
       (do-mfuns sb-c::*tagged-modular-class*)))
-  `(progn ,@(sort (forms) #'string< :key #'cadr)))
+  (hash-cons `(progn ,@(sort (forms) #'string< :key #'cadr))))
 
 #-(or 64-bit 64-bit-registers)
 (defun sb-vm::ash-left-mod32 (integer amount)

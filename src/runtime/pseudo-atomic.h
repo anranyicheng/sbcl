@@ -6,7 +6,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -41,7 +41,7 @@
 #elif defined LISP_FEATURE_ARM || defined LISP_FEATURE_ARM64 \
   || defined LISP_FEATURE_MIPS || defined LISP_FEATURE_RISCV \
   || defined LISP_FEATURE_LOONGARCH64
-#include "thread.h" // for SymbolValue
+#include "thread.h"
 
 /* These architectures use a thread slot if #+sb-thread,
  * or else two static symbols if #-sb-thread.
@@ -64,38 +64,38 @@
 #else
 
 static inline int
-get_pseudo_atomic_atomic(struct thread *thread)
+get_pseudo_atomic_atomic(struct thread __attribute__((unused)) *thread)
 {
-    return SymbolValue(PSEUDO_ATOMIC_ATOMIC, thread) != NIL;
+    return SYMBOL(PSEUDO_ATOMIC_ATOMIC)->value != NIL;
 }
 
 static inline void
-clear_pseudo_atomic_atomic(struct thread *thread)
+clear_pseudo_atomic_atomic(struct thread __attribute__((unused)) *thread)
 {
-    SetSymbolValue(PSEUDO_ATOMIC_ATOMIC, NIL, thread);
+    SYMBOL(PSEUDO_ATOMIC_ATOMIC)->value = NIL;
 }
 
 static inline int
-get_pseudo_atomic_interrupted(struct thread *thread)
+get_pseudo_atomic_interrupted(struct thread __attribute__((unused)) *thread)
 {
-    return SymbolValue(PSEUDO_ATOMIC_INTERRUPTED, thread) != 0;
+    return SYMBOL(PSEUDO_ATOMIC_INTERRUPTED)->value != 0;
 }
 
 static inline void
-set_pseudo_atomic_interrupted(struct thread *thread)
+set_pseudo_atomic_interrupted(struct thread __attribute__((unused)) *thread)
 {
     #ifndef DO_PENDING_INTERRUPT
     // RISCV defines do_pending_interrupt as a lisp asm routine the address of which
     // is stored in a static lisp symbol and which in C is obtained via #define.
     extern void do_pending_interrupt();
     #endif
-    SetSymbolValue(PSEUDO_ATOMIC_INTERRUPTED, (lispobj)do_pending_interrupt, thread);
+    SYMBOL(PSEUDO_ATOMIC_INTERRUPTED)->value = (lispobj)do_pending_interrupt;
 }
 
 static inline void
-clear_pseudo_atomic_interrupted(struct thread *thread)
+clear_pseudo_atomic_interrupted(struct thread __attribute__((unused)) *thread)
 {
-    SetSymbolValue(PSEUDO_ATOMIC_INTERRUPTED, 0, 0);
+    SYMBOL(PSEUDO_ATOMIC_INTERRUPTED)->value = 0;
 }
 #endif // LISP_FEATURE_SB_THREAD
 

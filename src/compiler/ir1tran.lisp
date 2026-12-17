@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -80,7 +80,7 @@
 ;;; if they turn out to be unreachable.
 ;;;
 ;;; FIXME: It's confusing having one variable named *CURRENT-COMPONENT*
-;;; and another named *COMPONENT-BEING-COMPILED*. (In CMU CL they
+;;; and another named *COMPONENT-BEING-COMPILED*. (In CMUCL they
 ;;; were called *CURRENT-COMPONENT* and *COMPILE-COMPONENT* respectively,
 ;;; which was also confusing.)
 (declaim (type (or component null) *current-component*))
@@ -92,19 +92,26 @@
 (defvar *current-path*)
 
 (defun call-with-current-source-form (thunk &rest forms)
-  (let ((*current-path* (or (and (some #'identity forms)
-                                 (boundp '*source-paths*)
-                                 (some #'get-source-path forms))
+  (declare (dynamic-extent thunk))
+  (let ((*current-path* (or (when (boundp '*source-paths*)
+                              (do-rest-arg ((form) forms)
+                                (let ((path (get-source-path form)))
+                                  (when path
+                                    (return path)))))
                             (and (boundp '*current-path*)
                                  *current-path*))))
     (funcall thunk)))
 
 (defvar *derive-function-types* nil
   "Should the compiler assume that function types will never change,
-  so that it can use type information inferred from current definitions
-  to optimize code which uses those definitions? Setting this true
-  gives non-ANSI, early-CMU-CL behavior. It can be useful for improving
-  the efficiency of stable code.")
+  so that it can use type information inferred from current
+  definitions to optimize code which uses those definitions? Setting
+  this true gives non-ANSI, early-CMUCL behavior. It can be useful for
+  improving the efficiency of stable code at the cost of safety in
+  face of changing FTYPEs.
+
+  > _Warning_: Enabling this is _unsafe_. See
+  > SB-MANUAL:@GLOBAL-FUNCTION-TYPE-INFERENCE.")
 
 ;;;; namespace management utilities
 
@@ -185,7 +192,7 @@
                ;; definedness at runtime, which is what matters.
                #-sb-xc-host (not (fboundp name))
                ;; LATEP is true when the user has indicated that
-               ;; late-late binding is desired by using eg. a quoted
+               ;; late-late binding is desired by using e.g. a quoted
                ;; symbol -- in which case it makes little sense to
                ;; complain about undefined functions.
                (not latep))
@@ -211,15 +218,13 @@
                                          (= debug 3)))
                    (not (or
                          (info :function :info name)
+                         (typep name '(cons (eql specialized-xep)))
                          (let ((name (if (consp name)
                                          (second name)
                                          name)))
-                           (system-package-p (symbol-package name))))))
+                           (when (symbolp name)
+                             (system-package-p (symbol-package name)))))))
           (setf where :declared-verify))
-        (when (typep name
-                     '(cons (eql sb-impl::specialized-xep)))
-          (setf ftype (specifier-type `(function ,@(cddr name)))
-                where :declared))
         (make-global-var
          :global-function name
          (if notinline
@@ -279,7 +284,10 @@
 (defun find-lexically-apparent-fun (name context &optional (error-on-macro t))
   (let ((var (lexenv-find name funs :test #'equal)))
     (cond ((leaf-p var)
-           var)
+           (or (and (functional-p var)
+                    ;; Can avoid LOCALL-ALREADY-LET-CONVERTED
+                    (functional-entry-fun var))
+               var))
           (var
            (aver (and (consp var) (eq (car var) 'macro)))
            (if error-on-macro
@@ -341,7 +349,9 @@
                             (or unboxed-array (array nil))
                             system-area-pointer
                             #+sb-simd-pack simd-pack
-                            #+sb-simd-pack-256 simd-pack-256))
+                            #+sb-simd-pack-256 simd-pack-256
+                            #+sb-simd-pack-512 simd-pack-512
+                            #+sb-simd-pack-512 simd-pack-512-mask))
       ;; STANDARD-OBJECT layouts use MAKE-LOAD-FORM, but all other layouts
       ;; have the same status as symbols - composite objects but leaflike.
       (and (typep obj 'layout) (not (layout-for-pcl-obj-p obj)))
@@ -350,7 +360,10 @@
       ;; The cross-compiler wants to dump CTYPE instances as leaves,
       ;; but CLASSOIDs are excluded since they have a MAKE-LOAD-FORM method.
       #+sb-xc-host (cl:typep obj '(and ctype (not classoid)))
-      (eq obj sb-lockless:+tail+)))
+      (eq obj sb-lockless:+tail+)
+      ;; Compiler structures that shouldn't end up in fasls
+      (typep obj '(or lvar leaf nlx-info
+                   restart-location local-call-context vop-info))))
 
 ;;; Grovel over CONSTANT checking for any sub-parts that need to be
 ;;; processed with MAKE-LOAD-FORM. We have to be careful, because
@@ -670,7 +683,7 @@
 ;;; needed. If LEAF represents a defined function which has already
 ;;; been converted in the same compilation block, and is not
 ;;; NOTINLINE, then reference the functional instead.
-(defun reference-leaf (start next result leaf &optional (name '.anonymous.))
+(defun reference-leaf (start next result leaf)
   (declare (type ctran start next) (type (or lvar null) result) (type leaf leaf))
   (assure-leaf-live-p leaf)
   (let* ((type (lexenv-find leaf type-restrictions))
@@ -684,7 +697,7 @@
                               (functional-kind-eq leaf nil optional))
                      (maybe-reanalyze-functional leaf))
                    leaf))
-         (ref (make-ref leaf name)))
+         (ref (make-ref leaf)))
     (when (and result
                (lambda-var-p leaf)
                (lambda-var-constant leaf))
@@ -732,7 +745,7 @@
            #+sb-xc-host
            (warn "reading an ignored variable: ~S" name)))
        (maybe-note-undefined-variable-reference var name)
-       (reference-leaf start next result var name))
+       (reference-leaf start next result var))
       ((cons (eql macro))               ; symbol-macro
        ;; FIXME: the following comment is probably wrong now.
        ;; If we warn here on :early and :late deprecation
@@ -1045,7 +1058,7 @@
            (type (or lvar null) result)
            (type list form)
            (type leaf fun)
-           #-sb-xc-host (values combination))
+           (values combination))
   (let ((ctran (make-ctran))
         (fun-lvar (make-lvar)))
     (reference-leaf start ctran fun-lvar fun)
@@ -1118,12 +1131,17 @@
         (ir1-convert-combination start next result form var)
         (let ((transform (info :function :source-transform name)))
           (if transform
-              (multiple-value-bind (transformed pass)
+              (multiple-value-bind (transformed give-up)
                   (if (functionp transform)
                       (funcall transform form *lexenv*)
                       (struct-fun-transform transform form name))
-                ;; Note that "pass" means fail. Gotta love it.
-                (cond (pass
+                ;; This convention for declining to transform could have been
+                ;; exactly the same as for compiler macros: return the form unchanged.
+                ;; The counterargument is that it often requires threading a whole form
+                ;; through several levels of helper functions, which some people dislike.
+                ;; Accepting either convention seems reasonable in light of subtle errors
+                ;; that can occur if you change between srctran <-> compiler-macro.
+                (cond ((or give-up (eq transformed form))
                        (ir1-convert-maybe-predicate start next result
                                                     (proper-list form)
                                                     var))
@@ -1216,10 +1234,18 @@
 ;;; are converting inline expansions for local functions during
 ;;; optimization.
 (defun ir1-convert-local-combination (start next result form functional)
-  (assure-functional-live-p functional)
-  (ir1-convert-combination start next result
-                           form
-                           (maybe-reanalyze-functional functional)))
+  (let ((functional
+          (cond ((functional-kind-eq functional let mv-let assignment deleted zombie)
+                 ;; Try inlining an already converted lambda
+                 (let ((inline (functional-inline-expansion functional)))
+                   (if inline
+                       (ir1-convert-lambda inline)
+                       (throw 'locall-already-let-converted functional))))
+                (t
+                 functional))))
+    (ir1-convert-combination start next result
+                             form
+                             (maybe-reanalyze-functional functional))))
 
 ;;;; PROCESS-DECLS
 
@@ -1233,7 +1259,7 @@
 ;;; duplicated, and declarations always apply to the last.
 (defun find-in-bindings (vars name)
   (declare (list vars) (symbol name)
-           #-sb-xc-host (values (or lambda-var list)))
+           (values (or lambda-var list)))
   (let ((found nil))
     (dolist (var vars)
       (cond ((leaf-p var)
@@ -1264,55 +1290,57 @@
         (collect ((restr nil cons)
                   (new-vars nil cons))
           (dolist (var-name (rest decl))
-            (unless (symbolp var-name)
-              (compiler-error "Variable name is not a symbol: ~S." var-name))
-            (unless (eq (info :variable :kind var-name) :unknown)
-              (program-assert-symbol-home-package-unlocked
-               context var-name "declaring the type of ~A"))
-            (let* ((bound-var (find-in-bindings vars var-name))
-                   (var (or bound-var
-                            (lexenv-find var-name vars)
-                            (find-free-var var-name))))
-              (maybe-note-undefined-variable-reference var var-name)
-              (etypecase var
-                (leaf
-                 (flet
-                     ((process-var (var bound-var)
-                        (let* ((old-type (or (lexenv-find var type-restrictions)
-                                             (leaf-type var)))
-                               (int (if (or (fun-type-p type)
-                                            (fun-type-p old-type))
-                                        type
-                                        (type-intersection old-type type))))
-                          (cond ((eq int *empty-type*)
-                                 (unless (policy *lexenv* (= inhibit-warnings 3))
-                                   (warn
-                                    'type-warning
-                                    :format-control
-                                    "The type declarations ~
+            (block skip
+              (unless (symbolp var-name)
+                (compiler-warn "Variable name is not a symbol: ~S." var-name)
+                (return-from skip))
+              (unless (eq (info :variable :kind var-name) :unknown)
+                (program-assert-symbol-home-package-unlocked
+                 context var-name "declaring the type of ~A"))
+              (let* ((bound-var (find-in-bindings vars var-name))
+                     (var (or bound-var
+                              (lexenv-find var-name vars)
+                              (find-free-var var-name))))
+                (maybe-note-undefined-variable-reference var var-name)
+                (etypecase var
+                  (leaf
+                   (flet
+                       ((process-var (var bound-var)
+                          (let* ((old-type (or (lexenv-find var type-restrictions)
+                                               (leaf-type var)))
+                                 (int (if (or (fun-type-p type)
+                                              (fun-type-p old-type))
+                                          type
+                                          (type-intersection old-type type))))
+                            (cond ((eq int *empty-type*)
+                                   (unless (policy *lexenv* (= inhibit-warnings 3))
+                                     (warn
+                                      'type-warning
+                                      :format-control
+                                      "The type declarations ~
                                   ~/sb-impl:print-type/ and ~
                                   ~/sb-impl:print-type/ for ~
                                   ~S conflict."
-                                    :format-arguments
-                                    (list old-type type var-name))))
-                                (bound-var
-                                 (setf (leaf-type bound-var) int
-                                       (leaf-where-from bound-var) :declared))
-                                (t
-                                 (restr (cons var int)))))))
-                   (process-var var bound-var)
-                   (awhen (and (lambda-var-p var)
-                               (lambda-var-specvar var))
-                     (process-var it nil))))
-                (cons
-                 ;; FIXME: non-ANSI weirdness. [See lp#309122]
-                 (aver (eq (car var) 'macro))
-                 (new-vars `(,var-name . (macro . (the ,(first decl)
-                                                       ,(cdr var))))))
-                (heap-alien-info
-                 (compiler-error
-                  "~S is an alien variable, so its type can't be declared."
-                  var-name)))))
+                                      :format-arguments
+                                      (list old-type type var-name))))
+                                  (bound-var
+                                   (setf (leaf-type bound-var) int
+                                         (leaf-where-from bound-var) :declared))
+                                  (t
+                                   (restr (cons var int)))))))
+                     (process-var var bound-var)
+                     (awhen (and (lambda-var-p var)
+                                 (lambda-var-specvar var))
+                       (process-var it nil))))
+                  (cons
+                   ;; FIXME: non-ANSI weirdness. [See lp#309122]
+                   (aver (eq (car var) 'macro))
+                   (new-vars `(,var-name . (macro . (the ,(first decl)
+                                                         ,(cdr var))))))
+                  (heap-alien-info
+                   (compiler-warn
+                    "~S is an alien variable, so its type can't be declared."
+                    var-name))))))
 
           (if (or (restr) (new-vars))
               (make-lexenv :default res
@@ -1632,13 +1660,26 @@
       (when (policy *lexenv* (= speed 3))
         (compiler-notify "Ignoring DYNAMIC-EXTENT declarations: ~S" names))))
 
-;;; FIXME: This is non-ANSI, so the default should be T, or it should
-;;; go away, I think.
-;;; Or just rename the declaration to SB-C:RESULT-TYPE so that it's not
-;;; a symbol in the CL package, and then eliminate this switch.
-;;; It's permissible to have implementation-specific declarations.
-(defvar *suppress-values-declaration* nil
-  "If true, processing of the VALUES declaration is inhibited.")
+;;; The VALUES declaration is a syntactic convenience which is roughly
+;;; equivalent to wrapping the function body in a THE.
+;;;
+;;; It is permissible to use the symbol VALUES because:
+;;;
+;;; - CLHS 3.3.3: "An implementation is free to support other (implementation-defined)
+;;;   declaration identifiers"
+;;; - 11.1.2.1.1 Constraints on the COMMON-LISP Package for Conforming Implementations
+;;;   says that functions, variables, and types are defined on CL symbols only as specified,
+;;;   and does * NOT * state that nonstandard declaration identifiers must not be
+;;;   associated with external symbols of the CL package.
+;;; - 11.1.2.1.2 Constraints on the COMMON-LISP Package for Conforming Programs
+;;;   says "consequences are undefined if ..." user code attempts altering aspects
+;;;   of the symbol VALUES by:
+;;;   item 4. Defining it as a type specifier - so (VALUES myvar) can't possibly
+;;;           be the [3.3.3.1] Shorthand notation for (TYPE VALUES myvar)
+;;;   item 6. Defining it as a declaration with a declaration proclamation.
+;;;
+;;; Therefore users can not portably redefine VALUES as their own type or declaration,
+;;; and also can't claim that its presence is a spec violation.
 
 ;;; Process a single declaration spec, augmenting the specified LEXENV
 ;;; RES. Return RES and result type. VARS and FVARS are as described
@@ -1721,16 +1762,39 @@
        (no-debug
         (process-no-debug-decl spec vars)
         res)
-       ;; We may want to detect LAMBDA-LIST and VALUES decls here,
-       ;; and report them as "Misplaced" rather than "Unrecognized".
        (t
         (let ((info (info :declaration :known (first spec))))
-          (unless info
-            (compiler-warn "unrecognized declaration ~S" raw-spec))
+          (cond ((member (first spec) '(lambda-list values))
+                 (compiler-warn "misplaced declaration ~S" raw-spec))
+                ((null info)
+                 (compiler-warn "unrecognized declaration ~S" raw-spec)))
           (if (functionp info)
               (funcall info res spec vars fvars)
               res))))
      optimize-qualities)))
+
+;;; Declare extensions so that (SB-CLTL2:DECLARATION-INFORMATION
+;;; 'DECLARATION) returns them. Declare only the non-global only
+;;; declarations, the rest are in proclaim.lisp.
+#-sb-xc-host
+(dolist (decl '(type ignore ignorable special ftype
+                inline notinline maybe-inline
+                no-compiler-macro optimize dynamic-extent
+                flushable current-defmethod no-constraints constant-value
+                no-debug values))
+  ;; This is equivalent to (DECLARE (DECLARATION ...)) but avoid some
+  ;; bootstrapping issues.
+  (setf (info :declaration :known decl) t))
+
+#-sb-xc-host
+(setf (documentation 'values 'declaration)
+      "Syntax: `(VALUES &REST TYPES)`
+
+Only valid as a local declaration.
+
+Specifies the return TYPES of the enclosing special form.
+
+See SB-MANUAL:@THE-VALUES-DECLARATION for more.")
 
 (defun process-muffle-decls (decls lexenv)
   (let (source-form)
@@ -1778,17 +1842,15 @@
                          (typep spec '(cons (eql lambda-list) (cons t null))))
                     (setq lambda-list (cadr spec) allow-lambda-list nil))
                    ((and allow-values-decl
-                         (typep spec '(cons (eql values)))
-                         (not *suppress-values-declaration*))
-                    ;; Why do we allow more than one VALUES decl? I don't know.
+                         (typep spec '(cons (eql values))))
+                    ;; We allow more than one VALUES declaration for
+                    ;; e.g. when one is coming from a macro expansion.
                     (setq result-type
                           (values-type-intersection
                            result-type
-                           (or (compiler-values-specifier-type
-                                (let ((types (cdr spec)))
-                                  (if (singleton-p types)
-                                      (car types)
-                                      `(values ,@types))))
+                           (or (if (singleton-p (cdr spec))
+                                   (compiler-specifier-type (cadr spec))
+                                   (compiler-values-specifier-type spec))
                                (return-from process-it)))))
                    ((and allow-explicit-check
                          (typep spec '(cons (eql explicit-check))))

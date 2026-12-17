@@ -28,13 +28,19 @@
                        ~S.~@:>"
                operation datum 'sequence (class-of datum)))))
   (:documentation
-   "This error is signaled if a sequence operation is applied to an
+   "Signaled if a sequence operation is applied to an
    instance of a sequence class that does not support the
    operation."))
 
-(defun sequence:protocol-unimplemented (operation sequence)
+(setf (documentation 'sequence:protocol-unimplemented-operation 'function)
+      "Return the name of operation (a SYMBOL) that caused the
+SB-SEQUENCE:PROTOCOL-UNIMPLEMENTED error.")
+
+(defun %protocol-unimplemented (operation sequence)
   (error 'sequence:protocol-unimplemented
          :datum sequence
+         ;; These are the type supported out of the box, but this can
+         ;; be incorrect in the presence of extensions.
          :expected-type '(or list vector)
          :operation operation))
 
@@ -43,39 +49,39 @@
   (:method ((s vector)) (zerop (length s)))
   (:method ((s sequence)) (zerop (length s)))
   (:documentation
-   "Returns T if SEQUENCE is an empty sequence and NIL
+   "Return T if SEQUENCE is an empty sequence and NIL
    otherwise. Signals an error if SEQUENCE is not a sequence."))
 
 (defgeneric sequence:length (sequence)
   (:method ((s list)) (length s))
   (:method ((s vector)) (length s))
   (:method ((s sequence))
-    (sequence:protocol-unimplemented 'sequence:length s))
+    (%protocol-unimplemented 'sequence:length s))
   (:documentation
-   "Returns the length of SEQUENCE or signals a PROTOCOL-UNIMPLEMENTED
-   error if the sequence protocol is not implemented for the class of
-   SEQUENCE."))
+   "Return the length of SEQUENCE or signals a
+   SEQUENCE:PROTOCOL-UNIMPLEMENTED error if the sequence protocol is
+   not implemented for the class of SEQUENCE."))
 
 (defgeneric sequence:elt (sequence index)
   (:method ((s list) index) (elt s index))
   (:method ((s vector) index) (elt s index))
   (:method ((s sequence) index)
-    (sequence:protocol-unimplemented 'sequence:elt s))
+    (%protocol-unimplemented 'sequence:elt s))
   (:documentation
-   "Returns the element at position INDEX of SEQUENCE or signals a
-   PROTOCOL-UNIMPLEMENTED error if the sequence protocol is not
-   implemented for the class of SEQUENCE."))
+   "Return the element at position INDEX of SEQUENCE or signals a
+   SEQUENCE:PROTOCOL-UNIMPLEMENTED error if the sequence protocol is
+   not implemented for the class of SEQUENCE."))
 
 (defgeneric (setf sequence:elt) (new-value sequence index)
   (:argument-precedence-order sequence new-value index)
   (:method (new-value (s list) index) (setf (elt s index) new-value))
   (:method (new-value (s vector) index) (setf (elt s index) new-value))
   (:method (new-value (s sequence) index)
-    (sequence:protocol-unimplemented '(setf sequence:elt) s))
+    (%protocol-unimplemented '(setf sequence:elt) s))
   (:documentation
-   "Replaces the element at position INDEX of SEQUENCE with NEW-VALUE
-   and returns NEW-VALUE or signals a PROTOCOL-UNIMPLEMENTED error if
-   the sequence protocol is not implemented for the class of
+   "Replace the element at position INDEX of SEQUENCE with NEW-VALUE
+   and return NEW-VALUE or signal a SEQUENCE:PROTOCOL-UNIMPLEMENTED
+   error if the sequence protocol is not implemented for the class of
    SEQUENCE."))
 
 (defgeneric sequence:make-sequence-like
@@ -102,14 +108,14 @@
       (t (make-array length :element-type (array-element-type s)))))
   (:method ((s sequence) length &key initial-element initial-contents)
     (declare (ignore initial-element initial-contents))
-    (sequence:protocol-unimplemented 'sequence:make-sequence-like s))
+    (%protocol-unimplemented 'sequence:make-sequence-like s))
   (:documentation
-   "Returns a freshly allocated sequence of length LENGTH and of the
+   "Return a freshly allocated sequence of length LENGTH and of the
    same class as SEQUENCE. Elements of the new sequence are
    initialized to INITIAL-ELEMENT, if supplied, initialized to
    INITIAL-CONTENTS if supplied, or undefined if neither is supplied.
-   Signals a PROTOCOL-UNIMPLEMENTED error if the sequence protocol is
-   not implemented for the class of SEQUENCE."))
+   Signals a SEQUENCE:PROTOCOL-UNIMPLEMENTED error if the sequence
+   protocol is not implemented for the class of SEQUENCE."))
 
 (defgeneric sequence:adjust-sequence
     (sequence length &key initial-element initial-contents)
@@ -141,15 +147,15 @@
       (t (apply #'adjust-array s length args))))
   (:method ((s sequence) length &rest args)
     (declare (ignore args))
-    (sequence:protocol-unimplemented 'sequence:adjust-sequence s))
+    (%protocol-unimplemented 'sequence:adjust-sequence s))
   (:documentation
-   "Returns destructively modified SEQUENCE or a freshly allocated
+   "Return destructively modified SEQUENCE or a freshly allocated
    sequence of the same class as SEQUENCE of length LENGTH. Elements
    of the returned sequence are initialized to INITIAL-ELEMENT, if
    supplied, initialized to INITIAL-CONTENTS if supplied, or identical
    to the elements of SEQUENCE if neither is supplied. Signals a
-   PROTOCOL-UNIMPLEMENTED error if the sequence protocol is not
-   implemented for the class of SEQUENCE."))
+   SEQUENCE:PROTOCOL-UNIMPLEMENTED error if the sequence protocol is
+   not implemented for the class of SEQUENCE."))
 
 
 ;;;; iterator protocol
@@ -175,7 +181,7 @@
            :datum s
            :expected-type 'sequence))
   (:documentation
-   "Returns a sequence iterator for SEQUENCE or, if START and/or END
+   "Return a sequence iterator for SEQUENCE or, if START and/or END
    are supplied, the subsequence bounded by START and END as nine
    values:
 
@@ -191,7 +197,15 @@
 
    If FROM-END is NIL, the constructed iterator visits the specified
    elements in the order in which they appear in SEQUENCE. Otherwise,
-   the elements are visited in the opposite order."))
+   the elements are visited in the opposite order.
+
+   The six functions (items 4-9 in the list) have the same contract as
+   the generic functions described in
+   SB-MANUAL:@EXSEQ-SIMPLE-ITERATOR-PROTOCOL. In fact, when there is
+   no specialized method for a particular SEQUENCE subclass,
+   SB-SEQUENCE:MAKE-SEQUENCE-ITERATOR calls
+   SB-SEQUENCE:MAKE-SIMPLE-SEQUENCE-ITERATOR and returns those six
+   generic functions."))
 
 ;;; magic termination value for list :from-end t
 (define-load-time-global *exhausted* (cons nil nil))
@@ -293,7 +307,7 @@
           (values (1- end) (1- start) from-end)
           (values start end nil))))
   (:documentation
-   "Returns a sequence iterator for SEQUENCE, START, END and FROM-END
+   "Return a sequence iterator for SEQUENCE, START, END and FROM-END
    as three values:
 
    1. iterator state
@@ -301,8 +315,7 @@
    3. from-end
 
    The returned iterator can be used with the generic iterator
-   functions ITERATOR-STEP, ITERATOR-ENDP, ITERATOR-ELEMENT, (SETF
-   ITERATOR-ELEMENT), ITERATOR-INDEX and ITERATOR-COPY."))
+   functions described in SB-MANUAL:@EXSEQ-SIMPLE-ITERATOR-PROTOCOL."))
 
 (defgeneric sequence:iterator-step (sequence iterator from-end)
   (:method ((s list) iterator from-end)
@@ -321,7 +334,7 @@
         (1- iterator)
         (1+ iterator)))
   (:documentation
-   "Moves ITERATOR one position forward or backward in SEQUENCE
+   "Move ITERATOR one position forward or backward in SEQUENCE
    depending on the iteration direction encoded in FROM-END."))
 
 (defgeneric sequence:iterator-endp (sequence iterator limit from-end)
@@ -332,7 +345,7 @@
   (:method ((s sequence) iterator limit from-end)
     (= iterator limit))
   (:documentation
-   "Returns non-NIL when ITERATOR has reached LIMIT (which may
+   "Return non-NIL when ITERATOR has reached LIMIT (which may
    correspond to the end of SEQUENCE) with respect to the iteration
    direction encoded in FROM-END."))
 
@@ -344,7 +357,7 @@
   (:method ((s sequence) iterator)
     (sequence:elt s iterator))
   (:documentation
-   "Returns the element of SEQUENCE associated to the position of
+   "Return the element of SEQUENCE associated to the position of
    ITERATOR."))
 
 (defgeneric (setf sequence:iterator-element) (new-value sequence iterator)
@@ -366,14 +379,14 @@
   (:method ((s vector) iterator) iterator)
   (:method ((s sequence) iterator) iterator)
   (:documentation
-   "Returns the position of ITERATOR in SEQUENCE."))
+   "Return the position of ITERATOR in SEQUENCE."))
 
 (defgeneric sequence:iterator-copy (sequence iterator)
   (:method ((s list) iterator) iterator)
   (:method ((s vector) iterator) iterator)
   (:method ((s sequence) iterator) iterator)
   (:documentation
-   "Returns a copy of ITERATOR which also traverses SEQUENCE but can
+   "Return a copy of ITERATOR which also traverses SEQUENCE but can
    be mutated independently of ITERATOR."))
 
 (defun %make-sequence-iterator (sequence from-end start end)
@@ -391,10 +404,10 @@
       &optional iterator limit from-end-p
                 step endp element set-element index copy)
      (sequence &key from-end (start 0) end) &body body)
-  "Executes BODY with the elements of VARS bound to the iteration
-  state returned by MAKE-SEQUENCE-ITERATOR for SEQUENCE and
+  "Execute BODY with the elements of VARS bound to the iteration
+  state returned by SEQUENCE:MAKE-SEQUENCE-ITERATOR for SEQUENCE and
   ARGS. Elements of VARS may be NIL in which case the corresponding
-  value returned by MAKE-SEQUENCE-ITERATOR is ignored."
+  value returned by SEQUENCE:MAKE-SEQUENCE-ITERATOR is ignored."
   (declare (ignore iterator limit from-end-p
                    step endp element set-element index copy))
   (let* ((ignored '())
@@ -413,13 +426,13 @@
     ((&optional step endp elt setf index copy)
      (sequence &rest args &key from-end start end)
      &body body)
-  "Executes BODY with the names STEP, ENDP, ELT, SETF, INDEX and COPY
+  "Execute BODY with the names STEP, ENDP, ELT, SETF, INDEX and COPY
 bound to local functions which execute the iteration state query and
-mutation functions returned by MAKE-SEQUENCE-ITERATOR for SEQUENCE and
-ARGS. When some names are not supplied or NIL is supplied for a given
-name, no local functions are established for those names. The
-functions established for STEP, ENDP, ELT, SETF, INDEX and COPY have
-dynamic extent."
+mutation functions returned by SEQUENCE:MAKE-SEQUENCE-ITERATOR for
+SEQUENCE and ARGS. When some names are not supplied or NIL is supplied
+for a given name, no local functions are established for those names.
+The functions established for STEP, ENDP, ELT, SETF, INDEX and COPY
+have dynamic extent."
   (declare (ignore from-end start end))
   (let ((nstate (gensym "STATE")) (nlimit (gensym "LIMIT"))
         (nfrom-end (gensym "FROM-END-")) (nstep (gensym "STEP"))
@@ -443,6 +456,8 @@ dynamic extent."
           ,@body)))))
 
 (defun sequence:canonize-test (test test-not)
+  "Return the test function to be used in a sequence function with a
+  two-argument test following CLHS 17.2.1."
   (cond
     (test (if (functionp test) test (fdefinition test)))
     (test-not (if (functionp test-not)
@@ -451,6 +466,8 @@ dynamic extent."
     (t #'eql)))
 
 (defun sequence:canonize-key (key)
+  "Return the key function to be used in a sequence function when it's
+  invoked with KEY. The logic follows CLHS 17.2.1 and 17.2.2."
   (or (and key (if (functionp key) key (fdefinition key))) #'identity))
 
 ;;;; LOOP support.  (DOSEQUENCE support is present in the core SBCL
@@ -1236,7 +1253,6 @@ dynamic extent."
                      (if (funcall predicate key2 key1)
                          (prog1 elt2 (step2) (pop/key2))
                          (prog1 elt1 (step1) (pop/key1)))))
-            (declare (dynamic-extent #'pop-one/no-key #'pop-one/key))
             ;; Populate ENDP{1,2}, ELT{1,2} and maybe KEY{1,2}.
             (cond (key-function (pop/key1) (pop/key2))
                   (t (pop/no-key1) (pop/no-key2)))

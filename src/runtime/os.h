@@ -6,7 +6,7 @@
  * This software is part of the SBCL system. See the README file for
  * more information.
  *
- * This software is derived from the CMU CL system, which was
+ * This software is derived from the CMUCL system, which was
  * written at Carnegie Mellon University and released into the
  * public domain. The software is in the public domain and is
  * provided with absolutely no warranty. See the COPYING and CREDITS
@@ -128,7 +128,7 @@ extern void* load_core_bytes(int fd,
                              os_vm_offset_t offset,
                              os_vm_address_t addr,
                              os_vm_size_t len,
-                             int execute);
+                             int space_id);
 extern void* load_core_bytes_jit(int fd,
                              os_vm_offset_t offset,
                              os_vm_address_t addr,
@@ -137,7 +137,7 @@ extern void* load_core_bytes_jit(int fd,
 /* This presumably flushes the instruction cache, if that can be done
  * explicitly. (It doesn't seem to be an issue for the i386 port,
  * which is all that exists for SBCL. It might be important for some
- * other architecture which CMU CL has been ported to, though. */
+ * other architecture which CMUCL has been ported to, though. */
 extern void os_flush_icache(os_vm_address_t addr, os_vm_size_t len);
 
 /* This sets access rights for an area of memory, e.g.
@@ -162,6 +162,10 @@ os_context_register_addr(os_context_t *context, int offset);
 
 os_context_register_t *
 os_context_float_register_addr(os_context_t *context, int offset);
+
+/* Call proc on every register in context capable of holding a lispobj */
+extern void visit_context_registers(void (*proc)(os_context_register_t, void*),
+                                    os_context_t *context, void*);
 
 #ifdef ARCH_HAS_NPC_REGISTER
 os_context_register_t *os_context_npc_addr(os_context_t *context);

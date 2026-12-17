@@ -3,7 +3,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -124,14 +124,6 @@
       (:dynamic
        (bounds dynamic-space-start
                (sap-int (dynamic-space-free-pointer)))))))
-
-;;; Return the total number of bytes used in SPACE.
-(defun space-bytes (space)
-  (if (eq space :immobile)
-      (+ (space-bytes :immobile-fixed)
-         (space-bytes :immobile-variable))
-      (multiple-value-bind (start end) (%space-bounds space)
-        (ash (- end start) n-fixnum-tag-bits))))
 
 ;;; Iterate over all the objects in the contiguous block of memory
 ;;; with the low address at START and the high address just before
@@ -765,8 +757,8 @@ We could try a few things to mitigate this:
            (let ((addr (get-lisp-obj-address obj)))
              (when (>= addr start)
                (when (if count
-                         (> count-so-far count)
-                         (> pages-so-far pages))
+                         (>= count-so-far count)
+                         (>= pages-so-far pages))
                  (return-from print-allocated-objects (values)))
 
                (unless count
@@ -788,7 +780,7 @@ We could try a few things to mitigate this:
                           (or (not smaller) (<= size smaller))
                           (or (not larger) (>= size larger)))
                  (incf count-so-far)
-                 (case type
+                 (case obj-type
                    (#.code-header-widetag
                     (let ((dinfo (%code-debug-info obj)))
                       (format stream "~&Code object: ~S~%"
@@ -990,6 +982,7 @@ We could try a few things to mitigate this:
             ,.(make-case '(or float (complex float) bignum
                            #+sb-simd-pack simd-pack
                            #+sb-simd-pack-256 simd-pack-256
+                           #+sb-simd-pack-512 (or simd-pack-512 simd-pack-512-mask)
                            system-area-pointer)) ; nothing to do
             ,.(make-case 'weak-pointer
                  #+weak-vector-readbarrier
@@ -1253,7 +1246,7 @@ We could try a few things to mitigate this:
                             (and (eq (car obj) 0) (eq (cdr obj) 0)))
                         (/= type #b101))))
            (unless ok
-             (error "Object @ ~x (gen~D) is on page-type ~b~%"
+             (error "Object @ ~x (gen~D) is on page-type ~b"
                     obj-addr (generation-of obj) type)))
          ;; This is not the most efficient way to update the bit arrays,
          ;; but the simplest and clearest for sure. (The loop could avoided
@@ -1489,7 +1482,7 @@ We could try a few things to mitigate this:
            (lambda (obj widetag size)
              (declare (ignore widetag size))
              (setf (aref result index) obj)
-             (incf count))
+             (incf index))
            (%make-lisp-obj base)
            (%make-lisp-obj limit))))
       result))))

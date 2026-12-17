@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -61,6 +61,14 @@ otherwise evaluate ELSE and return its values. ELSE defaults to NIL."
                        else-ctran)
                    next result else))))
 
+;;; OR is a special form and not a macro to see if it's going to an
+;;; IF to avoid creating LET variables.
+(def-ir1-translator or ((&rest forms) start next result)
+  (ir1-convert start next result (sb-impl::expand-or forms
+                                                     (or (not result)
+                                                         (if-p (lvar-dest result))))))
+
+
 (def-ir1-translator jump-table ((index &rest targets) start next result)
   (declare (inline make-jump-table))
   (aver targets)
@@ -87,6 +95,24 @@ otherwise evaluate ELSE and return its values. ELSE defaults to NIL."
                     (link-blocks start-block block))
                   collect (cons index block))))))
 
+(def-ir1-translator vop-jumper ((&rest targets) start next result)
+  (declare (inline make-vop-jumper))
+  (let ((node (make-vop-jumper)))
+    (link-node-to-previous-ctran node start)
+    (let ((start-block (ctran-block start)))
+      (setf (block-last start-block) node)
+      (setf (vop-jumper-default node)
+            (ctran-starts-block next))
+      (link-blocks start-block (vop-jumper-default node))
+      (loop for tag in targets
+            for (nil ctran) = (or (lexenv-find tag tags :test #'eql)
+                                  (compiler-error "attempt to GO to nonexistent tag: ~S"
+                                                  tag))
+            for block = (ctran-block ctran)
+            do
+            (unless (memq block (block-succ start-block))
+              (link-blocks start-block block))))))
+
 ;;; then or else can be already converted blocks
 (def-ir1-translator if-to-blocks ((test then &optional else) start next result)
   (flet ((to-block (x)
@@ -112,6 +138,29 @@ otherwise evaluate ELSE and return its values. ELSE defaults to NIL."
             (ir1-convert then-ctran next result then))
           (when else-ctran
             (ir1-convert else-ctran next result else)))))))
+
+(declaim (declaration start-block end-block))
+#-sb-xc-host
+(setf (documentation 'start-block 'declaration)
+      "Syntax: `(SB-EXT:START-BLOCK &REST ENTRY-POINT-NAMES)`
+
+Only valid as a global proclamation.
+
+When processed by the compiler, this declaration marks the start of a
+SB-MANUAL:@BLOCK-COMPILATION unit and specifies the entry points to
+that block. If no entry points are specified, then all functions are
+made into entry points. If already block compiling, then the compiler
+ends the current block and starts a new one.")
+
+#-sb-xc-host
+(setf (documentation 'end-block 'declaration)
+      "Syntax: `(SB-EXT:END-BLOCK &REST SYMBOLS)`
+
+Only valid as a global proclamation.
+
+This declaration ends a SB-MANUAL:@BLOCK-COMPILATION unit without
+starting a new one. This is useful mainly when only a portion of a
+file is worth block compiling.")
 
 (def-ir1-translator to-lvar ((lvar block form) start next result)
   (ir1-convert start (block-start block) lvar form))
@@ -233,11 +282,12 @@ extent of the block."
 (def-ir1-translator tagbody ((&rest statements) start next result)
   "TAGBODY {tag | statement}*
 
-Define tags for use with GO. The STATEMENTS are evaluated in order, skipping
-TAGS, and NIL is returned. If a statement contains a GO to a defined TAG
-within the lexical scope of the form, then control is transferred to the next
-statement following that tag. A TAG must be an integer or a symbol. A
-STATEMENT must be a list. Other objects are illegal within the body."
+Define tags for use with GO. The `STATEMENT`s are evaluated in order,
+skipping TAGs, and NIL is returned. If a statement contains a GO to a
+defined TAG within the lexical scope of the form, then control is
+transferred to the next statement following that tag. A TAG must be an
+integer or a symbol. A `STATEMENT` must be a list. Other objects are
+illegal within the body."
   (let ((segments (and statements
                        (parse-tagbody statements))))
     (cond
@@ -410,9 +460,10 @@ Evaluate the FORMS in the specified SITUATIONS (any of :COMPILE-TOPLEVEL,
 (def-ir1-translator macrolet ((definitions &rest body) start next result)
   "MACROLET ({(name lambda-list form*)}*) body-form*
 
-Evaluate the BODY-FORMS in an environment with the specified local macros
-defined. NAME is the local macro name, LAMBDA-LIST is a DEFMACRO style
-destructuring lambda list, and the FORMS evaluate to the expansion."
+Evaluate `BODY-FORM`s in an environment with the specified local
+macros defined. NAME is the local macro name, LAMBDA-LIST is a
+DEFMACRO style destructuring lambda list, and the `FORM`s evaluate to
+the expansion."
   (funcall-in-macrolet-lexenv
    definitions
    (lambda (&optional funs)
@@ -452,8 +503,9 @@ destructuring lambda list, and the FORMS evaluate to the expansion."
     ((macrobindings &body body) start next result)
   "SYMBOL-MACROLET ({(name expansion)}*) decl* form*
 
-Define the NAMES as symbol macros with the given EXPANSIONS. Within the
-body, references to a NAME will effectively be replaced with the EXPANSION."
+Define the NAMEs as symbol macros with the given EXPANSIONs. Within
+the body, references to a NAME will effectively be replaced with the
+EXPANSION."
   (funcall-in-symbol-macrolet-lexenv
    macrobindings
    (lambda (&optional vars)
@@ -643,16 +695,22 @@ Return VALUE without evaluating it."
 ;;;   NAME = (:METHOD PRINT-OBJECT :AROUND (STARSHIP T))
 ;;; for the function used to implement
 ;;;   (DEFMETHOD PRINT-OBJECT :AROUND ((SS STARSHIP) STREAM) ...).
-(defun name-lambdalike (thing)
-  (case (car thing)
-    ((named-lambda)
-     (or (second thing)
-         `(lambda ,(strip-lambda-list (third thing) :name) ,(name-context))))
-    ((lambda)
-     `(lambda ,(strip-lambda-list (second thing) :name) ,@(name-context)))
-    (otherwise
-     (compiler-error "Not a valid lambda expression:~%  ~S"
-                     thing))))
+(defun name-lambdalike (lambda-list llks req opt rest keys aux)
+  (declare (fixnum llks))
+  (flet ((strip-lambda-list (lambda-list)
+           (if (or aux
+                   (logtest llks
+                            (lambda-list-keyword-mask 'non-symbol-optionals)))
+               (let* ((opt (mapcar #'parse-optional-arg-spec opt))
+                      (keys (mapcar #'parse-key-arg-spec keys))
+                      (new (make-lambda-list llks nil req opt rest keys nil)))
+                 ;; It is harmful to the space-saving effect of this function
+                 ;; if reconstituting the list results in an unnecessary copy.
+                 (if (equal new lambda-list)
+                     lambda-list
+                     new))
+               lambda-list)))
+    `(lambda ,(strip-lambda-list lambda-list) ,@(name-context))))
 
 (defun enclose (start next funs)
   (let ((enclose (make-enclose funs)))
@@ -668,8 +726,7 @@ Return VALUE without evaluating it."
   (cond
     ((typep thing '(cons (member lambda named-lambda)))
      (let ((ctran (make-ctran))
-           (leaf (ir1-convert-lambdalike thing
-                                         :debug-name (name-lambdalike thing))))
+           (leaf (ir1-convert-lambdalike thing)))
        (enclose start ctran (list leaf))
        (values leaf ctran)))
     ((legal-fun-name-p thing)
@@ -683,7 +740,7 @@ Return VALUE without evaluating it."
 ;;; lambdas not meant to have entry points during block compilation,
 ;;; since references will create entry points.
 (def-ir1-translator %refless-defun ((thing) start next result)
-  (ir1-convert-lambdalike thing :debug-name (name-lambdalike thing))
+  (ir1-convert-lambdalike thing)
   (ir1-convert start next result nil))
 
 (def-ir1-translator function ((thing) start next result)
@@ -899,8 +956,8 @@ form to reference any of the previous VARS."
   "LOCALLY declaration* form*
 
 Sequentially evaluate the FORMS in a lexical environment where the
-DECLARATIONS have effect. If LOCALLY is a top level form, then the FORMS are
-also processed as top level forms."
+DECLARATIONs have effect. If LOCALLY is a top level form, then the
+FORMs are also processed as top level forms."
   (ir1-translate-locally body start next result))
 
 ;;;; FLET and LABELS
@@ -979,9 +1036,10 @@ also processed as top level forms."
                           start next result)
   "FLET ({(name lambda-list declaration* form*)}*) declaration* body-form*
 
-Evaluate the BODY-FORMS with local function definitions. The bindings do
-not enclose the definitions; any use of NAME in the FORMS will refer to the
-lexically apparent function definition in the enclosing environment."
+Evaluate the `BODY-FORM`s with local function definitions. The
+bindings do not enclose the definitions; any use of NAME in the
+`FORM`s will refer to the lexically apparent function definition in
+the enclosing environment."
   (multiple-value-bind (names defs forms decls)
       (parse-fletish definitions body 'flet)
     (let* ((fvars (mapcar (lambda (name def original)
@@ -1010,9 +1068,9 @@ lexically apparent function definition in the enclosing environment."
 (def-ir1-translator labels ((definitions &body body) start next result)
   "LABELS ({(name lambda-list declaration* form*)}*) declaration* body-form*
 
-Evaluate the BODY-FORMS with local function definitions. The bindings enclose
-the new definitions, so the defined functions can call themselves or each
-other."
+Evaluate the `BODY-FORM`s with local function definitions. The
+bindings enclose the new definitions, so the defined functions can
+call themselves or each other."
   (multiple-value-bind (names defs forms decls)
       (parse-fletish definitions body 'labels)
     (let* ((new-fenv
@@ -1045,6 +1103,89 @@ other."
         (ir1-convert-fbindings start next result real-funs forms)))))
 
 
+
+;;; Add types, arg-count mismatch will be handled by something else
+(defun fun-type-from-lambda (fun-type lambda)
+  (if (fun-type-wild-args fun-type)
+      fun-type
+      (typecase lambda
+        (clambda
+         (let ((req (fun-type-required fun-type))
+               (opt (fun-type-optional fun-type)))
+           (make-fun-type :required (loop for var in (lambda-vars lambda)
+                                          collect (cond (req
+                                                         (pop req))
+                                                        (opt
+                                                         (type-union (pop opt)
+                                                                     (specifier-type 'null)))
+                                                        (t
+                                                         *universal-type*)))
+                          :returns (fun-type-returns fun-type))))
+        (optional-dispatch
+         (let ((req (fun-type-required fun-type))
+               (opt (fun-type-optional fun-type))
+               (key (fun-type-keywords fun-type))
+               (rest (fun-type-rest fun-type))
+               new-req
+               new-opt
+               new-key
+               new-rest
+               (vars (optional-dispatch-arglist lambda))
+               mismatch)
+           (flet ((next-pos ()
+                    (or (pop req)
+                        (pop opt))))
+             (loop while vars
+                   do (let ((info (lambda-var-arg-info (car vars))))
+                        (case (if info
+                                  (arg-info-kind info)
+                                  :required)
+                          (:required
+                           (push (cond (req
+                                        (pop req))
+                                       (opt
+                                        (pop opt)
+                                        *universal-type*)
+                                       (t
+                                        (setf mismatch t)
+                                        *universal-type*))
+                                 new-req))
+                          (:optional
+                           (let ((type (next-pos)))
+                             (push (cond (type)
+                                         (t
+                                          (setf mismatch t)
+                                          *universal-type*)) new-opt)))
+                          (t
+                           (return))))
+                      (pop vars))
+             (when (or req opt)
+               (setf mismatch t))
+             (loop while vars
+                   do (let ((info (lambda-var-arg-info (pop vars))))
+                        (ecase (if info
+                                   (arg-info-kind info)
+                                   :required)
+                          (:keyword
+                           (let ((exist (find (arg-info-key info) key :key #'key-info-name)))
+                             (push (if (or mismatch (not exist))
+                                       (make-key-info (arg-info-key info)
+                                                      *universal-type*)
+                                       exist)
+                                   new-key)))
+                          (:rest
+                           (setf new-rest (if mismatch
+                                              *universal-type*
+                                              (or rest
+                                                  *universal-type*)))))))
+             (make-fun-type :required (nreverse new-req)
+                            :optional (nreverse new-opt)
+                            :keywords (sb-kernel::intern-key-infos (nreverse new-key))
+                            :rest new-rest
+                            :keyp (optional-dispatch-keyp lambda)
+                            :allowp (optional-dispatch-allowp lambda)
+                            :returns (fun-type-returns fun-type))))))))
+
 ;;;; the THE special operator, and friends
 
 ;;; A logic shared among THE and TRULY-THE.
@@ -1081,6 +1222,14 @@ other."
              (link-node-to-previous-ctran cast value-ctran)
              (setf (lvar-dest value-lvar) cast)
              (use-continuation cast next result)
+             (when (fun-type-p type)
+               (let ((use (lvar-uses value-lvar)))
+                 (when (ref-p use)
+                   (let ((lambda (ref-leaf use)))
+                     (when (or (lambda-p lambda)
+                               (optional-dispatch-p lambda))
+                       (assert-definition-type lambda (fun-type-from-lambda type lambda))
+                       (setf (leaf-where-from lambda) :declared))))))
              (when (eq type *empty-type*)
                (maybe-terminate-block cast t))
              cast)))))
@@ -1088,13 +1237,13 @@ other."
 ;;; Assert that FORM evaluates to the specified type (which may be a
 ;;; VALUES type). TYPE may be a type specifier or (as a hack) a CTYPE.
 (def-ir1-translator the ((value-type form) start next result)
-  "Specifies that the values returned by FORM conform to the VALUE-TYPE.
+  "Assert that the values returned by FORM conform to VALUE-TYPE.
 
 CLHS specifies that the consequences are undefined if any result is
 not of the declared type, but SBCL treats declarations as assertions
-as long as SAFETY is at least 2, in which case incorrect type
+as long as SAFETY is at least 1, in which case incorrect type
 information will result in a runtime type-error instead of leading to
-eg. heap corruption. This is however expressly non-portable: use
+e.g. heap corruption. This is however expressly non-portable: use
 CHECK-TYPE instead of THE to catch type-errors at runtime. THE is best
 considered an optimization tool to inform the compiler about types it
 is unable to derive from other declared types."
@@ -1111,13 +1260,11 @@ is unable to derive from other declared types."
 ;;; never uses the macro -- but manually calling its MACRO-FUNCTION or
 ;;; MACROEXPANDing TRULY-THE forms does.
 (def-ir1-translator truly-the ((value-type form) start next result)
-  "Specifies that the values returned by FORM conform to the
-VALUE-TYPE, and causes the compiler to trust this information
-unconditionally.
+  "Assert that the values returned by FORM conform to VALUE-TYPE.
+The compiler trusts this information unconditionally.
 
 Consequences are undefined if any result is not of the declared type
--- typical symptoms including memory corruptions. Use with great
-care."
+-- typical symptoms include memory corruption. Use with great care."
   (the-in-policy value-type form **zero-typecheck-policy** start next result))
 
 ;;; THE with some options for the CAST
@@ -1205,7 +1352,8 @@ care."
 #-sb-xc-host
 (setf (info :function :macro-function 'truly-the)
       (lambda (whole env)
-        (declare (ignore env))
+        (declare (ignore env)
+                 (lambda-list (value-type form)))
         `(the ,@(cdr whole)))
       (info :function :macro-function 'the*)
       (lambda (whole env)
@@ -1298,7 +1446,9 @@ care."
                               (explode-setq source 'compiler-error))))
 
 ;;; This is kind of like REFERENCE-LEAF, but we generate a SET node.
-;;; This should only need to be called in SETQ.
+;;; This should only need to be called in SETQ. If VAR is a lambda var
+;;; and declared dynamic extent, we set the dynamic extent of VALUE to
+;;; a dynamic extent corresponding to the contour of the VAR's lambda.
 (defun setq-var (start next result var value)
   (declare (type ctran start next) (type (or lvar null) result)
            (type basic-var var)
@@ -1307,9 +1457,25 @@ care."
         (dest-lvar (make-lvar))
         (type (or (lexenv-find var type-restrictions)
                   (leaf-type var))))
+    (when (and (lambda-var-p var)
+               (leaf-dynamic-extent var))
+      (let ((dynamic-extent (bind-dynamic-extent
+                             (lambda-bind (lambda-var-home var)))))
+        (setf (lvar-dynamic-extent dest-lvar) dynamic-extent)
+        (push dest-lvar (dynamic-extent-values dynamic-extent))))
     (ir1-convert start dest-ctran dest-lvar (wrap-if (neq type *universal-type*)
                                                      `(the ,(type-specifier type))
                                                      value))
+    (when (and (lambda-var-p var)
+               (policy *lexenv* (= debug 3)))
+      (let ((ctran (make-ctran))
+            (*lexenv* (make-lexenv :type-restrictions (list (cons var nil))))
+            (ever-used (leaf-ever-used var)))
+        (ir1-convert dest-ctran ctran nil
+                     `(%keep-live ,(leaf-source-name var)))
+        (unless ever-used
+          (setf (leaf-ever-used var) nil))
+        (setq dest-ctran ctran)))
     (let ((res (make-set var dest-lvar)))
       (setf (lvar-dest dest-lvar) res)
       (cond (result ; SETQ with a result counts as a REF also
@@ -1385,6 +1551,10 @@ to TAG."
     (setf (functional-kind fun) (functional-kind-attributes cleanup))
     (reference-leaf start next result fun)))
 
+(def-ir1-translator %with-lexenv ((lexenv form) start next result)
+  (let ((*lexenv* lexenv))
+    (ir1-convert start next result form)))
+
 (def-ir1-translator catch ((tag &body body) start next result)
   "CATCH tag form*
 
@@ -1440,26 +1610,12 @@ due to normal completion or a non-local exit such as THROW)."
   ;; an XEP.
   (ir1-convert
    start next result
-   (with-unique-names (cleanup-fun drop-thru-tag exit-tag . #-no-continue-unwind (next start count)
-                                                            #+no-continue-unwind ())
+   (with-unique-names (cleanup-fun drop-thru-tag exit-tag)
      `(flet ((,cleanup-fun ()
                ,@cleanup
                (values)))
         ;; FIXME: Maybe %ESCAPE-FUN could dynamic extent too.
         (declare (dynamic-extent #',cleanup-fun))
-        #-no-continue-unwind
-        (block ,drop-thru-tag
-          (multiple-value-bind (,next ,start ,count)
-              (block ,exit-tag
-                (%within-cleanup
-                 :unwind-protect
-                 (%unwind-protect (%escape-fun ,exit-tag)
-                                  (%cleanup-fun ,cleanup-fun))
-                 (return-from ,drop-thru-tag ,protected)))
-            (declare (optimize (insert-debug-catch 0)))
-            (,cleanup-fun)
-            (%unwind ,next ,start ,count)))
-        #+no-continue-unwind
         (block ,drop-thru-tag
           (block ,exit-tag
             (%within-cleanup
@@ -1476,21 +1632,8 @@ due to normal completion or a non-local exit such as THROW)."
     ((protected inspect-fun) start next result)
   (ir1-convert
    start next result
-   (with-unique-names (drop-thru-tag exit-tag next . #-no-continue-unwind (start count)
-                                                     #+no-continue-unwind ())
+   (with-unique-names (drop-thru-tag exit-tag next)
      `(block ,drop-thru-tag
-        #-no-continue-unwind
-        (multiple-value-bind (,next ,start ,count)
-            (block ,exit-tag
-              (%within-cleanup
-               :unwind-protect
-               (%unwind-protect (%escape-fun ,exit-tag)
-                                nil)
-               (return-from ,drop-thru-tag ,protected)))
-          (declare (optimize (insert-debug-catch 0)))
-          (funcall ,inspect-fun ,next)
-          (%unwind ,next ,start ,count))
-        #+no-continue-unwind
         (let ((,next
                 (block ,exit-tag
                   (%within-cleanup
@@ -1507,32 +1650,18 @@ due to normal completion or a non-local exit such as THROW)."
     ((protected &body cleanup) start next result)
   (ir1-convert
    start next result
-   (with-unique-names (drop-thru-tag exit-tag . #-no-continue-unwind (next start count)
-                                                #+no-continue-unwind ())
+   (with-unique-names (drop-thru-tag exit-tag)
      `(block ,drop-thru-tag
-        #+no-continue-unwind
-        (progn
-          (block ,exit-tag
-            (%within-cleanup
-             :unwind-protect
-             (%unwind-protect (%escape-fun ,exit-tag)
-                              nil)
-             (return-from ,drop-thru-tag ,protected)))
-          (locally
-              (declare (optimize (insert-debug-catch 0)))
-            ,@cleanup
-            (%continue-unwind)))
-        #-no-continue-unwind
-        (multiple-value-bind (,next ,start ,count)
-            (block ,exit-tag
-              (%within-cleanup
-               :unwind-protect
-               (%unwind-protect (%escape-fun ,exit-tag)
-                                nil)
-               (return-from ,drop-thru-tag ,protected)))
-          (declare (optimize (insert-debug-catch 0)))
+        (block ,exit-tag
+          (%within-cleanup
+           :unwind-protect
+           (%unwind-protect (%escape-fun ,exit-tag)
+                            nil)
+           (return-from ,drop-thru-tag ,protected)))
+        (locally
+            (declare (optimize (insert-debug-catch 0)))
           ,@cleanup
-          (%unwind ,next ,start ,count))))))
+          (%continue-unwind))))))
 
 ;;;; multiple-value stuff
 

@@ -4,7 +4,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -58,10 +58,10 @@ are running on, or NIL if we can't find any useful information."
 ;;;; ED
 (declaim (type list *ed-functions*))
 (defvar *ed-functions* '()
-  "See function documentation for ED.")
+  "See ED.")
 
 (defun ed (&optional x)
-  "Starts the editor (on a file or a function if named).  Functions
+  "Start the editor (on a file or a function if named). Functions
 from the list *ED-FUNCTIONS* are called in order with X as an argument
 until one of them returns non-NIL; these functions are responsible for
 signalling a FILE-ERROR to indicate failure to perform an operation on
@@ -172,7 +172,7 @@ the file system."
   (sb-c::note-name-defined name :function)
   name)
 
-(defun %defun-specialized-xep (name def specialized-xep specialized-type &optional extra-info)
+(defun %defun-specialized-xep (name def specialized-xep specialization &optional extra-info)
   (declare (type function def specialized-xep))
   (aver (legal-fun-name-p name))
   (when (and (fboundp name)
@@ -180,9 +180,9 @@ the file system."
     (handler-bind (((satisfies sb-c::handle-condition-p)
                      'sb-c::handle-condition-handler))
       (warn 'redefinition-with-defun :name name :new-function def)))
-  (let ((xep-name (list* 'specialized-xep name specialized-type)))
-    (sb-c:%compiler-defun name nil nil extra-info specialized-type)
-    (setf (fdefinition xep-name) specialized-xep)
+  (let ((specialized-name `(specialized-xep ,name ,@specialization)))
+    (sb-c:%compiler-defun name nil nil extra-info specialization)
+    (setf (fdefinition specialized-name) specialized-xep)
     (setf-fdefinition def name nil)
     (sb-c::%set-inline-expansion name nil nil extra-info)
     (sb-c::note-name-defined name :function))
@@ -242,7 +242,7 @@ the file system."
              (version>= (rest x) (rest y))))))
 
 (defun assert-version->= (&rest subversions)
-  "Asserts that the current SBCL is of version equal to or greater than
+  "Assert that the current SBCL is of version equal to or greater than
 the version specified in the arguments.  A continuable error is signaled
 otherwise.
 
@@ -250,9 +250,9 @@ The arguments specify a sequence of subversion numbers in big endian order.
 They are compared lexicographically with the runtime version, and versions
 are treated as though trailed by an unbounded number of 0s.
 
-For example, (assert-version->= 1 1 4) asserts that the current SBCL is
-version 1.1.4[.0.0...] or greater, and (assert-version->= 1) that it is
-version 1[.0.0...] or greater."
+For example, (ASSERT-VERSION->= 1 1 4) asserts that the current SBCL
+is version 1.1.4[.0.0...] or greater, and (ASSERT-VERSION->= 1) that
+it is version 1[.0.0...] or greater."
   (let ((version (split-version-string (lisp-implementation-version))))
     (unless (version>= version subversions)
       (cerror "Disregard this version requirement."

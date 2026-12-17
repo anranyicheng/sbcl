@@ -7,7 +7,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -22,13 +22,13 @@
    It is used by PROVIDE and REQUIRE.")
 
 (defvar *module-provider-functions* (list 'module-provide-contrib)
-  "See function documentation for REQUIRE.")
+  "See REQUIRE.")
 
 ;;;; PROVIDE and REQUIRE
 
 (defun provide (module-name)
-  "Adds a new module name to *MODULES* indicating that it has been loaded.
-   Module-name is a string designator"
+  "Add a new module name to *MODULES* indicating that it has been loaded.
+   MODULE-NAME is a string designator"
   (pushnew (string module-name) *modules* :test #'string=)
   t)
 
@@ -44,20 +44,20 @@
           '(:sbcl :function require))))
 
 (defun require (module-name &optional pathnames)
-  "Loads a module, unless it already has been loaded. PATHNAMES, if supplied,
-   is a designator for a list of pathnames to be loaded if the module
-   needs to be. If PATHNAMES is not supplied, functions from the list
-   *MODULE-PROVIDER-FUNCTIONS* are called in order with MODULE-NAME
-   as an argument, until one of them returns non-NIL.  User code is
-   responsible for calling PROVIDE to indicate a successful load of the
-   module."
+  "Load MODULE-NAME, unless it already has been loaded. PATHNAMES, if
+  supplied, is a designator for a list of pathnames to be loaded if
+  the module needs to be. If PATHNAMES is not supplied, functions from
+  the list *MODULE-PROVIDER-FUNCTIONS* are called in order with
+  MODULE-NAME as an argument, until one of them returns non-NIL. User
+  code is responsible for calling PROVIDE to indicate a successful
+  load of the module."
   (let ((name (string module-name)))
-    (when (member name *requiring* :test #'string=)
-      (require-error "~@<Could not ~S ~A: circularity detected. Please check ~
+    (unless (member name *modules* :test #'string=)
+      (when (member name *requiring* :test #'string=)
+        (require-error "~@<Could not ~S ~A: circularity detected. Please check ~
                      your configuration.~:@>" 'require module-name))
-    (let ((saved-modules (copy-list *modules*))
-          (*requiring* (cons name *requiring*)))
-      (unless (member name *modules* :test #'string=)
+      (let ((saved-modules (copy-list *modules*))
+            (*requiring* (cons name *requiring*)))
         (cond (pathnames
                ;; ambiguity in standard: should we try all pathnames in the
                ;; list, or should we stop as soon as one of them calls PROVIDE?
@@ -67,8 +67,8 @@
                (unless (some (lambda (p) (funcall p module-name))
                              *module-provider-functions*)
                  (require-error "Don't know how to ~S ~A."
-                                'require module-name)))))
-      (set-difference *modules* saved-modules))))
+                                'require module-name))))
+        (set-difference *modules* saved-modules)))))
 
 
 ;;;; miscellany

@@ -7,7 +7,7 @@
 ;;;; This software is part of the SBCL system. See the README file for
 ;;;; more information.
 ;;;;
-;;;; This software is derived from the CMU CL system, which was
+;;;; This software is derived from the CMUCL system, which was
 ;;;; written at Carnegie Mellon University and released into the
 ;;;; public domain. The software is in the public domain and is
 ;;;; provided with absolutely no warranty. See the COPYING and CREDITS
@@ -87,7 +87,7 @@
 (defun maybe-reparse-specifier (type)
   (if (contains-unknown-type-p type)
       (handler-case (specifier-type (type-specifier type))
-        (parse-unknown-type ()
+        ((or error parse-unknown-type) ()
           type))
       type))
 
@@ -193,11 +193,11 @@
         ((fun-designator-type-p type1)
          (values nil t))
         (t
-         ;; ordinary case expected by old CMU CL code, where the taxonomy
+         ;; ordinary case expected by old CMUCL code, where the taxonomy
          ;; of TYPE2's representation accurately reflects the taxonomy of
          ;; the underlying set
          (values
-          ;; FIXME: This old CMU CL code probably deserves a comment
+          ;; FIXME: This old CMUCL code probably deserves a comment
           ;; explaining to us mere mortals how it works...
           (and (sb-xc:typep type2 'classoid)
                (dolist (x info nil)
@@ -622,15 +622,17 @@
 
 (defun fun-type-change-return (type return)
   (if (fun-type-p type)
-      (make-fun-type
-       :required (fun-type-required type)
-       :optional (fun-type-optional type)
-       :rest (fun-type-rest type)
-       :keyp (fun-type-keyp type)
-       :keywords (fun-type-keywords type)
-       :allowp (fun-type-allowp type)
-       :wild-args (fun-type-wild-args type)
-       :returns return)
+      (if (eq (fun-type-returns type) return)
+          type
+          (make-fun-type
+           :required (fun-type-required type)
+           :optional (fun-type-optional type)
+           :rest (fun-type-rest type)
+           :keyp (fun-type-keyp type)
+           :keywords (fun-type-keywords type)
+           :allowp (fun-type-allowp type)
+           :wild-args (fun-type-wild-args type)
+           :returns return))
       (make-fun-type
        :wild-args t
        :returns return)))
@@ -1366,7 +1368,8 @@
                (loop for class in '(character-set classoid member named
                                     numeric-union
                                     #+sb-simd-pack simd-pack
-                                    #+sb-simd-pack-256 simd-pack-256)
+                                    #+sb-simd-pack-256 simd-pack-256
+                                    #+sb-simd-pack-512 simd-pack-512)
                      sum (ash 1 (type-class-name->id class))))
              (quick-fail-complex-= ()
                ;; Fail if neither arg is in a class that defines a COMPLEX-= method
@@ -1461,7 +1464,7 @@
 ;;; the type method dispatch case of TYPE-INTERSECTION2
 (defun %type-intersection2 (type1 type2)
   ;; We want to give both argument orders a chance at
-  ;; COMPLEX-INTERSECTION2. Without that, the old CMU CL type
+  ;; COMPLEX-INTERSECTION2. Without that, the old CMUCL type
   ;; methods could give noncommutative results, e.g.
   ;;   (TYPE-INTERSECTION2 *EMPTY-TYPE* SOME-HAIRY-TYPE)
   ;;     => NIL, NIL
@@ -1515,19 +1518,24 @@
          ;; the ordinary case: we dispatch to type methods
          (%type-intersection2 type1 type2))))))
 
-;;; a test useful for checking whether a derived type matches a
-;;; declared type
+;;; Historically intended for checking whether a derived type matches a
+;;; declared type (hence NIL is treated as compatible with any type, and
+;;; if T is a subtype of either type we return (VALUES T T)).
 ;;;
-;;; The first value is true unless the types don't intersect and
-;;; aren't equal. The second value is true if the first value is
-;;; definitely correct. NIL is considered to intersect with any type.
-;;; If T is a subtype of either type, then we also return T, T. This
-;;; way we recognize that hairy types might intersect with T.
+;;; Despite the name and two-value return convention:
+;;; - Unknown returns (VALUES T NIL) -- the *opposite* polarity of SUBTYPEP.
+;;; - Primary NIL is the only provable answer (always paired with T:
+;;;   "provably disjoint, and neither argument is *EMPTY-TYPE*").
+;;; - Primary T -- even (VALUES T T) -- does NOT mean "provably intersects":
+;;;   *EMPTY-TYPE* vs anything returns (T, T), and unsimplified INTERSECTION-TYPE
+;;;   results do too. E.g.,
+;;;     (types-equal-or-intersect (specifier-type '(and fixnum (satisfies oddp)))
+;;;                               (specifier-type '(satisfies evenp)))
+;;;   counterintuitively returns (T, T) despite being empty.
 ;;;
-;;; Well now given the statement above that this is "useful for ..."
-;;; a particular thing, I see how treating *empty-type* magically could
-;;; be useful, however given all the _other_ calls to this function within
-;;; this file, it seems suboptimal, because logically it is wrong.
+;;; So think of this as "types **COULD** intersect", ignoring edge cases
+;;; involving empty-type, which mathematically intersects nothing,
+;;; but we say intersects everything.
 (defun types-equal-or-intersect (type1 type2)
   (declare (type ctype type1 type2))
   (if (or (eq type1 *empty-type*) (eq type2 *empty-type*))
@@ -1876,7 +1884,7 @@
     (xform type-spec env #'values-specifier-type)))
 
 (defun typexpand-1 (type-specifier &optional env)
-  "Takes and expands a type specifier once like MACROEXPAND-1.
+  "Expand TYPE-SPECIFIER once like MACROEXPAND-1.
 Returns two values: the expansion, and a boolean that is true when
 expansion happened."
   (declare (type type-specifier type-specifier))
@@ -1896,7 +1904,7 @@ expansion happened."
         (values type-specifier nil))))
 
 (defun typexpand (type-specifier &optional env)
-  "Takes and expands a type specifier repeatedly like MACROEXPAND.
+  "Expand TYPE-SPECIFIER repeatedly like MACROEXPAND.
 Returns two values: the expansion, and a boolean that is true when
 expansion happened."
   ;; TYPE-SPECIFIER is of type TYPE-SPECIFIER, but it is preferable to
@@ -2191,8 +2199,6 @@ expansion happened."
       ;; PATHNAMEs are INSTANCEs based on the lowtag criterion
       (or (eq x (specifier-type 'logical-pathname))
           (eq x (specifier-type 'pathname)))))
-(eval-when (:compile-toplevel :execute)
-  (pushnew 'classoid-definitely-instancep sb-vm::*backend-cross-foldable-predicates*))
 
 (defun classoid-is-or-inherits (sub super)
   (or (classoid-inherits-from sub super)
@@ -2776,48 +2782,74 @@ expansion happened."
 
 ;;; Coerce a numeric type bound to the given type while handling
 ;;; exclusive bounds.
-(defun coerce-numeric-bound (bound type)
-  (flet ((c (thing)
-           (ecase type
-             (rational
-              (cond ((and (floatp thing) (float-infinity-p thing))
-                     (return-from coerce-numeric-bound nil))
-                    (t
-                     (rational thing))))
-             ((float single-float)
-              (cond ((sb-xc:<= most-negative-single-float thing most-positive-single-float)
-                     (coerce thing 'single-float))
-                    (t
-                     (return-from coerce-numeric-bound nil))))
-             (double-float
-              (cond ((sb-xc:<= most-negative-double-float thing most-positive-double-float)
-                     (coerce thing 'double-float))
-                    (t
-                     (return-from coerce-numeric-bound nil)))))))
-    (when bound
-      (handler-case
-          (if (consp bound)
-              (list (c (car bound)))
-              (c bound))
-        #+sb-xc-host
-        (error ()
-          (return-from coerce-numeric-bound nil))))))
+(defun coerce-numeric-bound (bound type upperp)
+  (when bound
+    (let ((thing (if (consp bound) (car bound) bound)))
+      (flet ((adjust (cbound)
+               ;; Coercing to floats can widen or narrow the range
+               (or (cond
+                     ((eq upperp :preserve) nil)
+                     ((if upperp
+                          (sb-xc:> cbound thing)
+                          (sb-xc:< cbound thing))
+                      (list cbound))
+                     ((if upperp
+                          (sb-xc:< cbound thing)
+                          (sb-xc:> cbound thing))
+                      cbound))
+                   (if (consp bound) (list cbound) cbound)))
+             (c ()
+               (ecase type
+                 (rational
+                  (cond ((and (floatp thing) (float-infinity-p thing))
+                         (return-from coerce-numeric-bound nil))
+                        (t
+                         (rational thing))))
+                 ((float single-float)
+                  (cond ((or (sb-xc:<= most-negative-single-float thing most-positive-single-float)
+                             (and (listp bound)
+                                  (floatp thing)
+                                  (float-infinity-p thing)))
+                         (coerce thing 'single-float))
+                        (t
+                         (return-from coerce-numeric-bound nil))))
+                 (double-float
+                  (cond ((or (sb-xc:<= most-negative-double-float thing most-positive-double-float)
+                             (and (listp bound)
+                                  (floatp thing)
+                                  (float-infinity-p thing)))
+                         (coerce thing 'double-float))
+                        (t
+                         (return-from coerce-numeric-bound nil)))))))
+        (handler-case
+            (adjust (c))
+          #+sb-xc-host
+          (error ()
+            (return-from coerce-numeric-bound nil)))))))
 
-(defun %make-union-numeric-type (class format complexp low high)
+(defun %make-union-numeric-type (class format complexp low high exclude-unbounded)
   (declare (type (member integer rational float nil) class))
   (macrolet ((unionize (&rest specs)
-               `(type-union
-                 ,@(loop for (class format coerce simple-coerce) in specs
-                         collect `(make-numeric-union-type
-                                   :class ',class
-                                   :format ',format
-                                   :complexp complexp
-                                   :low ,(if simple-coerce
-                                             `(coerce low ',coerce)
-                                             `(coerce-numeric-bound low ',coerce))
-                                   :high ,(if simple-coerce
-                                              `(coerce high ',coerce)
-                                              `(coerce-numeric-bound high ',coerce)))))))
+               `(let ((parts (list ,@(loop for (class format coerce simple-coerce) in specs
+                                           collect `(let ((lo ,(if simple-coerce
+                                                                   `(coerce low ',coerce)
+                                                                   `(coerce-numeric-bound low ',coerce nil)))
+                                                          (hi ,(if simple-coerce
+                                                                   `(coerce high ',coerce)
+                                                                   `(coerce-numeric-bound high ',coerce t))))
+                                                      (unless (or
+                                                               ,(when (and (not simple-coerce)
+                                                                           format)
+                                                                  `(and exclude-unbounded
+                                                                        (not (or lo hi)))))
+                                                        (make-numeric-union-type
+                                                         :class ',class
+                                                         :format ',format
+                                                         :complexp complexp
+                                                         :low lo
+                                                         :high hi)))))))
+                  (declare (dynamic-extent parts))
+                  (%type-union (delete nil parts)))))
     (cond ((and (null class) (member complexp '(:real :complex)))
            (cond ((not (bounds-unbounded-p low high))
                   (cond ((and (floatp low) (float-infinity-p low)
@@ -2855,9 +2887,9 @@ expansion happened."
           ((and (null complexp)
                 (or class format low high))
            (type-union (make-numeric-union-type :class class :format format :complexp :complex
-                                          :low low :high high)
+                                                :low low :high high)
                        (make-numeric-union-type :class class :format format :complexp :real
-                                          :low low :high high))))))
+                                                :low low :high high))))))
 
 (defun modified-numeric-type (base
                               &key
@@ -2927,10 +2959,9 @@ expansion happened."
       (t
        (specifier-type 'real)))))
 
-(defmacro new-numeric-union-type (aspects ranges)
-  `(let ((ranges ,ranges))
-     ;; rebinding staves off dynamic-extent imposed by NEW-CTYPE
-     (new-ctype numeric-union-type 0 ,aspects ranges)))
+;; Done like this to avoid stack-allocating RANGES due to declarations in NEW-CTYPE
+(defun new-numeric-union-type (aspects ranges)
+  (new-ctype numeric-union-type 0 aspects ranges))
 
 (def-type-translator complex ((:context context) &optional (typespec '*))
   (declare (inline !compute-numtype-aspect-id))
@@ -2979,7 +3010,7 @@ expansion happened."
 
 (!def-bounded-type rational rational nil)
 
-;;; Unlike CMU CL, we represent the types FLOAT and REAL as
+;;; Unlike CMUCL, we represent the types FLOAT and REAL as
 ;;; UNION-TYPEs of more primitive types, in order to make
 ;;; type representation more unique, avoiding problems in the
 ;;; simplification of things like
@@ -2993,7 +3024,7 @@ expansion happened."
 ;;; the first argument can't be seen to be a subtype of any of the
 ;;; terms in the second argument.
 ;;;
-;;; The old CMU CL way was:
+;;; The old CMUCL way was:
 ;;;   (!def-bounded-type float float nil)
 ;;;   (!def-bounded-type real nil nil)
 ;;;
@@ -3015,22 +3046,37 @@ expansion happened."
   (let ((nl most-negative-long-float)
         (pl most-positive-long-float))
     (let ((nbound (if (listp bound) (car bound) bound)))
-      (ecase type
-        (rational
-         (make-bound (rational nbound)))
-        (float
-         (cond
-           ((floatp nbound) bound)
-           (t
-            ;; Coerce to the widest float format available, to avoid
-            ;; unnecessary loss of precision, but don't coerce
-            ;; unrepresentable numbers.
-            (ecase upperp
-              ((nil)
-               (when (sb-xc:< nbound nl) (return-from inner-coerce-real-bound nl)))
-              ((t)
-               (when (sb-xc:> nbound pl) (return-from inner-coerce-real-bound pl))))
-            (make-bound (coerce nbound 'long-float)))))))))
+      (flet ((make-bound (cbound)
+               ;; Coercing to floats can widen or narrow the range
+               (cond
+                 ((if upperp
+                      (sb-xc:> cbound nbound)
+                      (sb-xc:< cbound nbound))
+                  (list cbound))
+                 ((if upperp
+                      (sb-xc:< cbound nbound)
+                      (sb-xc:> cbound nbound))
+                  cbound)
+                 (t
+                  (if (listp bound) (list cbound) cbound)))))
+        (ecase type
+          (rational
+           (make-bound (rational nbound)))
+          (float
+           (cond
+             ((floatp nbound) bound)
+             (t
+              ;; Coerce to the widest float format available, to avoid
+              ;; unnecessary loss of precision, but don't coerce
+              ;; unrepresentable numbers.
+              (if upperp
+                  (cond
+                    ((sb-xc:> nbound pl) (return-from inner-coerce-real-bound pl))
+                    ((sb-xc:< nbound nl) (return-from inner-coerce-real-bound (list nl))))
+                  (cond
+                    ((sb-xc:< nbound nl) (return-from inner-coerce-real-bound nl))
+                    ((sb-xc:> nbound pl) (return-from inner-coerce-real-bound (list pl)))))
+              (make-bound (coerce nbound 'long-float))))))))))
 
 (defun inner-coerce-float-bound (bound type upperp)
   (let ((nd most-negative-double-float)
@@ -3038,27 +3084,48 @@ expansion happened."
         (ns most-negative-single-float)
         (ps most-positive-single-float))
     (let ((nbound (if (listp bound) (car bound) bound)))
-      (ecase type
-        (single-float
-         (cond
-           ((cl:typep nbound 'single-float) bound)
-           (t
-            (ecase upperp
-              ((nil)
-               (when (sb-xc:< nbound ns) (return-from inner-coerce-float-bound ns)))
-              ((t)
-               (when (sb-xc:> nbound ps) (return-from inner-coerce-float-bound ps))))
-            (make-bound (coerce nbound 'single-float)))))
-        (double-float
-         (cond
-           ((cl:typep nbound 'double-float) bound)
-           (t
-            (ecase upperp
-              ((nil)
-               (when (sb-xc:< nbound nd) (return-from inner-coerce-float-bound nd)))
-              ((t)
-               (when (sb-xc:> nbound pd) (return-from inner-coerce-float-bound pd))))
-            (make-bound (coerce nbound 'double-float)))))))))
+      (flet ((make-bound (cbound)
+               ;; Coercing floats can widen or narrow the range
+               (cond
+                 ((if upperp
+                      (sb-xc:> cbound nbound)
+                      (sb-xc:< cbound nbound))
+                  (list cbound))
+                 ((if upperp
+                      (sb-xc:< cbound nbound)
+                      (sb-xc:> cbound nbound))
+                  cbound)
+                 (t
+                  (if (listp bound) (list cbound) cbound)))))
+        (ecase type
+          (single-float
+           (cond
+             ((cl:typep nbound 'single-float) bound)
+             (t
+              (unless (and (floatp nbound)
+                           (float-infinity-p nbound))
+                (if upperp
+                    (cond
+                      ((sb-xc:> nbound ps) (return-from inner-coerce-float-bound ps))
+                      ((sb-xc:< nbound ns) (return-from inner-coerce-float-bound (list ns))))
+                    (cond
+                      ((sb-xc:< nbound ns) (return-from inner-coerce-float-bound ns))
+                      ((sb-xc:> nbound ps) (return-from inner-coerce-float-bound (list ps))))))
+              (make-bound (coerce nbound 'single-float)))))
+          (double-float
+           (cond
+             ((cl:typep nbound 'double-float) bound)
+             (t
+              (unless (and (floatp nbound)
+                           (float-infinity-p nbound))
+                (if upperp
+                    (cond
+                      ((sb-xc:> nbound pd) (return-from inner-coerce-float-bound pd))
+                      ((sb-xc:< nbound nd) (return-from inner-coerce-float-bound (list nd))))
+                    (cond
+                      ((sb-xc:< nbound nd) (return-from inner-coerce-float-bound nd))
+                      ((sb-xc:> nbound pd) (return-from inner-coerce-float-bound (list pd))))))
+              (make-bound (coerce nbound 'double-float))))))))))
 ) ; end MACROLET
 
 (defun coerced-real-bound (bound type upperp)
@@ -3247,12 +3314,19 @@ expansion happened."
     (new-ctype character-set-type 0 pairs)))
 
 (defun character-set-type-from-characters (characters)
-  ;; Constructor asserts that pairs are properly sorted
-  (make-character-set-type (mapcar (lambda (x)
+  ;; IF isn't strictly needed, because MAKE-CHARACTER-SET-TYPE can return *EMPTY-TYPE*,
+  ;; however the MEMBER translator unconditionally calls CHARACTER-SET-TYPE-FROM-CHARACTERS
+  ;; on NIL all the time, which is bothersome when trying to discern why so many character
+  ;; set types arise.  User code almost can't make an empty one (it can, but rarely).
+  (if characters
+      (make-character-set-type
+                           (mapcar (lambda (x)
                                      (let ((code (sb-xc:char-code x)))
                                        (cons code code)))
+                                   ;; Constructor asserts that pairs are properly sorted
                                    (sort (delete-duplicates characters) #'<
-                                         :key #'sb-xc:char-code))))
+                                         :key #'sb-xc:char-code)))
+      *empty-type*))
 
 (declaim (ftype (sfunction (t &key (:complexp t)
                                    (:element-type t)
@@ -4235,7 +4309,7 @@ expansion happened."
 
 ;;;; intersection types
 ;;;;
-;;;; Until version 0.6.10.6, SBCL followed the original CMU CL approach
+;;;; Until version 0.6.10.6, SBCL followed the original CMUCL approach
 ;;;; of punting on all AND types, not just the unreasonably complicated
 ;;;; ones. The change was motivated by trying to get the KEYWORD type
 ;;;; to behave sensibly:
@@ -4248,7 +4322,7 @@ expansion happened."
 ;;;; parallel reasons, (SUBTYPEP 'RATIO 'NUMBER)=>NIL,NIL. That's
 ;;;; not so good..)
 ;;;;
-;;;; We still follow the example of CMU CL to some extent, by punting
+;;;; We still follow the example of CMUCL to some extent, by punting
 ;;;; (to the opaque HAIRY-TYPE) on sufficiently complicated types
 ;;;; involving AND.
 
@@ -4458,19 +4532,18 @@ expansion happened."
                                        (%type-intersection (remove type (intersection-type-types type2)))))))
         ;; (or (and vector (not (array fixnum))) (and (not integer) (not (array t))))
         ;; => (or vector (and (not integer) (not (array t))))
+        ;; (or (and (array * (*)) (not (array t))) (and array (not (array bit))))
+        ;; => (or (array * (*)) (and array (not (array bit))))
         ((and (intersection-type-p type1)
               (flet ((try (type1 type2)
                        (loop for t1 in (intersection-type-types type1)
-                             when
-                             (and (negation-type-p t1)
-                                  (loop for t2 in (intersection-type-types type2)
-                                        always (and (negation-type-p t2)
-                                                    (not (types-equal-or-intersect (negation-type-type t1)
-                                                                                   (negation-type-type t2))))))
-                             return (type-union (%type-intersection (remove t1 (intersection-type-types type1)))
-                                                type2))))
+                             when (negation-type-p t1)
+                             do (let ((rem1 (%type-intersection (remove t1 (intersection-type-types type1))))
+                                      (not-t1 (negation-type-type t1)))
+                                  (when (csubtypep (type-intersection rem1 not-t1) type2)
+                                    (return (type-union rem1 type2)))))))
                 (or (try type1 type2)
-                    (try type1 type2)))))
+                    (try type2 type1)))))
         (t
          (let ((accumulator *universal-type*))
            (do ((t2s (intersection-type-types type2) (cdr t2s)))
@@ -4569,7 +4642,7 @@ expansion happened."
                                 (negation-type-p type))
                      do (determine type)))
              (determine (type)
-               (etypecase type
+               (typecase type
                  (array-type
                   (when (eq (array-type-specialized-element-type type) *wild-type*)
                     (return-from ctype-array-specialized-element-types
@@ -4581,8 +4654,12 @@ expansion happened."
                  (intersection-type
                   (process-compound-type (intersection-type-types type)))
                  (member-type
-                  (process-compound-type
-                   (mapcar #'ctype-of (member-type-members type)))))))
+                  (unless (eq type (specifier-type 'null))
+                    (process-compound-type
+                     (mapcar #'ctype-of (member-type-members type)))))
+                 (t
+                  (when (contains-unknown-type-p type)
+                    (return-from ctype-array-specialized-element-types *wild-type*))))))
       (determine type))
     types))
 
@@ -5216,12 +5293,18 @@ expansion happened."
             (chars (loop named outer
                          for (low . high) in pairs
                          nconc (loop for code from low upto high
-                                     collect (code-char code)
+                                     collect code
                                      when (minusp (decf count))
                                      do (return-from outer t)))))
        (if (eq chars t)
            `(character-set ,pairs)
-           `(member ,@chars))))))
+           ;; Until we know we're unparsing as MEMBER, don't call CODE-CHAR. This is a subtle
+           ;; boon to the cross-compiler which was otherwise unable to print any diagnostic
+           ;; involving certain character-sets. Think about it: we manipulate sets containing
+           ;; non-standard characters, the most prevalent being #\NULL. Unparsing such sets
+           ;; would fail with "The value 0 is not of type (OR (INTEGER 10 10) (INTEGER 32 126))"
+           ;; thereby turning your debug session into a yak-shaving exercise.
+           `(member ,@(mapcar #'code-char chars)))))))
 
 (define-type-method (character-set :singleton-p) (type)
   (let* ((pairs (character-set-type-pairs type))
@@ -5355,31 +5438,39 @@ expansion happened."
 
 #+sb-simd-pack
 (progn
+  (declaim (inline simd-pack-mask->tag))
+  (defun simd-pack-mask->tag (mask)
+    (declare (type (and (integer 1)
+                        (unsigned-byte #.(length +simd-pack-element-types+))) mask))
+    (1- (integer-length mask)))
+
 ;;; FIXME: the pretty-print of this error message is just ghastly. How about:
 ;;;  "must be a subtype of ({SIGNED-BYTE|UNSIGNED-BYTE} {8|16|32|64}) or {SINGLE|DOUBLE}-FLOAT"
 ;;; Users sophisticated enough to code with simd-packs will understand what it means.
-(defun simd-type-parser-helper (element-type-spec type-name ctor)
-  (when (eq element-type-spec '*)
-    (return-from simd-type-parser-helper (funcall ctor +simd-pack-wild+)))
-  (let ((element-type (single-value-specifier-type element-type-spec)))
-    (when (eq element-type *empty-type*)
-      (return-from simd-type-parser-helper *empty-type*))
-    (dotimes (i (length +simd-pack-element-types+)
-                (error "~S element type must be a subtype of ~
+  (defun simd-type-parser-helper (element-type-spec type-name ctor)
+    (declare (function ctor))
+    (when (eq element-type-spec '*)
+      (return-from simd-type-parser-helper (funcall ctor +simd-pack-wild+)))
+    (let ((element-type (single-value-specifier-type element-type-spec)))
+      (when (eq element-type *empty-type*)
+        (return-from simd-type-parser-helper *empty-type*))
+      (dotimes (i (length +simd-pack-element-types+)
+                  (error "~S element type must be a subtype of ~
                         ~{~/sb-impl:print-type-specifier/~#[~;, or ~
                         ~:;, ~]~}."
-                     type-name (coerce +simd-pack-element-types+ 'list)))
-      (when (csubtypep element-type (parsed-simd-pack-element-type i))
-        (return (funcall ctor (ash 1 i)))))))
+                         type-name (coerce +simd-pack-element-types+ 'list)))
+        (when (csubtypep element-type (parsed-simd-pack-element-type i))
+          (return (funcall ctor (ash 1 i)))))))
 
-(defun simd-type-unparser-helper (base-type mask)
-  (cond ((= mask +simd-pack-wild+) base-type)
-        ((= (logcount mask) 1)
-         `(,base-type ,(elt +simd-pack-element-types+ (sb-vm::simd-pack-mask->tag mask))))
-        (t
-         `(or ,@(loop for et across +simd-pack-element-types+ for i from 0
-                      when (logbitp i mask)
-                      collect `(,base-type ,et)))))))
+  (defun simd-type-unparser-helper (base-type mask)
+    (declare (type (unsigned-byte #.(length +simd-pack-element-types+)) mask))
+    (cond ((= mask +simd-pack-wild+) base-type)
+          ((= (logcount mask) 1)
+           `(,base-type ,(elt +simd-pack-element-types+ (simd-pack-mask->tag mask))))
+          (t
+           `(or ,@(loop for i below (length +simd-pack-element-types+)
+                        when (logbitp i mask)
+                        collect `(,base-type ,(aref +simd-pack-element-types+ i))))))))
 
 #+sb-simd-pack
 (progn
@@ -5456,6 +5547,45 @@ expansion happened."
       (if (eql intersection 0) *empty-type* (%make-simd-pack-256-type intersection))))
 
   (!define-superclasses simd-pack-256 ((simd-pack-256)) !cold-init-forms))
+
+#+sb-simd-pack-512
+(progn
+  ;; simd-pack related
+  (define-type-class simd-pack-512 :enumerable nil :might-contain-other-types nil)
+
+  ;; Though this involves a recursive call to parser, parsing context need not
+  ;; be passed down, because an unknown-type condition is an immediate failure.
+  (def-type-translator simd-pack-512 (&optional (element-type-spec '*))
+    (simd-type-parser-helper element-type-spec 'simd-pack-512 #'%make-simd-pack-512-type))
+
+  (define-type-method (simd-pack-512 :negate) (type)
+    (let ((not-pack (make-negation-type (specifier-type 'simd-pack-512)))
+          (mask (logxor (simd-pack-512-type-tag-mask type) +simd-pack-wild+)))
+      (if (eql mask 0)
+          not-pack
+          (type-union not-pack (%make-simd-pack-512-type mask)))))
+
+  (define-type-method (simd-pack-512 :unparse) (flags type)
+    (simd-type-unparser-helper 'simd-pack-512 (simd-pack-512-type-tag-mask type)))
+
+  (define-type-method (simd-pack-512 :simple-subtypep) (type1 type2)
+    (declare (type simd-pack-512-type type1 type2))
+    (values (zerop (logandc2 (simd-pack-512-type-tag-mask type1)
+                             (simd-pack-512-type-tag-mask type2)))
+            t))
+
+  (define-type-method (simd-pack-512 :simple-union2) (type1 type2)
+    (declare (type simd-pack-512-type type1 type2))
+    (%make-simd-pack-512-type (logior (simd-pack-512-type-tag-mask type1)
+                                      (simd-pack-512-type-tag-mask type2))))
+
+  (define-type-method (simd-pack-512 :simple-intersection2) (type1 type2)
+    (declare (type simd-pack-512-type type1 type2))
+    (let ((intersection (logand (simd-pack-512-type-tag-mask type1)
+                                (simd-pack-512-type-tag-mask type2))))
+      (if (eql intersection 0) *empty-type* (%make-simd-pack-512-type intersection))))
+
+  (!define-superclasses simd-pack-512 ((simd-pack-512)) !cold-init-forms))
 
 ;;;; utilities shared between cross-compiler and target system
 
@@ -5717,6 +5847,7 @@ expansion happened."
 
 ;;; Standard list representation of sets. Use CL:* for the universe.
 (defun list-abstract-type-function (type over &key under (overapproximate t))
+  (declare (dynamic-extent over under))
   #-sb-xc-host (declare (inline generic-abstract-type-function))
   (generic-abstract-type-function
    type overapproximate
@@ -5802,8 +5933,8 @@ expansion happened."
     ((single-float double-float)
      (make-numeric-union-type :class 'float
                               :format type
-                              :low (coerce-numeric-bound low type)
-                              :high (coerce-numeric-bound high type)
+                              :low (coerce-numeric-bound low type :preserve)
+                              :high (coerce-numeric-bound high type :preserve)
                               :normalize-zeros normalize-zeros))
     ((nil)
      (error "Bad numeric type: ~s" type))
@@ -5834,11 +5965,12 @@ expansion happened."
                               :high high
                               :normalize-zeros normalize-zeros))))
 
-(defun make-numeric-union-type (&key class format (complexp :real) low high (normalize-zeros t))
+(defun make-numeric-union-type (&key class format (complexp :real) low high (normalize-zeros t)
+                                     exclude-unbounded)
   (declare (type (member integer rational float nil) class))
   (declare (inline !compute-numtype-aspect-id))
   (let ((union-type (%make-union-numeric-type
-                     class format complexp low high)))
+                     class format complexp low high exclude-unbounded)))
     (when union-type (return-from make-numeric-union-type union-type)))
   (multiple-value-bind (low high)
       (case class
@@ -5876,7 +6008,14 @@ expansion happened."
                (t x))))
       (let ((low (normalize-low-zero low))
             (high (normalize-high-zero high)))
-        (new-numeric-union-type (get-numtype-aspects complexp class format)
+        ;; Target COPY-CTYPE copies open-bound conses on hashset insertion, but
+        ;; host NEW-CTYPE does not; copy here so host FASL literal coalescing
+        ;; cannot leak into NUMERIC-UNION-TYPE-RANGES dumped by GENESIS.
+        #+sb-xc-host
+        (setq low (if (consp low) (list (car low)) low)
+              high (if (consp high) (list (car high)) high))
+        (new-ctype numeric-union-type 0
+                   (get-numtype-aspects complexp class format)
                    (case class
                      (integer
                       (vector range-integer-run low high))
@@ -6816,62 +6955,92 @@ expansion happened."
                             (return))
                           (incf i1 2)))))))))
 
+(defun numeric-type-from-xset (xset)
+  (if (xset-empty-p xset)
+      *empty-type*
+      (let (rationals
+            double-floats
+            single-floats)
+        (map-xset (lambda (m)
+                    (typecase m
+                      (double-float (push m double-floats))
+                      (single-float (push m single-floats))
+                      (rational     (push m rationals))))
+                  xset)
+        (type-union
+         (member-rational rationals)
+         (member-float 'double-float double-floats)
+         (member-float 'single-float single-floats)))))
+
 (defun member-rational (members)
   (declare (inline !compute-numtype-aspect-id))
   (if members
-      (let ((result)
-            (mask 0))
-        (flet ((store (run low high)
-                 (setf (values result mask)
-                       (store-rational-range low high run mask result))))
-          (loop for member in (sort (copy-list members) #'<)
-                do (store (if (integerp member)
-                              range-integer-run
-                              range-ratio-run)
-                          member member))
-          (new-numeric-union-type
-           (get-numtype-aspects :real
-                                (case mask
-                                  (#.range-integer-run 'integer)
-                                  (t 'rational))
-                                nil)
-           (coerce (reverse result) 'vector))))
+      (if (cdr members)
+          (let ((result)
+                (mask 0))
+            (flet ((store (run low high)
+                     (setf (values result mask)
+                           (store-rational-range low high run mask result))))
+              (loop for member in (sort (copy-list members) #'<)
+                    do (store (if (integerp member)
+                                  range-integer-run
+                                  range-ratio-run)
+                              member member))
+              (new-numeric-union-type
+               (get-numtype-aspects :real
+                                    (case mask
+                                      (#.range-integer-run 'integer)
+                                      (t 'rational))
+                                    nil)
+               (coerce (reverse result) 'vector))))
+          (let ((member (car members)))
+            (multiple-value-bind (run type)
+                (if (integerp member)
+                    (values range-integer-run 'integer)
+                    (values range-ratio-run  'rational))
+              ;; Avoids allocation
+              (new-ctype numeric-union-type 0
+                         (get-numtype-aspects :real type nil)
+                         (vector run member member)))))
       *empty-type*))
 
 (defun member-float (type members)
   (declare (inline !compute-numtype-aspect-id))
   (if members
-      (let ((result))
-        (labels ((join-p (left-high right-low)
-                   (cond ((not right-low)
-                          t)
-                         ((not left-high)
-                          t)
-                         ((let ((open-left-high (if (consp left-high)
-                                                    (car left-high)
-                                                    left-high))
-                                (open-right-low (if (consp right-low)
-                                                    (car right-low)
-                                                    right-low)))
-                            (if (and (consp left-high)
-                                     (consp right-low))
-                                (sb-xc:< open-right-low open-left-high)
-                                (sb-xc:<= open-right-low open-left-high))))))
-                 (store (low high)
-                   (let ((last-high (car result)))
-                     (cond ((and result
-                                 (fp-high-ge-high-p last-high high)))
-                           ((and result
-                                 (join-p last-high low))
-                            (setf (car result) high))
-                           (t
-                            (push low result)
-                            (push high result))))))
-          (loop for member in (sort (copy-list members) #'fp<)
-                do (store member member))
-          (new-numeric-union-type
-           (get-numtype-aspects :real 'float type)
-           (coerce (reverse result) 'vector))))
+      (let ((aspects (get-numtype-aspects :real 'float type)))
+        (if (not (cdr members))
+            ;; Avoids allocation
+            (let ((element (car members)))
+              (new-ctype numeric-union-type 0 aspects (vector element element)))
+            (let ((result))
+              (labels ((join-p (left-high right-low)
+                         (cond ((not right-low)
+                                t)
+                               ((not left-high)
+                                t)
+                               ((let ((open-left-high (if (consp left-high)
+                                                          (car left-high)
+                                                          left-high))
+                                      (open-right-low (if (consp right-low)
+                                                          (car right-low)
+                                                          right-low)))
+                                  (if (and (consp left-high)
+                                           (consp right-low))
+                                      (sb-xc:< open-right-low open-left-high)
+                                      (sb-xc:<= open-right-low open-left-high))))))
+                       (store (low high)
+                         (let ((last-high (car result)))
+                           (cond ((and result
+                                       (fp-high-ge-high-p last-high high)))
+                                 ((and result
+                                       (join-p last-high low))
+                                  (setf (car result) high))
+                                 (t
+                                  (push low result)
+                                  (push high result))))))
+                (loop for member in (sort (copy-list members) #'fp<)
+                      do (store member member))
+                (new-numeric-union-type aspects (coerce (reverse result) 'vector))))))
       *empty-type*))
 
 (define-type-method (numeric-union :simple-union2) (type1 type2)
@@ -7075,18 +7244,18 @@ expansion happened."
               for low = (aref ranges (+ i 1))
               for high = (aref ranges (+ i 2))
               collect
-              (new-numeric-union-type
-               (get-numtype-aspects (numtype-aspects-complexp aspects)
-                                    (case run
-                                      (#.range-integer-run 'integer)
-                                      (t 'rational))
-                                    nil)
-               (vector run low high)))
+              (new-ctype numeric-union-type 0
+                         (get-numtype-aspects (numtype-aspects-complexp aspects)
+                                              (case run
+                                                (#.range-integer-run 'integer)
+                                                (t 'rational))
+                                              nil)
+                         (vector run low high)))
         (loop for i below (length ranges) by 2
               for low = (aref ranges i)
               for high = (aref ranges (1+ i))
               collect
-              (new-numeric-union-type aspects (vector low high))))))
+              (new-ctype numeric-union-type 0 aspects (vector low high))))))
 
 (defun numeric-union-bounds (type)
   (let ((ranges (numeric-union-type-ranges type))
@@ -7099,15 +7268,41 @@ expansion happened."
   (declare (dynamic-extent function))
   (let ((ranges (numeric-union-type-ranges type))
         (aspects (numeric-union-type-aspects type)))
-    (if (memq (numtype-aspects-class aspects) '(integer rational))
-        (loop for i below (length ranges) by 3
-              for low = (aref ranges (+ i 1))
-              for high = (aref ranges (+ i 2))
-              do (funcall function low high))
-        (loop for i below (length ranges) by 2
-              for low = (aref ranges i)
-              for high = (aref ranges (1+ i))
-              do (funcall function low high)))))
+    (case (numtype-aspects-class aspects)
+      (integer
+       (loop for i below (length ranges) by 3
+             for low = (aref ranges (+ i 1))
+             for high = (aref ranges (+ i 2))
+             do (funcall function low high 'integer)))
+      (rational
+       (loop for i below (length ranges) by 3
+             for run = (aref ranges i)
+             for low = (aref ranges (+ i 1))
+             for high = (aref ranges (+ i 2))
+             do (funcall function low high
+                         (case run
+                           (#.range-integer-run 'integer)
+                           (#.range-rational-run 'rational)
+                           (#.range-ratio-run 'ratio)))))
+      (t
+       (let ((format (numtype-aspects-precision aspects)))
+         (loop for i below (length ranges) by 2
+               for low = (aref ranges i)
+               for high = (aref ranges (1+ i))
+               do (funcall function low high format)))))))
+
+(defun numeric-union-remove-integers (type)
+  (let ((ranges (numeric-union-type-ranges type))
+        (aspects (numeric-union-type-aspects type)))
+    (new-numeric-union-type
+     aspects
+     (coerce (loop for i below (length ranges) by 3
+                   for run = (aref ranges i)
+                   unless (eq run #.range-integer-run)
+                   collect run
+                   and collect (aref ranges (+ i 1))
+                   and collect (aref ranges (+ i 2)))
+             'vector))))
 
 ;; (or (integer * -3) (integer 5)) => -3, 5
 ;; (integer 5) => nil, 5
@@ -7117,7 +7312,8 @@ expansion happened."
   (let (min-left
         min-right)
     (block nil
-      (map-numeric-union-ranges (lambda (low high)
+      (map-numeric-union-ranges (lambda (low high type)
+                                  (declare (ignore type))
                                   (cond ((not (fp-high-ge-high-p high 0))
                                          (setf min-left high))
                                         ((not (fp-low-le-low-p low 0))
@@ -7134,14 +7330,14 @@ expansion happened."
   (let ((ranges (numeric-union-type-ranges type))
         (aspects (numeric-union-type-aspects type)))
     (if (memq (numtype-aspects-class aspects) '(integer rational))
-        (new-numeric-union-type
+        (new-ctype numeric-union-type 0
          aspects
          (vector (ecase (numtype-aspects-class aspects)
                    (rational range-rational-run)
                    (integer range-integer-run))
                  (aref ranges 1)
                  (aref ranges (1- (length ranges)))))
-        (new-numeric-union-type
+        (new-ctype numeric-union-type 0
          aspects
          (vector (aref ranges 0)
                  (aref ranges (1- (length ranges))))))))
@@ -7187,6 +7383,17 @@ expansion happened."
             (values t low)
             (values nil nil)))
       (values nil nil)))
+
+(defun remove-opaque-type-intersections (type)
+  (if (opaque-type-p type)
+      (typecase type
+        (union-type
+         (%type-union (mapcar #'remove-opaque-type-intersections (union-type-types type))))
+        (intersection-type
+         (%type-union (remove-if #'opaque-type-p (intersection-type-types type))))
+        (t
+         type))
+      type))
 
 
 ;;;; miscellaneous interfaces
